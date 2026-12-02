@@ -65,6 +65,19 @@ func OpenBundle(data []byte, key []byte) ([]byte, error) {
 	return bundle, nil
 }
 
+// validateExpandedCentralConfig validates a clone of cfg after address
+// expansion, matching the order daemons use when applying a central config.
+// The unexpanded form is what bundles store and what daemons accept, but an
+// expansion-created conflict must fail here instead of stalling distribution.
+func validateExpandedCentralConfig(cfg *CentralCfg) error {
+	expanded, err := cfg.Clone()
+	if err != nil {
+		return err
+	}
+	ExpandCentralConfig(expanded)
+	return CentralConfigValidator(expanded)
+}
+
 // BundleConfig first signs the config with the root private key, ensuring the authenticity, then encrypts the message using the bytes of the root public key as the shared key, offering some level of privacy. (assuming the root public key is not shared widely)
 func BundleConfig(config string, rootKey NyPrivateKey) (string, error) {
 	cfg := CentralCfg{}
@@ -72,7 +85,7 @@ func BundleConfig(config string, rootKey NyPrivateKey) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	err = CentralConfigValidator(&cfg)
+	err = validateExpandedCentralConfig(&cfg)
 	if err != nil {
 		return "", err
 	}
@@ -118,7 +131,7 @@ func UnbundleConfig(bundleStr string, pubKey NyPublicKey) (*CentralCfg, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = CentralConfigValidator(cfg)
+	err = validateExpandedCentralConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
