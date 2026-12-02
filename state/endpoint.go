@@ -171,6 +171,8 @@ func (u *NylonEndpoint) HighRange() time.Duration {
 }
 
 func (u *NylonEndpoint) FilteredPing() time.Duration {
+	u.RLock()
+	defer u.RUnlock()
 	if math.IsInf(u.expRTT, 1) {
 		return 0
 	}
