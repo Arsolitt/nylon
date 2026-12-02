@@ -25,25 +25,25 @@ var sealCmd = &cobra.Command{
 		outPath := cmd.Flag("output").Value.String()
 		cfgFile, err := os.ReadFile(cfgPath)
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 		keyFile, err := os.ReadFile(keyPath)
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 		key := &state.NyPrivateKey{}
 		err = key.UnmarshalText(bytes.TrimSpace(keyFile))
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 		bundle, err := state.BundleConfig(string(cfgFile), *key)
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 
 		err = os.WriteFile(outPath, []byte(bundle), 0600)
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 	},
 	GroupID: "cfg",
@@ -57,22 +57,22 @@ var openCmd = &cobra.Command{
 		pkey := &state.NyPublicKey{}
 		err := pkey.UnmarshalText([]byte(args[0]))
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 
 		inPath := cmd.Flag("input").Value.String()
 		bundleStr, err := os.ReadFile(inPath)
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 		config, err := state.UnbundleConfig(string(bundleStr), *pkey)
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 
 		cfgYaml, err := yaml.Marshal(config)
 		if err != nil {
-			panic(err)
+			exitWithError(err)
 		}
 
 		_, err = fmt.Fprint(cmd.OutOrStdout(), string(cfgYaml))

@@ -25,18 +25,7 @@ var reloadCmd = &cobra.Command{
 			os.Exit(1)
 		}
 		if !resp.Ok {
-			msg := resp.Error
-			if msg == "" {
-				msg = resp.GetReload().GetMessage()
-			}
-			if jsonOut {
-				printJSON(resp)
-			}
-			if msg == "" {
-				msg = "reload rejected"
-			}
-			fmt.Fprintln(os.Stderr, "Error:", msg)
-			os.Exit(1)
+			exitReloadFailure(resp, jsonOut)
 		}
 		if jsonOut {
 			printJSON(resp)
@@ -48,6 +37,31 @@ var reloadCmd = &cobra.Command{
 			fmt.Printf("Message: %s\n", r.Message)
 		}
 	},
+}
+
+// reloadFailureMessage selects the operator-facing message for a rejected
+// reload response, preferring the top-level error and falling back to the
+// reload payload's message before a generic one.
+func reloadFailureMessage(resp *protocol.IpcResponse) string {
+	msg := resp.GetError()
+	if msg == "" {
+		msg = resp.GetReload().GetMessage()
+	}
+	if msg == "" {
+		msg = "reload rejected"
+	}
+	return msg
+}
+
+// exitReloadFailure reports a rejected reload and exits non-zero. When JSON
+// output is requested the response is printed before the error line.
+func exitReloadFailure(resp *protocol.IpcResponse, jsonOut bool) {
+	msg := reloadFailureMessage(resp)
+	if jsonOut {
+		printJSON(resp)
+	}
+	fmt.Fprintln(os.Stderr, "Error:", msg)
+	os.Exit(1)
 }
 
 func init() {

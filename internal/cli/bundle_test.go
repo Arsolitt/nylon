@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -132,5 +134,81 @@ func TestSealRejectsPositionalArgument(t *testing.T) {
 	}
 	if stdout != "" {
 		t.Errorf("seal wrote to stdout on argument error: %q", stdout)
+	}
+}
+
+// TestBundleErrorHelperProcess is the child half of TestBundleErrorsExitWithError.
+// seal and open exit the process on failure, so the error paths cannot run
+// in-process.
+func TestBundleErrorHelperProcess(t *testing.T) {
+	mode := os.Getenv("NYLON_TEST_BUNDLE_ERROR")
+	if mode == "" {
+		t.Skip("helper process for bundle error-path tests")
+	}
+	var args []string
+	switch mode {
+	case "seal-missing-config":
+		args = []string{"seal", "--config", filepath.Join(t.TempDir(), "missing.yaml")}
+	case "open-missing-input":
+		pub, err := state.GenerateKey().Pubkey().MarshalText()
+		if err != nil {
+			t.Fatalf("marshal public key: %v", err)
+		}
+		args = []string{"open", "--input", filepath.Join(t.TempDir(), "missing.nybundle"), string(pub)}
+	case "open-invalid-key":
+		args = []string{"open", "not-a-key"}
+	default:
+		t.Fatalf("unknown helper mode %q", mode)
+	}
+	rootCmd.SetArgs(args)
+	rootCmd.SilenceUsage = true
+	rootCmd.SilenceErrors = true
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("command returned error instead of exiting: %v", err)
+	}
+	t.Fatal("command returned without an error, want exit code 1")
+}
+
+func runBundleErrorHelper(t *testing.T, mode string) (output string, code int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestBundleErrorHelperProcess$")
+	cmd.Env = append(os.Environ(), "NYLON_TEST_BUNDLE_ERROR="+mode)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("helper %q exited 0, want exit code 1", mode)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("helper %q could not run: %v", mode, err)
+	}
+	return string(out), exitErr.ExitCode()
+}
+
+func TestBundleErrorsExitWithError(t *testing.T) {
+	tests := []struct {
+		name   string
+		mode   string
+		wantIn string
+	}{
+		{name: "seal missing config", mode: "seal-missing-config", wantIn: "missing.yaml"},
+		{name: "open missing input", mode: "open-missing-input", wantIn: "missing.nybundle"},
+		{name: "open invalid public key", mode: "open-invalid-key", wantIn: "failed to decode public key"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, code := runBundleErrorHelper(t, tt.mode)
+			if code != 1 {
+				t.Errorf("exit code = %d, want 1", code)
+			}
+			if !strings.Contains(out, "Error:") {
+				t.Errorf("output has no Error: line: %q", out)
+			}
+			if !strings.Contains(out, tt.wantIn) {
+				t.Errorf("output does not mention %q: %q", tt.wantIn, out)
+			}
+			if strings.Contains(out, "panic:") {
+				t.Errorf("output contains a panic: %q", out)
+			}
+		})
 	}
 }
