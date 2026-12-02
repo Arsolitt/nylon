@@ -349,6 +349,20 @@ func TestObfProfileValidate(t *testing.T) {
 		}
 		assert.NoError(t, p.Validate())
 	})
+	t.Run("empty profile resolves to vanilla headers", func(t *testing.T) {
+		assert.NoError(t, (&ObfProfile{}).Validate())
+	})
+	t.Run("vanilla slot mapping is slot indexed", func(t *testing.T) {
+		p := &ObfProfile{H1: ObfHeaderRange{Min: 1, Max: 1}}
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("configured range collides with an unset slot", func(t *testing.T) {
+		p := &ObfProfile{H1: ObfHeaderRange{Min: 2, Max: 2}}
+		err := p.Validate()
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "h1 (2-2) overlaps h2 (2-2)")
+		}
+	})
 }
 
 func TestObfPeerParamsValidate(t *testing.T) {

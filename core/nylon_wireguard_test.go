@@ -49,6 +49,63 @@ func TestObfDeviceIPCFullProfile(t *testing.T) {
 	}
 }
 
+// TestObfDeviceIPCEmptyProfile pins the vanilla slot semantics for a non-nil
+// profile with every header range unset: the device receives the vanilla
+// message types and must accept the body. Two raw 0-0 ranges would instead be
+// rejected as overlapping at startup.
+func TestObfDeviceIPCEmptyProfile(t *testing.T) {
+	want := "jc=0\njmin=0\njmax=0\n" +
+		"s1=0\ns2=0\ns3=0\ns4=0\n" +
+		"h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+		"i1=\ni2=\ni3=\ni4=\ni5=\n"
+	got := obfDeviceIPC(&state.ObfProfile{}, nil)
+	if got != want {
+		t.Errorf("obfDeviceIPC(empty profile, nil) = %q, want %q", got, want)
+	}
+
+	dev := device.NewDevice(
+		tuntest.NewChannelTUN().TUN(),
+		conn.NewDefaultBind(),
+		device.NewLogger(device.LogLevelError, ""),
+	)
+	defer dev.Close()
+	if err := dev.IpcSet(got); err != nil {
+		t.Fatalf("device rejected empty-profile obf IPC: %v", err)
+	}
+}
+
+func TestObfDeviceIPCPartialProfilePinsVanillaSlots(t *testing.T) {
+	profile := &state.ObfProfile{H1: state.ObfHeaderRange{Min: 100, Max: 200}}
+	want := "jc=0\njmin=0\njmax=0\n" +
+		"s1=0\ns2=0\ns3=0\ns4=0\n" +
+		"h1=100-200\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+		"i1=\ni2=\ni3=\ni4=\ni5=\n"
+	got := obfDeviceIPC(profile, nil)
+	if got != want {
+		t.Errorf("obfDeviceIPC(partial profile, nil) = %q, want %q", got, want)
+	}
+
+	dev := device.NewDevice(
+		tuntest.NewChannelTUN().TUN(),
+		conn.NewDefaultBind(),
+		device.NewLogger(device.LogLevelError, ""),
+	)
+	defer dev.Close()
+	if err := dev.IpcSet(got); err != nil {
+		t.Fatalf("device rejected partial-profile obf IPC: %v", err)
+	}
+	ipc, err := dev.IpcGet()
+	if err != nil {
+		t.Fatalf("read device state: %v", err)
+	}
+	// The device folds equal Min/Max ranges back to a single value on read.
+	for _, want := range []string{"h1=100-200\n", "h2=2\n", "h3=3\n", "h4=4\n"} {
+		if !strings.Contains(ipc, want) {
+			t.Errorf("device state missing %q:\n%s", want, ipc)
+		}
+	}
+}
+
 func TestObfDeviceIPCLocalParams(t *testing.T) {
 	local := &state.ObfPeerParams{
 		Protocol: "quic",

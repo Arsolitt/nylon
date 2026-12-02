@@ -58,10 +58,12 @@ func obfDeviceIPC(obf *state.ObfProfile, local *state.ObfPeerParams) string {
 	} else {
 		fmt.Fprintf(&b, "jc=%d\njmin=%d\njmax=%d\n", obf.Jc, obf.Jmin, obf.Jmax)
 		fmt.Fprintf(&b, "s1=%d\ns2=%d\ns3=%d\ns4=%d\n", obf.S1, obf.S2, obf.S3, obf.S4)
-		fmt.Fprintf(&b, "h1=%d-%d\n", obf.H1.Min, obf.H1.Max)
-		fmt.Fprintf(&b, "h2=%d-%d\n", obf.H2.Min, obf.H2.Max)
-		fmt.Fprintf(&b, "h3=%d-%d\n", obf.H3.Min, obf.H3.Max)
-		fmt.Fprintf(&b, "h4=%d-%d\n", obf.H4.Min, obf.H4.Max)
+		// An unset (0-0) range means the vanilla WireGuard message type for that
+		// slot. Emit the effective range: the device rejects any overlap among
+		// the four H ranges, and 0-0 overlaps 0-0.
+		for i, h := range obf.EffectiveHeaders() {
+			fmt.Fprintf(&b, "h%d=%d-%d\n", i+1, h.Min, h.Max)
+		}
 	}
 	var specs [5]string
 	if local != nil {

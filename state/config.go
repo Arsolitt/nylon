@@ -49,22 +49,18 @@ func (p *ObfProfile) Validate() error {
 			return fmt.Errorf("s%d (%d) must not exceed 65535", i+1, s)
 		}
 	}
-	ranges := [4]ObfHeaderRange{p.H1, p.H2, p.H3, p.H4}
-	for i, h := range ranges {
+	for i, h := range [4]ObfHeaderRange{p.H1, p.H2, p.H3, p.H4} {
 		if h.Min > h.Max {
 			return fmt.Errorf("h%d min (%d) must not exceed max (%d)", i+1, h.Min, h.Max)
 		}
 	}
-	// The device accepts identical zero ranges; only configured ranges must
-	// be pairwise disjoint.
+	// An unset (0-0) header range means the vanilla WireGuard message type for
+	// that slot. The device rejects any overlap among the ranges it is given,
+	// including two unset ranges, so compare the effective ranges that
+	// obfDeviceIPC actually sends rather than the raw zeros.
+	ranges := p.EffectiveHeaders()
 	for i := range ranges {
-		if ranges[i].Min == 0 && ranges[i].Max == 0 {
-			continue
-		}
 		for j := i + 1; j < len(ranges); j++ {
-			if ranges[j].Min == 0 && ranges[j].Max == 0 {
-				continue
-			}
 			if ranges[i].Min <= ranges[j].Max && ranges[j].Min <= ranges[i].Max {
 				return fmt.Errorf("h%d (%d-%d) overlaps h%d (%d-%d)",
 					i+1, ranges[i].Min, ranges[i].Max, j+1, ranges[j].Min, ranges[j].Max)
@@ -72,6 +68,20 @@ func (p *ObfProfile) Validate() error {
 		}
 	}
 	return nil
+}
+
+// EffectiveHeaders returns the header range configured for each slot. An unset
+// (0-0) range resolves to the vanilla WireGuard message type for that slot
+// (h1=1-1, h2=2-2, h3=3-3, h4=4-4), which is what the device receives.
+func (p *ObfProfile) EffectiveHeaders() [4]ObfHeaderRange {
+	ranges := [4]ObfHeaderRange{p.H1, p.H2, p.H3, p.H4}
+	for i := range ranges {
+		if ranges[i].Min == 0 && ranges[i].Max == 0 {
+			slot := uint32(i + 1)
+			ranges[i] = ObfHeaderRange{Min: slot, Max: slot}
+		}
+	}
+	return ranges
 }
 
 // ObfPeerParams carries the sender-local I-packet (CPS) parameters of one
