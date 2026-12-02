@@ -888,8 +888,8 @@ No I-pattern content is verified when a packet is received: the live receive pat
 
 Nylon validates obf profiles when it loads the config, before any device apply:
 
-- Header ranges (`h1`–`h4`) must not overlap each other; an overlapping set is rejected at config validation (startup, `nylon verify`, and every config apply) with an `overlaps` error.
-- Genesis-generated header ranges must stay clear of the vanilla WireGuard type ids 1–4. This clearance is enforced at generation time by [nylon-genesis](/guides/genesis); a hand-written `central.yaml` overlapping 1–4 is not rejected by config validation.
+- The four effective header ranges (`h1`–`h4`; an unset `0-0` range resolves to the vanilla value for its slot, `1-1` through `4-4`) must not overlap each other; an overlapping set is rejected at config validation (startup, `nylon verify`, and every config apply) with an `overlaps` error.
+- Genesis-generated header ranges must stay clear of the vanilla WireGuard type ids 1–4. This clearance is enforced at generation time by [nylon-genesis](/guides/genesis); config validation does not reserve 1–4 for explicitly set ranges, but an unset slot contributes its vanilla value (`1-1` through `4-4`) to the overlap check.
 - AmneziaWG 3.x-only parameters (`header_protection_key`, `content_padding_addition`, `random_trailers`, `disable_cookies`, `rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, and `max_handshake_attempts`) are rejected only at the device UAPI boundary, where the parser fails them with `UAPI knob %q is AWG 3.x-only and unsupported by this AWG 2.0 build`. They are not `central.yaml` fields — the config decoder silently ignores unknown YAML keys, so a hand-written 3.x parameter under `obf:` is ignored, not rejected. No non-2.0 wire format can be activated.
 
 A device rejection is non-fatal. If applying the profile to the UAPI fails, nylon logs `failed to apply obf profile; continuing WireGuard sync` as a warning and keeps syncing WireGuard rather than aborting the daemon.
@@ -1688,9 +1688,9 @@ Two independent `obf` blocks exist. The mesh-wide profile sits at the top level 
 | `jmin`  | uint32                          | `0`                 | must not exceed `jmax`                                                                                             |
 | `jmax`  | uint32                          | `0`                 | —                                                                                                                  |
 | `s1`-`s4` | uint32                        | `0`                 | ≤ 65535                                                                                                                  |
-| `h1`-`h4` | map with `min`/`max` (uint32) | `min: 0`, `max: 0`  | `min` must not exceed `max` within a range; configured ranges must not overlap (rejected at config validation with an `overlaps` error, before apply) |
+| `h1`-`h4` | map with `min`/`max` (uint32) | `min: 0`, `max: 0`  | `min` must not exceed `max` within a range; the four effective ranges must not overlap (an unset `0-0` range resolves to its slot's vanilla value `1-1`..`4-4`); rejected at config validation before apply |
 
-Each `h1`-`h4` range maps to the AmneziaWG UAPI `min-max` form. Omitting the entire `obf` block keeps vanilla WireGuard-compatible header values (`h1` through `h4` pinned to `1-1`, `2-2`, `3-3`, and `4-4`). Ranges that `nylon-genesis` generates avoid WireGuard message type ids 1-4. The range constraints above run at config validation (startup, `nylon verify`, and every config apply), before the device is touched; if the device still rejects the profile at apply time, the failure is logged as a warning and WireGuard sync continues.
+Each `h1`-`h4` range maps to the AmneziaWG UAPI `min-max` form. Omitting the entire `obf` block, or leaving an individual `h` range unset (`0-0`), keeps the vanilla WireGuard-compatible header for that slot (`1-1`, `2-2`, `3-3`, `4-4` respectively); unset slots participate in the overlap check with those vanilla values. Ranges that `nylon-genesis` generates avoid WireGuard message type ids 1-4. The range constraints above run at config validation (startup, `nylon verify`, and every config apply), before the device is touched; if the device still rejects the profile at apply time, the failure is logged as a warning and WireGuard sync continues.
 
 ### routers[].obf (per-node, sender-local)
 
