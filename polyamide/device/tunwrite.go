@@ -12,6 +12,7 @@ import (
 
 	"github.com/encodeous/nylon/perf"
 	"github.com/encodeous/nylon/polyamide/conn"
+	"github.com/encodeous/nylon/polyamide/tun"
 )
 
 // maxTunWriteBatch is the largest frame vector a single TUN write call carries.
@@ -181,13 +182,27 @@ func (device *Device) RoutineTUNWriter(q int, wq *tunWriteQueue) {
 	}
 }
 
+// tunGROCapable reports whether the TUN device coalesces the frames of one
+// write call into GSO packets. It is an optional capability of the device, not
+// part of the Device interface, so devices that cannot coalesce are written
+// frame by frame instead.
+func (device *Device) tunGROCapable() bool {
+	g, ok := device.tun.device.(tun.GRODevice)
+	return ok && g.GROCapable()
+}
+
 // prepareGROBatch copies batch into message-sized buffers and returns them with
 // the scratch slices for the next call. Userspace GRO only coalesces into a
 // frame with spare capacity, and a queued frame is right-sized, so the headroom
 // is added here, where the vector is bounded to one write. The caller returns
-// the pooled buffers once the write has consumed them.
+// the pooled buffers once the write has consumed them. A TUN that cannot
+// coalesce is handed the right-sized frames directly, without a copy.
 func (device *Device) prepareGROBatch(batch []tunWriteFrame, dst []tunWriteFrame, pooled []*[MaxMessageSize]byte) ([]tunWriteFrame, []*[MaxMessageSize]byte) {
 	dst = dst[:0]
+	pooled = pooled[:0]
+	if !device.tunGROCapable() {
+		return append(dst, batch...), pooled
+	}
 	for _, frame := range batch {
 		mb := device.GetMessageBuffer()
 		copy(mb[:len(frame.buf)], frame.buf)

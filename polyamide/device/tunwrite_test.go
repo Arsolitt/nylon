@@ -23,6 +23,10 @@ type recordingTun struct {
 	caps   []int    // capacity of each delivered frame
 	events chan tun.Event
 
+	// gro makes the fake advertise userspace GRO support, as the Linux TUN
+	// does when IFF_VNET_HDR was accepted.
+	gro bool
+
 	// writeGate, when non-nil, blocks every Write call until it is closed. It
 	// is set before the writer goroutines start, so it is read without a lock.
 	writeGate <-chan struct{}
@@ -56,6 +60,7 @@ func (t *recordingTun) Name() (string, error)    { return "rectun0", nil }
 func (t *recordingTun) Events() <-chan tun.Event { return t.events }
 func (t *recordingTun) Close() error             { return nil }
 func (t *recordingTun) BatchSize() int           { return conn.IdealBatchSize }
+func (t *recordingTun) GROCapable() bool         { return t.gro }
 
 func (t *recordingTun) maxFramesPerCall() int {
 	t.mu.Lock()
@@ -199,6 +204,7 @@ func TestTunWriteVectorOver128Flows(t *testing.T) {
 // the batch degenerates to one syscall per frame.
 func TestTunWriterAddsGROHeadroom(t *testing.T) {
 	dev, rec := newBounceDevice(t)
+	rec.gro = true
 	tcs := NewTCState()
 
 	const frames = 4
@@ -520,5 +526,38 @@ func TestBounceBurstNoDuplicates(t *testing.T) {
 		if seen[seq] > 1 {
 			t.Fatalf("frame %d delivered %d times", seq, seen[seq])
 		}
+	}
+}
+
+// TestPrepareGROBatchSkipsCopyWithoutGRO pins that a TUN which cannot coalesce
+// written frames is handed the queued right-sized frames themselves: no
+// message buffer is taken from the pool and the frame is not copied.
+func TestPrepareGROBatchSkipsCopyWithoutGRO(t *testing.T) {
+	dev, rec := newBounceDevice(t)
+	rec.gro = false
+
+	frame := tunWriteFrame{
+		buf:    make([]byte, MessageTransportHeaderSize+4),
+		offset: MessageTransportHeaderSize,
+	}
+	binary.BigEndian.PutUint32(frame.buf[frame.offset:], 1)
+
+	dst := make([]tunWriteFrame, 0, 2)
+	pooled := make([]*[MaxMessageSize]byte, 0, 2)
+	prepared, pooled := dev.prepareGROBatch([]tunWriteFrame{frame}, dst, pooled)
+	if len(pooled) != 0 {
+		t.Fatalf("took %d pooled message buffers for a non-GRO TUN, want 0", len(pooled))
+	}
+	if len(prepared) != 1 {
+		t.Fatalf("prepared %d frames, want 1", len(prepared))
+	}
+	if got, want := &prepared[0].buf[0], &frame.buf[0]; got != want {
+		t.Fatalf("frame buffer was copied (base %p, want %p)", got, want)
+	}
+	if got, want := prepared[0].offset, frame.offset; got != want {
+		t.Fatalf("prepared offset %d, want %d", got, want)
+	}
+	if got, want := cap(prepared[0].buf), len(prepared[0].buf); got != want {
+		t.Fatalf("prepared frame cap %d, want %d (a right-sized buffer)", got, want)
 	}
 }

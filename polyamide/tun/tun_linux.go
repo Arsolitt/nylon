@@ -420,6 +420,13 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 	return tun.WriteQueue(0, bufs, offset)
 }
 
+// GROCapable reports whether the device coalesces the frames of one write call
+// into GSO packets. That requires IFF_VNET_HDR, which the device only has when
+// the kernel accepted it at creation time.
+func (tun *NativeTun) GROCapable() bool {
+	return tun.vnetHdr
+}
+
 // WriteQueue writes bufs to the given TUN queue. Each queue keeps its own
 // coalescing state, so queues never share GRO tables.
 func (tun *NativeTun) WriteQueue(q int, bufs [][]byte, offset int) (int, error) {
@@ -466,6 +473,9 @@ func (tun *NativeTun) WriteQueue(q int, bufs [][]byte, offset int) (int, error) 
 // each buffer. It mutates sizes to reflect the size of each element of bufs,
 // and returns the number of packets read.
 func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, error) {
+	if offset > len(bufs[0]) {
+		return 0, fmt.Errorf("TUN read offset %d exceeds buffer length %d", offset, len(bufs[0]))
+	}
 	var hdr virtioNetHdr
 	err := hdr.decode(in)
 	if err != nil {
@@ -548,6 +558,9 @@ func (tun *NativeTun) readPacket(
 	offset int,
 	read func([]byte) (int, error),
 ) (int, int, error) {
+	if offset > len(bufs[0]) {
+		return 0, 0, fmt.Errorf("TUN read offset %d exceeds buffer length %d", offset, len(bufs[0]))
+	}
 	readInto := bufs[0][offset:]
 	if tun.vnetHdr {
 		readInto = readBuff
