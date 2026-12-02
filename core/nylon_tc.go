@@ -11,9 +11,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const (
-	NyProtoId = 8
-)
+// NyProtoId is the pseudo IP version carried by nylon control frames; it
+// aliases the device constant so the two definitions cannot drift.
+const NyProtoId = device.ProtoVersion
 
 // isIPVersion reports whether ver carries an IPv4 or IPv6 packet. NyProtoId
 // frames use a different version and must not enter IP routing: GetDst reports

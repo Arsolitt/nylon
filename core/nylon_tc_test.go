@@ -207,3 +207,9 @@ func TestSendNylonBundleRejectsOversizedPadding(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "padding")
 }
+
+// TestNyProtoIdAliasesDeviceProtoVersion pins the single source of truth for
+// the pseudo IP version used by polyamide control frames.
+func TestNyProtoIdAliasesDeviceProtoVersion(t *testing.T) {
+	require.Equal(t, device.ProtoVersion, NyProtoId)
+}

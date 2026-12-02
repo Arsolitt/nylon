@@ -32,10 +32,13 @@ const (
 
 type TCFilter func(dev *Device, packet *TCElement) (TCAction, error)
 
-// polyProtoVersion is the pseudo IP version used for polyamide control frames;
-// it must match core.NyProtoId. Only version 4 and 6 frames carry a destination
-// that AllowedIPs.Lookup accepts.
-const polyProtoVersion = 8
+// ProtoVersion is the pseudo IP version used for polyamide control frames.
+// Only version 4 and 6 frames carry a destination that AllowedIPs.Lookup
+// accepts. core.NyProtoId aliases this value so the two cannot drift.
+const ProtoVersion = 8
+
+// polyProtoVersion retains the unexported name used by package tests.
+const polyProtoVersion = ProtoVersion
 
 func TCFAllowedip(dev *Device, packet *TCElement) (TCAction, error) {
 	if packet == nil || len(packet.Packet) == 0 {
@@ -55,7 +58,7 @@ func TCFAllowedip(dev *Device, packet *TCElement) (TCAction, error) {
 
 		//fmt.Printf("nfw addr: %s\n", packet.GetDst().String())
 		return TcPass, nil
-	case polyProtoVersion:
+	case ProtoVersion:
 		// poly control frames are consumed by a later filter; passing them on
 		// keeps control traffic working. Other versions must never reach
 		// TCFBounce, which would inject them into the TUN.
