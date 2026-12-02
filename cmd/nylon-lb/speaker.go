@@ -521,8 +521,14 @@ func (s *Speaker) reconcile() {
 	}
 
 	// 3. Fallback sweep: any address still live inside the pool but not
-	// desired was left behind by a crash between bind and withdraw, or by a
-	// missed event — take it down.
+	// desired was left behind by a crash between bind and withdraw, by a
+	// missed event, or by a Service whose status moved to a new IP — a
+	// reassignment rewrites the same announce file in place, so the
+	// stale-file path never sees the old address. Addresses this session
+	// bound (or one already draining) route through beginDrain exactly like
+	// a withdrawn file, so the old /32 survives until the mesh converges;
+	// explicitly excluded addresses are operator-owned statics and are never
+	// swept.
 	if s.binder != nil {
 		live, err := s.binder.ListInPool()
 		if err != nil {
@@ -532,7 +538,12 @@ func (s *Speaker) reconcile() {
 				if _, ok := desiredIPs[ip]; ok {
 					continue
 				}
-				if deadline, ok := s.draining[ip]; ok && now.Before(deadline) {
+				if s.pools.Excluded(ip) {
+					continue
+				}
+				_, wasBound := s.bound[ip]
+				_, draining := s.draining[ip]
+				if (wasBound || draining) && !s.beginDrain(ip, now) {
 					continue // still inside the drain window
 				}
 				if err := s.binder.Remove(ip); err != nil {

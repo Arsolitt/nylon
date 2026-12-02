@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/netip"
 	"os"
@@ -25,13 +26,16 @@ type lbPrefixEntry struct {
 	Metric *uint32 `json:"metric,omitempty"` // 0
 }
 
-// fileName returns the prefixes.d file name owning Service ns/name. k8s
-// namespace and name are DNS-1123-safe, so no sanitization is needed. The
-// lb- prefix is also the GC boundary: gcPrefixFiles only ever touches
-// lb-*.json and never files owned by other tooling such as 00-vip.json or
-// 10-podcidr.json.
+// fileName returns the prefixes.d file name owning Service ns/name. The
+// namespace/name pair is base64url-encoded without padding because both are
+// DNS-1123 names and may contain hyphens: concatenating them as
+// "lb-"+ns+"-"+name would map ns "a", name "b-c" and ns "a-b", name "c" onto
+// the same file. The encoding uses only [A-Za-z0-9_-], so it cannot escape
+// the directory. The lb- prefix is also the GC boundary: gcPrefixFiles only
+// ever touches lb-*.json and never files owned by other tooling such as
+// 00-vip.json or 10-podcidr.json.
 func fileName(ns, name string) string {
-	return "lb-" + ns + "-" + name + ".json"
+	return "lb-" + base64.RawURLEncoding.EncodeToString([]byte(ns+"/"+name)) + ".json"
 }
 
 // writePrefixFile writes the announce file for Service ns/name into dir
