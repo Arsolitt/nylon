@@ -79,7 +79,7 @@ var openCmd = &cobra.Command{
 		if err != nil {
 			return
 		}
-		fmt.Fprintln(cmd.ErrOrStderr(), "Bundle is valid")
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "Bundle is valid")
 	},
 	GroupID: "cfg",
 }

@@ -22,7 +22,7 @@ func exitWithError(err error) {
 // the final line when the input has no trailing newline, which is valid input.
 func readKey(r io.Reader) (string, error) {
 	ln, err := bufio.NewReader(r).ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && len(ln) > 0) {
+	if err != nil && (!errors.Is(err, io.EOF) || len(ln) <= 0) {
 		return "", err
 	}
 	return ln, nil

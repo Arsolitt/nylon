@@ -81,7 +81,7 @@ func obfDeviceIPC(obf *state.ObfProfile, local *state.ObfPeerParams) string {
 // configuration error, not a panic: programmatic callers may reach this
 // before startup validation runs.
 func (n *Nylon) localRouterNode() (*state.NodeCfg, error) {
-	id := n.LocalCfg.Id
+	id := n.Id
 	node := n.TryGetNode(id)
 	if node == nil || !n.IsRouter(id) {
 		return nil, fmt.Errorf("local id %q is not a router", id)
