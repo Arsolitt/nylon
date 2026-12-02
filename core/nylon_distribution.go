@@ -19,12 +19,15 @@ import (
 
 const configFetchTimeout = 30 * time.Second
 
-// configClients caches one bounded HTTP client per DNS resolver. Config
-// fetches reuse the same client instead of building one per tick.
+// configClients caches one bounded HTTP client per DNS resolver
+// configuration. Config fetches reuse the same client instead of building one
+// per tick, and the map is bounded by the number of distinct configurations
+// rather than by the number of fetches.
 var configClients sync.Map
 
 func configFetchClient(resolver *state.DNSResolver) *http.Client {
-	if client, ok := configClients.Load(resolver); ok {
+	key := resolver.CacheKey()
+	if client, ok := configClients.Load(key); ok {
 		return client.(*http.Client)
 	}
 	client := &http.Client{
@@ -38,7 +41,7 @@ func configFetchClient(resolver *state.DNSResolver) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
-	actual, _ := configClients.LoadOrStore(resolver, client)
+	actual, _ := configClients.LoadOrStore(key, client)
 	return actual.(*http.Client)
 }
 

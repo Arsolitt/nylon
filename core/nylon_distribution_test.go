@@ -191,3 +191,57 @@ func TestFetchConfigTransportErrorRedactsURL(t *testing.T) {
 	assert.NotContains(t, err.Error(), "pass")
 	assert.NotContains(t, err.Error(), "supersecret")
 }
+
+// distClientCacheEntriesForTest counts cached config clients stored under key.
+func distClientCacheEntriesForTest(key string) int {
+	count := 0
+	configClients.Range(func(k, _ any) bool {
+		if cachedKey, ok := k.(string); ok && cachedKey == key {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+func TestConfigFetchClientReusesClientForEqualResolvers(t *testing.T) {
+	servers := []string{"192.0.2.53:53", "192.0.2.54:53"}
+	first := configFetchClient(state.NewDNSResolver(servers))
+	second := configFetchClient(state.NewDNSResolver(servers))
+	assert.Same(t, first, second, "equal resolver configurations must share one client")
+}
+
+func TestConfigFetchClientSeparatesDistinctResolvers(t *testing.T) {
+	first := configFetchClient(state.NewDNSResolver([]string{"192.0.2.53:53"}))
+	second := configFetchClient(state.NewDNSResolver([]string{"192.0.2.54:53"}))
+	defaultClient := configFetchClient(state.NewDNSResolver(nil))
+
+	assert.NotSame(t, first, second, "distinct server lists must not share a client")
+	assert.NotSame(t, first, defaultClient, "the default resolver must not share a configured client's cache entry")
+	assert.Equal(t, 1, distClientCacheEntriesForTest(state.NewDNSResolver([]string{"192.0.2.53:53"}).CacheKey()))
+	assert.Equal(t, 1, distClientCacheEntriesForTest(state.NewDNSResolver([]string{"192.0.2.54:53"}).CacheKey()))
+}
+
+func TestConfigFetchClientCacheBoundedForRepeatedFetches(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("bundle"))
+	}))
+	defer ts.Close()
+
+	servers := []string{"192.0.2.100:53", "192.0.2.101:53"}
+	key := state.NewDNSResolver(servers).CacheKey()
+
+	var client *http.Client
+	for i := 0; i < 25; i++ {
+		// fetchConfig builds a fresh resolver per fetch; the cache must not
+		// accumulate an entry per call.
+		_, _ = fetchConfig(context.Background(), ts.URL+"/bundle", state.NyPublicKey{}, 1<<20, state.NewDNSResolver(servers))
+		current := configFetchClient(state.NewDNSResolver(servers))
+		if client == nil {
+			client = current
+			continue
+		}
+		assert.Same(t, client, current)
+	}
+	assert.Equal(t, 1, distClientCacheEntriesForTest(key), "repeated fetches must reuse a single cache entry")
+}

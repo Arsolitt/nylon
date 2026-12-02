@@ -25,6 +25,13 @@ type DNSResolver struct {
 	attemptTimeout time.Duration // zero means defaultDNSAttemptTimeout
 }
 
+// CacheKey identifies the resolver's configuration. Two resolvers constructed
+// with an equal server list and attempt timeout behave identically, so callers
+// may use this key to share connection pools or HTTP clients between them.
+func (r *DNSResolver) CacheKey() string {
+	return fmt.Sprintf("%q|%d", r.servers, r.attemptTimeout)
+}
+
 func NewDNSResolver(servers []string) *DNSResolver {
 	if len(servers) == 0 {
 		return &DNSResolver{resolver: net.DefaultResolver}
