@@ -58,7 +58,7 @@ func TestHealthcheckPing(t *testing.T) {
 	// 1 would be default
 	central.Routers[0].Prefixes = []state.PrefixHealthWrapper{
 		{
-			&state.PingPrefixHealth{
+			PrefixHealth: &state.PingPrefixHealth{
 				Prefix: netip.MustParsePrefix("10.0.1.4/32"),
 				Addr:   netip.MustParseAddr("10.0.1.4"),
 				Metric: new(uint32(10)),
@@ -71,7 +71,7 @@ func TestHealthcheckPing(t *testing.T) {
 	// RouteSwitchMinImprovement correctly refused the switch (CI, 2026-11-22).
 	central.Routers[1].Prefixes = []state.PrefixHealthWrapper{
 		{
-			&state.PingPrefixHealth{
+			PrefixHealth: &state.PingPrefixHealth{
 				Prefix: netip.MustParsePrefix("10.0.1.4/32"),
 				Addr:   netip.MustParseAddr("10.0.1.4"),
 				Metric: new(state.DurationToMetric(10 * time.Second)),
@@ -187,7 +187,7 @@ health.service.test. 0 IN A %s
 	// Configure Primary with HTTP check (Metric 10)
 	central.Routers[1].Prefixes = []state.PrefixHealthWrapper{
 		{
-			&state.HTTPPrefixHealth{
+			PrefixHealth: &state.HTTPPrefixHealth{
 				Prefix: servicePrefix,
 				URL:    fmt.Sprintf("http://%s:8080/health", healthHost),
 				Delay:  new(1 * time.Second),
@@ -201,7 +201,7 @@ health.service.test. 0 IN A %s
 	backupMetric := state.DurationToMetric(10 * time.Second)
 	central.Routers[2].Prefixes = []state.PrefixHealthWrapper{
 		{
-			&state.StaticPrefixHealth{
+			PrefixHealth: &state.StaticPrefixHealth{
 				Prefix: servicePrefix,
 				Metric: backupMetric,
 			},
