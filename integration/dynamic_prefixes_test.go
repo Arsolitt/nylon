@@ -71,9 +71,13 @@ type dynamicPrefixObservation int
 const (
 	// dynamicPrefixPresent means a advertises the prefix and b routes it.
 	dynamicPrefixPresent dynamicPrefixObservation = iota
-	// dynamicPrefixAbsent means at least one node confirmed the prefix is
-	// gone; both probes completed.
+	// dynamicPrefixAbsent means both nodes confirmed the prefix is gone:
+	// node a no longer advertises it and node b no longer routes it.
 	dynamicPrefixAbsent
+	// dynamicPrefixMixed means exactly one probe still observes the prefix
+	// (e.g. a withdrawn its advertisement but b's route lingers, or
+	// vice versa). Nothing can be concluded yet, so callers retry.
+	dynamicPrefixMixed
 	// dynamicPrefixTimeout means a probe never ran, so nothing was learned.
 	dynamicPrefixTimeout
 )
@@ -101,6 +105,9 @@ func waitForDynamicPrefix(t *testing.T, errs <-chan error, a, b *core.Nylon, pre
 			if !want {
 				return
 			}
+		case dynamicPrefixMixed:
+			// Only one side changed yet: half-removed (or half-installed)
+			// prefix. Keep polling so absence requires both probes.
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -132,8 +139,12 @@ func dynamicPrefixState(a, b *core.Nylon, prefix netip.Prefix) dynamicPrefixObse
 	case <-time.After(2 * time.Second):
 		return dynamicPrefixTimeout
 	}
-	if advertised && routed {
+	switch {
+	case advertised && routed:
 		return dynamicPrefixPresent
+	case !advertised && !routed:
+		return dynamicPrefixAbsent
+	default:
+		return dynamicPrefixMixed
 	}
-	return dynamicPrefixAbsent
 }
