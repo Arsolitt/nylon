@@ -281,11 +281,15 @@ func (h *Harness) startNode(name string, ip string, centralConfigPath, nodeConfi
 	return cont, nil
 }
 
+// WaitForLog waits for a daemon log line. The daemon writes slog output to
+// os.Stderr, so daemon lines arrive as SourceStderr.
 func (h *Harness) WaitForLog(nodeName string, pattern string) {
-	h.waitFor(nodeName, SourceStdout, pattern, false)
+	h.waitFor(nodeName, SourceStderr, pattern, false)
 }
+
+// WaitForMatch waits for a daemon log line matching a regular expression.
 func (h *Harness) WaitForMatch(nodeName string, pattern string) {
-	h.waitFor(nodeName, SourceStdout, pattern, true)
+	h.waitFor(nodeName, SourceStderr, pattern, true)
 }
 func (h *Harness) WaitForStatus(t *testing.T, nodeName string, check func(*protocol.StatusResponse) bool) {
 	t.Helper()
