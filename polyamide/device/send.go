@@ -115,7 +115,14 @@ func (device *Device) handshakeObfBuffers() [][]byte {
 		if ipacket == nil {
 			continue
 		}
-		buf := make([]byte, ipacket.ObfuscatedLen(0))
+		n := ipacket.ObfuscatedLen(0)
+		if n < 0 || n > maxObfChainLen {
+			// newObfChain rejects such chains; never allocate an oversized
+			// buffer at handshake time if an invalid chain reaches here.
+			device.Log.Errorf("I%d obf chain has invalid fixed length %d, skipping", i+1, n)
+			continue
+		}
+		buf := make([]byte, n)
 		ipacket.Obfuscate(buf, nil)
 		bufs = append(bufs, buf)
 	}

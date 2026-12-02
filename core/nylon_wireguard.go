@@ -71,9 +71,23 @@ func obfDeviceIPC(obf *state.ObfProfile, local *state.ObfPeerParams) string {
 	}
 	// An empty value clears the slot; a removed spec must not survive the merge.
 	for i, spec := range specs {
-		fmt.Fprintf(&b, "i%d=%s\n", i+1, spec)
+		fmt.Fprintf(&b, "i%d=%s\n", i+1, sanitizeObfSpec(spec))
 	}
 	return b.String()
+}
+
+// sanitizeObfSpec returns spec when every byte is printable ASCII and "" when
+// it is not. Specs are interpolated into the line-based UAPI stream, so a CR,
+// LF or NUL would terminate the i%d line and let the remainder be parsed as
+// further device or peer directives. Config validation rejects such specs;
+// this is the last-line defense on the emitter itself.
+func sanitizeObfSpec(spec string) string {
+	for i := range len(spec) {
+		if spec[i] < 0x20 || spec[i] > 0x7e {
+			return ""
+		}
+	}
+	return spec
 }
 
 // localRouterNode returns the local node's config when the local id has the

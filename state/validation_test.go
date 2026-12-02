@@ -350,6 +350,12 @@ func TestNodeConfigValidator_MTU(t *testing.T) {
 			NodeCfg: NodeCfg{Id: "router", PubKey: key.Pubkey()},
 		}},
 	}
+	largeS4 := &CentralCfg{
+		Obf: &ObfProfile{S4: 65506},
+		Routers: []RouterCfg{{
+			NodeCfg: NodeCfg{Id: "router", PubKey: key.Pubkey()},
+		}},
+	}
 	mtu := func(v uint16) *uint16 { return &v }
 	tests := []struct {
 		name    string
@@ -358,6 +364,8 @@ func TestNodeConfigValidator_MTU(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "unset"},
+		{name: "unset with s4", central: central},
+		{name: "unset with s4 above the default-mtu budget", central: largeS4, wantErr: true},
 		{name: "zero", mtu: mtu(0), wantErr: true},
 		{name: "below minimum", mtu: mtu(575), wantErr: true},
 		{name: "minimum", mtu: mtu(576)},
@@ -472,4 +480,37 @@ func TestCentralConfigValidator_RejectsNegativeObfSpec(t *testing.T) {
 	assert.ErrorContains(t, err, "router1")
 	assert.ErrorContains(t, err, "i1")
 	assert.ErrorContains(t, err, "negative")
+}
+
+// TestCentralConfigValidator_RejectsInjectedObfSpec pins the UAPI injection
+// boundary: an I-spec containing a control byte would terminate the line-based
+// IpcSet stream and let the remainder run as device directives.
+func TestCentralConfigValidator_RejectsInjectedObfSpec(t *testing.T) {
+	cfg := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{
+			Id:     "router1",
+			PubKey: GenerateKey().Pubkey(),
+			Obf:    &ObfPeerParams{I1: "<r 8>\nprivate_key=00"},
+		},
+	}}}
+	err := CentralConfigValidator(cfg)
+	assert.ErrorContains(t, err, "router1")
+	assert.ErrorContains(t, err, "i1")
+	assert.ErrorContains(t, err, "printable ASCII")
+}
+
+// TestCentralConfigValidator_RejectsOversizedObfSpec pins the fixed-length
+// budget that keeps handshakeObfBuffers from allocating gigabytes.
+func TestCentralConfigValidator_RejectsOversizedObfSpec(t *testing.T) {
+	cfg := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{
+			Id:     "router1",
+			PubKey: GenerateKey().Pubkey(),
+			Obf:    &ObfPeerParams{I1: "<r 2000000000>"},
+		},
+	}}}
+	err := CentralConfigValidator(cfg)
+	assert.ErrorContains(t, err, "router1")
+	assert.ErrorContains(t, err, "i1")
+	assert.ErrorContains(t, err, "device message limit")
 }

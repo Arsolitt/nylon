@@ -163,6 +163,47 @@ func TestObfDeviceIPCLocalParams(t *testing.T) {
 	})
 }
 
+// TestObfDeviceIPCSanitizesSpecInjection pins the emitter-side guard: a spec
+// containing a control byte must not terminate the line-based UAPI stream, and
+// the remaining valid slots must still apply through the real device.
+func TestObfDeviceIPCSanitizesSpecInjection(t *testing.T) {
+	local := &state.ObfPeerParams{
+		I1: "<r 8>\nprivate_key=" + strings.Repeat("11", 32),
+		I2: "<r 8>\r\nlisten_port=9",
+		I3: "привет",
+		I4: "<r 8>",
+	}
+	ipc := obfDeviceIPC(nil, local)
+	if strings.Contains(ipc, "private_key") || strings.Contains(ipc, "listen_port=9") {
+		t.Fatalf("obfDeviceIPC emitted an injected directive: %q", ipc)
+	}
+	for _, want := range []string{"i1=\n", "i2=\n", "i3=\n", "i4=<r 8>\n"} {
+		if !strings.Contains(ipc, want) {
+			t.Errorf("obfDeviceIPC missing %q: %q", want, ipc)
+		}
+	}
+
+	dev := device.NewDevice(
+		tuntest.NewChannelTUN().TUN(),
+		conn.NewDefaultBind(),
+		device.NewLogger(device.LogLevelError, ""),
+	)
+	defer dev.Close()
+	if err := dev.IpcSet(ipc); err != nil {
+		t.Fatalf("device rejected sanitized IPC: %v", err)
+	}
+	got, err := dev.IpcGet()
+	if err != nil {
+		t.Fatalf("read device state: %v", err)
+	}
+	if strings.Contains(got, "private_key") || strings.Contains(got, "listen_port=9") {
+		t.Fatalf("injected directive reached the device: %q", got)
+	}
+	if !strings.Contains(got, "i4=<r 8>\n") {
+		t.Errorf("valid sibling spec was not applied: %q", got)
+	}
+}
+
 // TestObfDeviceIPCResetsVanillaAfterProfile drives the real UAPI setter: the
 // merge must overwrite the previous profile's junk/padding/I-chain state when
 // the config switches back to the vanilla profile.

@@ -2,6 +2,7 @@ package device
 
 import (
 	"bytes"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -170,5 +171,41 @@ func TestObfChainRejectsNegativeLengths(t *testing.T) {
 		if _, err := newObfChain(spec); err != nil {
 			t.Errorf("newObfChain(%q) failed: %v", spec, err)
 		}
+	}
+}
+
+// TestObfChainRejectsOversizedLengths checks the fixed-length budget: the
+// chain is rendered into a single MaxMessageSize datagram, so a larger spec
+// would allocate that many bytes on every handshake.
+func TestObfChainRejectsOversizedLengths(t *testing.T) {
+	for _, spec := range []string{
+		"<r 2000000000>",
+		"<r 40000><r 40000>",
+		"<rc 70000>",
+		// Two MaxInt components plus one byte wrap the int sum back to 1;
+		// the per-component bound must reject this before Obfuscate slices.
+		"<r 9223372036854775807><r 9223372036854775807><r 3>",
+	} {
+		if chain, err := newObfChain(spec); err == nil {
+			t.Errorf("newObfChain(%q) = %+v, want error", spec, chain)
+		}
+	}
+	if _, err := newObfChain(fmt.Sprintf("<r %d>", maxObfChainLen)); err != nil {
+		t.Errorf("newObfChain at the length boundary failed: %v", err)
+	}
+}
+
+// TestUAPISetRejectsOversizedObfLength drives the real UAPI setter: an
+// oversized I-chain must fail to parse instead of reaching make().
+func TestUAPISetRejectsOversizedObfLength(t *testing.T) {
+	goroutineLeakCheck(t)
+	dev := randDevice(t)
+	defer dev.Close()
+
+	if err := dev.IpcSet(uapiCfg("i1", "<r 2000000000>")); err == nil {
+		t.Fatal("IpcSet accepted an oversized I-chain")
+	}
+	if err := dev.IpcSet(uapiCfg("i1", "<r 8>")); err != nil {
+		t.Fatalf("valid chain rejected after a failed one: %v", err)
 	}
 }

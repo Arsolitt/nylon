@@ -11,9 +11,39 @@ import (
 	"strings"
 	"time"
 
+	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/goccy/go-yaml"
 	"go4.org/netipx"
 )
+
+const (
+	// nylonTransportOverhead is the framing between an MTU-sized payload and
+	// the device transport message buffer: the transport content offset plus
+	// the poly header. The per-node MTU budget in validation.go and the
+	// s1..s4 budget below both derive from it.
+	nylonTransportOverhead = device.MessageTransportOffsetContent + device.PolyHeaderSize
+
+	// The device allocates Jc junk datagrams of Jmin..Jmax bytes before every
+	// handshake leaves (JunkPackets), so unbounded values turn one handshake
+	// into an allocation burst. nylon-genesis emits Jc <= 10 (amnezigo draws
+	// 0..10 and the presets top out at 10) and Jmin/Jmax <= 1100 (presets;
+	// random draws stay in 64..1024). These caps accept all of that with
+	// headroom while keeping the worst case bounded.
+	maxObfJunkCount = 64
+	maxObfJunkSize  = 4096
+
+	// maxObfSpecFixedLen bounds the fixed (zero-payload) length of one
+	// I-packet spec. The device renders the whole chain into a single
+	// datagram sized by its message buffer, and genesis emits under 1.2 KB.
+	maxObfSpecFixedLen = device.MaxMessageSize
+)
+
+// maxObfSPrefix returns the largest s1..s4 value that still leaves room for a
+// device.DefaultMTU transport message in the device message buffer, using the
+// same overhead as the per-node MTU budget check.
+func maxObfSPrefix() uint32 {
+	return uint32(device.MaxMessageSize - device.DefaultMTU - nylonTransportOverhead)
+}
 
 // ObfHeaderRange is an inclusive uint32 range mapping to the UAPI "min-max" form.
 type ObfHeaderRange struct {
@@ -44,9 +74,20 @@ func (p *ObfProfile) Validate() error {
 	if p.Jmin > p.Jmax {
 		return fmt.Errorf("jmin (%d) must not exceed jmax (%d)", p.Jmin, p.Jmax)
 	}
+	if p.Jc > maxObfJunkCount {
+		return fmt.Errorf("jc (%d) must not exceed %d (device junk datagram count per handshake)", p.Jc, maxObfJunkCount)
+	}
+	if p.Jmin > maxObfJunkSize {
+		return fmt.Errorf("jmin (%d) must not exceed %d (device junk datagram size)", p.Jmin, maxObfJunkSize)
+	}
+	if p.Jmax > maxObfJunkSize {
+		return fmt.Errorf("jmax (%d) must not exceed %d (device junk datagram size)", p.Jmax, maxObfJunkSize)
+	}
+	maxS := maxObfSPrefix()
 	for i, s := range [4]uint32{p.S1, p.S2, p.S3, p.S4} {
-		if s > 65535 {
-			return fmt.Errorf("s%d (%d) must not exceed 65535", i+1, s)
+		if s > maxS {
+			return fmt.Errorf("s%d (%d) must not exceed %d (device message buffer %d minus default mtu %d and %d bytes of transport overhead)",
+				i+1, s, maxS, device.MaxMessageSize, device.DefaultMTU, nylonTransportOverhead)
 		}
 	}
 	for i, h := range [4]ObfHeaderRange{p.H1, p.H2, p.H3, p.H4} {
@@ -113,37 +154,56 @@ func (p *ObfPeerParams) Validate() error {
 	return nil
 }
 
+// validateObfSpec checks the grammar of one I-packet spec. Specs are emitted
+// verbatim into the line-based UAPI stream (i%d=<spec>), so anything outside
+// printable ASCII could terminate the line and inject further directives, and
+// text outside a <...> tag is silently ignored by the device parser. Accept
+// only a sequence of well-formed <tag [arg]> components with spaces between
+// them, and bound the fixed length the chain allocates at handshake time.
 func validateObfSpec(spec string) error {
+	for i := range len(spec) {
+		if spec[i] < 0x20 || spec[i] > 0x7e {
+			return fmt.Errorf("byte 0x%02x at offset %d is not printable ASCII", spec[i], i)
+		}
+	}
 	fixedLen := 0
-	remaining := spec
-	for {
-		start := strings.IndexByte(remaining, '<')
-		if start == -1 {
-			break
-		}
-		end := strings.IndexByte(remaining[start:], '>')
-		if end == -1 {
-			return fmt.Errorf("missing enclosing >")
-		}
-		end += start
+	for i := 0; i < len(spec); {
+		switch spec[i] {
+		case ' ':
+			i++
+		case '<':
+			end := strings.IndexByte(spec[i:], '>')
+			if end == -1 {
+				return fmt.Errorf("missing enclosing >")
+			}
+			end += i
 
-		parts := strings.Fields(remaining[start+1 : end])
-		if len(parts) == 0 {
-			return fmt.Errorf("empty tag")
+			parts := strings.Fields(spec[i+1 : end])
+			if len(parts) == 0 {
+				return fmt.Errorf("empty tag")
+			}
+			if len(parts) > 2 {
+				return fmt.Errorf("<%s>: unexpected extra arguments", parts[0])
+			}
+			arg := ""
+			if len(parts) == 2 {
+				arg = parts[1]
+			}
+			n, err := obfComponentFixedLen(parts[0], arg)
+			if err != nil {
+				return err
+			}
+			if n > math.MaxInt-fixedLen {
+				return fmt.Errorf("<%s>: computed fixed length overflows", parts[0])
+			}
+			fixedLen += n
+			if fixedLen > maxObfSpecFixedLen {
+				return fmt.Errorf("fixed length %d exceeds the %d-byte device message limit", fixedLen, maxObfSpecFixedLen)
+			}
+			i = end + 1
+		default:
+			return fmt.Errorf("unexpected byte %q outside a tag", spec[i])
 		}
-		arg := ""
-		if len(parts) > 1 {
-			arg = parts[1]
-		}
-		n, err := obfComponentFixedLen(parts[0], arg)
-		if err != nil {
-			return err
-		}
-		if n > math.MaxInt-fixedLen {
-			return fmt.Errorf("<%s>: computed fixed length overflows", parts[0])
-		}
-		fixedLen += n
-		remaining = remaining[end+1:]
 	}
 	return nil
 }
@@ -159,6 +219,9 @@ func obfComponentFixedLen(tag, arg string) (int, error) {
 		}
 		if len(hexArg)%2 != 0 {
 			return 0, fmt.Errorf("<b>: odd amount of symbols")
+		}
+		if len(hexArg)/2 > maxObfSpecFixedLen {
+			return 0, fmt.Errorf("<b>: %d bytes exceed the %d-byte device message limit", len(hexArg)/2, maxObfSpecFixedLen)
 		}
 		if _, err := hex.DecodeString(hexArg); err != nil {
 			return 0, fmt.Errorf("<b>: %w", err)

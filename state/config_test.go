@@ -330,6 +330,53 @@ func TestObfProfileValidate(t *testing.T) {
 		p.S4 = 65536
 		assert.ErrorContains(t, p.Validate(), "s4")
 	})
+	t.Run("s4 at uint16 max exceeds the default-mtu budget", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.S4 = 65535
+		err := p.Validate()
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "s4")
+			assert.Contains(t, err.Error(), "default mtu")
+		}
+	})
+	t.Run("s prefix at the budget boundary is accepted", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.S1 = maxObfSPrefix()
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("jc above the junk count cap", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.Jc = 4000000000
+		assert.ErrorContains(t, p.Validate(), "jc")
+	})
+	t.Run("jmin above the junk size cap", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.Jmin = maxObfJunkSize + 1
+		p.Jmax = maxObfJunkSize + 1
+		assert.ErrorContains(t, p.Validate(), "jmin")
+	})
+	t.Run("jmax above the junk size cap", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.Jmax = 4000000000
+		assert.ErrorContains(t, p.Validate(), "jmax")
+	})
+	t.Run("junk caps are inclusive", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.Jc = maxObfJunkCount
+		p.Jmin = 64
+		p.Jmax = maxObfJunkSize
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("largest genesis preset is accepted", func(t *testing.T) {
+		// amnezigo's presets top out at Jc=10, Jmin=300, Jmax=1100, S4=40;
+		// random draws stay in Jc<11 and junk 64..1024.
+		p := goldenObfProfile()
+		p.Jc = 10
+		p.Jmin = 300
+		p.Jmax = 1100
+		p.S4 = 40
+		assert.NoError(t, p.Validate())
+	})
 	t.Run("overlapping headers", func(t *testing.T) {
 		p := goldenObfProfile()
 		p.H4 = ObfHeaderRange{Min: 1, Max: 150}
@@ -387,6 +434,40 @@ func TestObfPeerParamsValidate(t *testing.T) {
 	overflow := fmt.Sprintf("<r %d><r 1>", math.MaxInt)
 	p := &ObfPeerParams{I1: overflow}
 	assert.Error(t, p.Validate())
+
+	// The chain is rendered into one datagram, so the fixed length is bounded
+	// by the device message buffer (genesis emits under 1.2 KB).
+	for _, spec := range []string{
+		"<r 2000000000>",
+		"<r 40000><r 40000>",
+		fmt.Sprintf("<r %d>", maxObfSpecFixedLen+1),
+		"<b 0x" + strings.Repeat("00", maxObfSpecFixedLen+1) + ">",
+	} {
+		p := &ObfPeerParams{I2: spec}
+		assert.ErrorContains(t, p.Validate(), "device message limit", spec)
+	}
+	assert.NoError(t, (&ObfPeerParams{I1: fmt.Sprintf("<r %d>", maxObfSpecFixedLen)}).Validate())
+
+	// Specs are interpolated verbatim into the line-based UAPI stream, so
+	// control/non-ASCII bytes and text outside <...> tags are rejected.
+	for _, spec := range []string{
+		"\nprivate_key=0000000000000000000000000000000000000000000000000000000000000000",
+		"<r 8>\nprivate_key=00",
+		"<r 8>\r",
+		"<r 8>\x00",
+		"<r 8>\t",
+		"<r\t8>",
+		"привет",
+		"16-28-100-4",
+		"<r 8>text",
+		">",
+		"<r 8><",
+		"<r 8 9>",
+	} {
+		p := &ObfPeerParams{I3: spec}
+		assert.Error(t, p.Validate(), spec)
+	}
+	assert.NoError(t, (&ObfPeerParams{I3: " <r 8> <rc 4><rd 2> "}).Validate())
 }
 
 func TestExpandCentralConfigSkipsInvalidAddresses(t *testing.T) {

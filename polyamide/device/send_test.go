@@ -143,3 +143,21 @@ func TestSendStagedPacketsFailedHandoffRecycles(t *testing.T) {
 	release()
 	waitPoolCountsEqual(t, pools, baseline, 5*time.Second)
 }
+
+// TestHandshakeObfBuffersSkipsOversizedChain checks the allocation guard at
+// the handshake site: a chain that bypassed newObfChain must never reach
+// make() with a multi-gigabyte length.
+func TestHandshakeObfBuffersSkipsOversizedChain(t *testing.T) {
+	goroutineLeakCheck(t)
+	dev := randDevice(t)
+	defer dev.Close()
+
+	dev.ipackets[0].Store(&obfChain{
+		Spec: "<r 2000000000>",
+		obfs: []obf{&randObf{length: 2000000000}},
+	})
+	if bufs := dev.handshakeObfBuffers(); len(bufs) != 0 {
+		t.Fatalf("handshakeObfBuffers rendered %d oversized buffers", len(bufs))
+	}
+	dev.ipackets[0].Store(nil)
+}

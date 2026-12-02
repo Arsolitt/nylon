@@ -67,19 +67,21 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 	if node.TunTxQueueLen != nil && (*node.TunTxQueueLen < 0 || *node.TunTxQueueLen > 1<<20) {
 		return fmt.Errorf("tun_txqueuelen must be between 0 and %d, got %d", 1<<20, *node.TunTxQueueLen)
 	}
+	// SendNylonBundle sizes the transport packet as MTU plus the transport
+	// padding (S4) and MessageTransportOffsetContent + PolyHeaderSize, and
+	// stores the total in a uint16 length field. An unset MTU falls back to
+	// device.DefaultMTU, so the same budget applies to it.
+	mtu := int64(device.DefaultMTU)
 	if node.MTU != nil {
-		// SendNylonBundle sizes the transport packet as MTU plus the transport
-		// padding (S4) and MessageTransportOffsetContent + PolyHeaderSize, and
-		// stores the total in a uint16 length field.
-		const transportOverhead = device.MessageTransportOffsetContent + device.PolyHeaderSize
-		maxS4 := uint32(0)
-		if central != nil && central.Obf != nil {
-			maxS4 = central.Obf.S4
-		}
-		maxMTU := int64(65535-transportOverhead) - int64(maxS4)
-		if *node.MTU < 576 || int64(*node.MTU) > maxMTU {
-			return fmt.Errorf("mtu must be between 576 and %d, got %d", maxMTU, *node.MTU)
-		}
+		mtu = int64(*node.MTU)
+	}
+	maxS4 := uint32(0)
+	if central != nil && central.Obf != nil {
+		maxS4 = central.Obf.S4
+	}
+	maxMTU := int64(device.MaxMessageSize-nylonTransportOverhead) - int64(maxS4)
+	if mtu < 576 || mtu > maxMTU {
+		return fmt.Errorf("mtu must be between 576 and %d, got %d", maxMTU, mtu)
 	}
 	if err := validateTunablesOverrides(node.Tunables); err != nil {
 		return err
