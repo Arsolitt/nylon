@@ -26,6 +26,10 @@ import (
 const (
 	cloneDevicePath = "/dev/net/tun"
 	ifReqSize       = unix.IFNAMSIZ + 64
+	// maxTUNMTU is the largest frame the TUN read buffer holds after the
+	// virtio header is stripped. A larger MTU could never be delivered to the
+	// datapath, so creation refuses it instead of failing every oversized read.
+	maxTUNMTU = 65535
 	// iffBackpressure is IFF_BACKPRESSURE from uapi/linux/if_tun.h. The kernel
 	// then stops the queue instead of dropping when the internal ring is full,
 	// so an attached qdisc applies backpressure. Kernels that do not know the
@@ -775,6 +779,15 @@ func openQueue(name string, flags uint16) (*os.File, string, error) {
 	return os.NewFile(uintptr(nfd), cloneDevicePath), ifr.Name(), nil
 }
 
+// validateTUNMTU rejects an MTU the frame buffers cannot service. A zero or
+// negative MTU is also refused before a link is created for it.
+func validateTUNMTU(mtu int) error {
+	if mtu <= 0 || mtu > maxTUNMTU {
+		return fmt.Errorf("invalid TUN MTU %d: must be between 1 and %d", mtu, maxTUNMTU)
+	}
+	return nil
+}
+
 // CreateTUN creates a Device with the provided name and MTU.
 func CreateTUN(name string, mtu int) (Device, error) {
 	return CreateTUNWithOptions(name, mtu, DefaultCreateOptions())
@@ -784,6 +797,9 @@ func CreateTUN(name string, mtu int) (Device, error) {
 // options. More than one queue requires kernel support for IFF_MULTI_QUEUE;
 // when that is unavailable the device falls back to a single queue.
 func CreateTUNWithOptions(name string, mtu int, opts CreateOptions) (Device, error) {
+	if err := validateTUNMTU(mtu); err != nil {
+		return nil, err
+	}
 	queues := opts.Queues
 	if queues < 1 {
 		queues = 1
@@ -859,6 +875,9 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 // createTUNFromFiles creates a Device from one or more queue files of the same
 // TUN interface. The first file is the primary queue.
 func createTUNFromFiles(files []*os.File, mtu int) (Device, error) {
+	if err := validateTUNMTU(mtu); err != nil {
+		return nil, err
+	}
 	tun := &NativeTun{
 		tunFile:                 files[0],
 		events:                  make(chan Event, 5),

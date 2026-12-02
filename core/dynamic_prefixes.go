@@ -16,9 +16,17 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// dynamicPrefixDebounce is how long the prefixes.d watcher waits after the
-// last filesystem event before rescanning the directory (design §4.5).
-const dynamicPrefixDebounce = 250 * time.Millisecond
+const (
+	// dynamicPrefixDebounce is how long the prefixes.d watcher waits after the
+	// last filesystem event before rescanning the directory (design §4.5).
+	dynamicPrefixDebounce = 250 * time.Millisecond
+
+	// dynamicPrefixRetryInitial and dynamicPrefixRetryMax bound the backoff
+	// used while the shared dispatch channel is full, so a rescan is delayed
+	// rather than lost.
+	dynamicPrefixRetryInitial = 100 * time.Millisecond
+	dynamicPrefixRetryMax     = 5 * time.Second
+)
 
 // dynPrefixFile is the on-disk schema (design §4.2) of one prefixes.d file.
 type dynPrefixFile struct {
@@ -197,6 +205,42 @@ func (n *Nylon) injectDynamicPrefixes(cfg *state.CentralCfg) {
 	}
 }
 
+// dispatchDynamicPrefixRescan queues one rescan of the dynamic prefixes
+// directory and a re-apply of the pristine central config on the main loop.
+// The dispatch channel is shared, so a full channel is retried with bounded
+// backoff instead of dropping the rescan; it returns once the closure is
+// queued or the nylon context is cancelled.
+func (n *Nylon) dispatchDynamicPrefixRescan(dpLog *slog.Logger) {
+	rescan := func() error {
+		n.loadDynamicPrefixesDir()
+		if n.centralCfgPristine != nil {
+			if _, err := n.ApplyCentralConfig(n.centralCfgPristine); err != nil {
+				dpLog.Warn("dynamic prefix re-apply incomplete; will retry on next event", "error", err)
+			}
+		}
+		return nil // never cancels the main loop
+	}
+	backoff := dynamicPrefixRetryInitial
+	for {
+		select {
+		case n.DispatchChannel <- rescan:
+			return
+		case <-n.Context.Done():
+			return
+		default:
+		}
+		dpLog.Debug("dispatch channel full; retrying dynamic prefix rescan", "retry_in", backoff)
+		wait := time.NewTimer(backoff)
+		select {
+		case <-n.Context.Done():
+			wait.Stop()
+			return
+		case <-wait.C:
+		}
+		backoff = min(backoff*2, dynamicPrefixRetryMax)
+	}
+}
+
 // watchDynamicPrefixes watches dir for changes and, after a debounce,
 // rescans it and re-applies the pristine central config (which re-injects the
 // fresh dynamic set) on the main loop. Must run as its own goroutine; exits
@@ -216,6 +260,10 @@ func (n *Nylon) watchDynamicPrefixes(dir string) {
 	}
 	dpLog.Info("watching dynamic prefixes dir", "dir", dir)
 
+	// inotify does not replay files that appeared before Add; one rescan after
+	// the watch is registered closes the startup race for one-shot writers.
+	n.dispatchDynamicPrefixRescan(dpLog)
+
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
@@ -232,15 +280,7 @@ func (n *Nylon) watchDynamicPrefixes(dir string) {
 			return
 		case <-fire:
 			timer = nil
-			n.Dispatch(func() error {
-				n.loadDynamicPrefixesDir()
-				if n.centralCfgPristine != nil {
-					if _, err := n.ApplyCentralConfig(n.centralCfgPristine); err != nil {
-						dpLog.Warn("dynamic prefix re-apply incomplete; will retry on next event", "error", err)
-					}
-				}
-				return nil // never cancels the main loop
-			})
+			n.dispatchDynamicPrefixRescan(dpLog)
 		case event, ok := <-watcher.Events:
 			if !ok {
 				return

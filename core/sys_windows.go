@@ -42,40 +42,39 @@ func RemoveAlias(logger *slog.Logger, ifName string, addr netip.Addr) error {
 	return Exec(logger, "netsh", "interface", "ip", "delete", "address", ifName, addr.String())
 }
 
+// routeInterfaceIndex resolves the Windows interface index of the TUN device.
+func routeInterfaceIndex(dev tun.Device) (string, error) {
+	ifID := wintypes.LUID((dev.(*tun.NativeTun)).LUID())
+	itf, err := ifID.Interface()
+	if err != nil {
+		return "", err
+	}
+	return strconv.FormatUint(uint64(itf.InterfaceIndex), 10), nil
+}
+
+// routeFamily selects the netsh address family: route.exe only understands
+// IPv4 address/mask syntax, so IPv6 goes through netsh as well.
+func routeFamily(route netip.Prefix) string {
+	if route.Addr().Is6() {
+		return "ipv6"
+	}
+	return "ipv4"
+}
+
 func ConfigureRoute(logger *slog.Logger, dev tun.Device, itfName string, route netip.Prefix) error {
-	ifId := wintypes.LUID((dev.(*tun.NativeTun)).LUID())
-	itf, err := ifId.Interface()
+	ifIndex, err := routeInterfaceIndex(dev)
 	if err != nil {
 		return err
 	}
-	ifIndex := strconv.FormatUint(uint64(itf.InterfaceIndex), 10)
-
-	if route.Addr().Is6() {
-		return Exec(logger, "route", "add", route.String(), "::", "IF", ifIndex)
-	} else {
-		addr := route.Addr()
-		_, mask, _ := net.ParseCIDR(route.String())
-		maskStr := net.IP(mask.Mask).String()
-		return Exec(logger, "route", "add", addr.String(), "mask", maskStr, "0.0.0.0", "IF", ifIndex)
-	}
+	return Exec(logger, "netsh", "interface", routeFamily(route), "add", "route", route.String(), "interface="+ifIndex)
 }
 
 func RemoveRoute(logger *slog.Logger, dev tun.Device, itfName string, route netip.Prefix) error {
-	ifId := wintypes.LUID((dev.(*tun.NativeTun)).LUID())
-	itf, err := ifId.Interface()
+	ifIndex, err := routeInterfaceIndex(dev)
 	if err != nil {
 		return err
 	}
-	ifIndex := strconv.FormatUint(uint64(itf.InterfaceIndex), 10)
-
-	if route.Addr().Is6() {
-		return Exec(logger, "route", "delete", route.String(), "::", "IF", ifIndex)
-	} else {
-		addr := route.Addr()
-		_, mask, _ := net.ParseCIDR(route.String())
-		maskStr := net.IP(mask.Mask).String()
-		return Exec(logger, "route", "delete", addr.String(), "mask", maskStr, "0.0.0.0", "IF", ifIndex)
-	}
+	return Exec(logger, "netsh", "interface", routeFamily(route), "delete", "route", route.String(), "interface="+ifIndex)
 }
 
 func defaultSysApplyOps() SysApplyOps {

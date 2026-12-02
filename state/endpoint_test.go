@@ -252,6 +252,26 @@ func TestParseEndpoint(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "Empty host",
+			input:   ":57175",
+			wantErr: true,
+		},
+		{
+			name:    "Empty port",
+			input:   "example.com:",
+			wantErr: true,
+		},
+		{
+			name:    "Zero port",
+			input:   "example.com:0",
+			wantErr: true,
+		},
+		{
+			name:    "Bare numeric token",
+			input:   "57175",
+			wantErr: true,
+		},
+		{
 			name:    "Not a URL",
 			input:   "http://example.com/nylon",
 			wantErr: true,
@@ -270,6 +290,12 @@ func TestParseEndpoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFilteredPingBeforeFirstReply(t *testing.T) {
+	tunables := DefaultRouterTunables()
+	dep := NewEndpoint("127.0.0.1:0", false, nil, &tunables)
+	assert.Equal(t, time.Duration(0), dep.FilteredPing())
 }
 
 func newProbeTestEndpoint(minimumConfidence int) *NylonEndpoint {

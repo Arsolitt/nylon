@@ -309,3 +309,34 @@ func TestPoolSetExcludeScopedToContainingPool(t *testing.T) {
 	assert.Equal(t, mustAddr(t, "198.51.100.1"), ip,
 		"the exclude must not leak into the sibling pool")
 }
+
+func TestPoolReservedAndExcluded(t *testing.T) {
+	pool, err := ParsePool("192.0.2.0/29", []string{"192.0.2.3"})
+	require.NoError(t, err)
+
+	assert.True(t, pool.Excluded(mustAddr(t, "192.0.2.3")), "exclude is reported")
+	assert.False(t, pool.Excluded(mustAddr(t, "192.0.2.4")))
+
+	assert.True(t, pool.Reserved(mustAddr(t, "192.0.2.0")), "network address is reserved")
+	assert.True(t, pool.Reserved(mustAddr(t, "192.0.2.7")), "broadcast address is reserved")
+	assert.True(t, pool.Reserved(mustAddr(t, "192.0.2.3")), "excluded address is reserved")
+	assert.False(t, pool.Reserved(mustAddr(t, "192.0.2.4")), "ordinary host is allocatable")
+	assert.False(t, pool.Reserved(mustAddr(t, "198.51.100.1")), "outside the CIDR is not reserved")
+	assert.True(t, pool.Contains(mustAddr(t, "192.0.2.7")), "Contains stays a pure range check")
+}
+
+func TestPoolSetReservedAndExcluded(t *testing.T) {
+	pools, err := ParsePoolSet(
+		[]string{"wide=192.0.2.0/24", "narrow=192.0.2.0/29"},
+		[]string{"192.0.2.5"},
+	)
+	require.NoError(t, err)
+
+	assert.True(t, pools.Excluded(mustAddr(t, "192.0.2.5")), "an exclude in any containing pool is reported")
+	assert.True(t, pools.Reserved(mustAddr(t, "192.0.2.5")))
+	assert.True(t, pools.Reserved(mustAddr(t, "192.0.2.255")), "broadcast of one containing pool reserves the address")
+	assert.True(t, pools.Reserved(mustAddr(t, "192.0.2.7")), "broadcast of the overlapping pool reserves the address")
+	assert.True(t, pools.Reserved(mustAddr(t, "192.0.2.0")), "shared network address is reserved")
+	assert.False(t, pools.Reserved(mustAddr(t, "192.0.2.8")))
+	assert.False(t, pools.Excluded(mustAddr(t, "192.0.2.8")))
+}

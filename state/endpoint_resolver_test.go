@@ -2,7 +2,9 @@ package state
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -165,4 +167,140 @@ func (r *blockingDNSResolver) ResolveName(context.Context, string) ([]netip.Addr
 
 func (*blockingDNSResolver) ResolveSRV(context.Context, string, string, string) (string, uint16, error) {
 	return "", 0, errors.New("no SRV record")
+}
+
+type srvTimeoutDNSResolver struct {
+	srvCalls  int
+	nameCalls int
+}
+
+func (r *srvTimeoutDNSResolver) ResolveName(ctx context.Context, _ string) ([]netip.Addr, error) {
+	r.nameCalls++
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return []netip.Addr{netip.MustParseAddr("192.0.2.7")}, nil
+}
+
+func (r *srvTimeoutDNSResolver) ResolveSRV(ctx context.Context, _, _, _ string) (string, uint16, error) {
+	r.srvCalls++
+	<-ctx.Done()
+	return "", 0, ctx.Err()
+}
+
+func TestEndpointResolverFallbackAfterSRVTimeout(t *testing.T) {
+	dns := &srvTimeoutDNSResolver{}
+	resolver := newEndpointResolver(dns)
+	resolver.timeout = 100 * time.Millisecond
+
+	result, err := resolver.Resolve("router.example.com:1234", time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, netip.MustParseAddrPort("192.0.2.7:1234"), result)
+	assert.Equal(t, 1, dns.srvCalls)
+	assert.Equal(t, 1, dns.nameCalls)
+}
+
+func TestDNSResolverFailsOverToResponsiveServer(t *testing.T) {
+	blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = blackhole.Close() })
+
+	answer := netip.MustParseAddr("192.0.2.55")
+	responder := startDNSResponder(t, answer)
+
+	dns := NewDNSResolver([]string{blackhole.LocalAddr().String(), responder})
+	dns.attemptTimeout = 200 * time.Millisecond
+
+	addrs, err := dns.ResolveName(context.Background(), "failover.example.com.")
+	require.NoError(t, err)
+	assert.Equal(t, []netip.Addr{answer}, addrs)
+}
+
+func TestDNSResolverReportsServersOnTotalFailure(t *testing.T) {
+	blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = blackhole.Close() })
+
+	server := blackhole.LocalAddr().String()
+	dns := NewDNSResolver([]string{server})
+	dns.attemptTimeout = 100 * time.Millisecond
+
+	_, err = dns.ResolveName(context.Background(), "failover.example.com.")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), server)
+}
+
+func startDNSResponder(t *testing.T, answer netip.Addr) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			resp, err := dnsResponse(buf[:n], answer.As4())
+			if err != nil {
+				continue
+			}
+			_, _ = conn.WriteTo(resp, addr)
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
+func dnsResponse(query []byte, answer [4]byte) ([]byte, error) {
+	if len(query) < 12 {
+		return nil, errors.New("short DNS query")
+	}
+	offset := 12
+	for range int(binary.BigEndian.Uint16(query[4:6])) {
+		for {
+			if offset >= len(query) {
+				return nil, errors.New("truncated DNS question")
+			}
+			length := int(query[offset])
+			offset++
+			if length == 0 {
+				break
+			}
+			if length&0xc0 != 0 {
+				return nil, errors.New("compressed DNS question")
+			}
+			offset += length
+			if offset > len(query) {
+				return nil, errors.New("truncated DNS label")
+			}
+		}
+		offset += 4
+		if offset > len(query) {
+			return nil, errors.New("truncated DNS question")
+		}
+	}
+
+	response := make([]byte, 12, offset+28)
+	copy(response[0:2], query[0:2])
+	binary.BigEndian.PutUint16(response[2:4], 0x8180)
+	binary.BigEndian.PutUint16(response[4:6], 1)
+	qtype := binary.BigEndian.Uint16(query[offset-4 : offset-2])
+	if qtype == 1 {
+		binary.BigEndian.PutUint16(response[6:8], 1)
+	}
+	response = append(response, query[12:offset]...)
+	if qtype != 1 {
+		return response, nil
+	}
+	response = append(response,
+		0xc0, 0x0c,
+		0x00, 0x01,
+		0x00, 0x01,
+		0x00, 0x00, 0x00, 0x3c,
+		0x00, 0x04,
+		answer[0], answer[1], answer[2], answer[3],
+	)
+	return response, nil
 }

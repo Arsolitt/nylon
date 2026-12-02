@@ -89,10 +89,16 @@ func newObfChain(spec string) (*obfChain, error) {
 		return nil, nil
 	}
 
-	return &obfChain{
+	chain := &obfChain{
 		Spec: spec,
 		obfs: obfs,
-	}, nil
+	}
+	// Dynamic (zero-payload) length is the minimum size of every obfuscated
+	// buffer; a negative value would panic downstream make/slice calls.
+	if chain.ObfuscatedLen(0) < 0 {
+		return nil, fmt.Errorf("obf chain %q has a negative length", spec)
+	}
+	return chain, nil
 }
 
 func (c *obfChain) Obfuscate(dst, src []byte) {

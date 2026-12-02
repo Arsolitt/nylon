@@ -16,7 +16,10 @@ func (k *NyPrivateKey) UnmarshalText(text []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to decode private key: %w", err)
 	}
-	*k = NyPrivateKey(data)
+	if len(data) != len(k[:]) {
+		return fmt.Errorf("invalid key length: got %d bytes, want %d", len(data), len(k[:]))
+	}
+	copy(k[:], data)
 	return nil
 }
 func (k *NyPublicKey) UnmarshalText(text []byte) error {
@@ -24,6 +27,9 @@ func (k *NyPublicKey) UnmarshalText(text []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to decode public key (%s): %w", text, err)
 	}
-	*k = NyPublicKey(data)
+	if len(data) != len(k[:]) {
+		return fmt.Errorf("invalid key length: got %d bytes, want %d", len(data), len(k[:]))
+	}
+	copy(k[:], data)
 	return nil
 }

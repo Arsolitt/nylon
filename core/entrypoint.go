@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -39,7 +40,14 @@ func setupDebugging(log *slog.Logger, opts state.NylonOptions) (cleanup func()) 
 	return cleanup
 }
 
-func readCentralConfig(centralPath, nodePath string, tunables *state.RouterTunables) (*state.CentralCfg, error) {
+// formatNodeConfigError renders a node-config YAML parse error without the
+// offending source line: the node config holds the private key, which must not
+// be echoed to logs or the terminal.
+func formatNodeConfigError(err error) error {
+	return fmt.Errorf("failed to parse node config: %s", yaml.FormatError(err, false, false))
+}
+
+func readCentralConfig(ctx context.Context, centralPath, nodePath string, tunables *state.RouterTunables) (*state.CentralCfg, error) {
 	var centralCfg state.CentralCfg
 
 	file, err := os.ReadFile(centralPath)
@@ -58,14 +66,17 @@ func readCentralConfig(centralPath, nodePath string, tunables *state.RouterTunab
 
 		err = yaml.Unmarshal(file, &nodeCfg)
 		if err != nil {
-			return nil, err
+			return nil, formatNodeConfigError(err)
 		}
 
 		if nodeCfg.Dist == nil {
 			return nil, fmt.Errorf("central.yaml not found and node.yaml has no dist config")
 		}
 
+		fetchCtx, cancel := context.WithTimeout(ctx, configFetchTimeout)
+		defer cancel()
 		cfg, err := fetchConfig(
+			fetchCtx,
 			nodeCfg.Dist.Url,
 			nodeCfg.Dist.Key,
 			tunables.MaxConfigSize,
@@ -79,7 +90,7 @@ func readCentralConfig(centralPath, nodePath string, tunables *state.RouterTunab
 		if err != nil {
 			return nil, err
 		}
-		err = os.WriteFile(centralPath, bytes, 0600)
+		err = writeFileAtomic(centralPath, bytes, 0600)
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +99,7 @@ func readCentralConfig(centralPath, nodePath string, tunables *state.RouterTunab
 	} else {
 		err = yaml.Unmarshal(file, &centralCfg)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("failed to parse central config: %s", yaml.FormatError(err, false, false))
 		}
 	}
 	return &centralCfg, nil
@@ -102,7 +113,7 @@ func readNodeConfig(nodePath string) (*state.LocalCfg, error) {
 	}
 	err = yaml.Unmarshal(file, &nodeCfg)
 	if err != nil {
-		return nil, err
+		return nil, formatNodeConfigError(err)
 	}
 	return &nodeCfg, nil
 }
@@ -115,7 +126,7 @@ func fatal(msg string, err error) {
 // Bootstrap provides startup logic in a real environment
 func Bootstrap(centralPath, nodePath, logPath string, level slog.Level, opts state.NylonOptions) {
 	tunables := state.DefaultRouterTunables()
-	centralCfg, err := readCentralConfig(centralPath, nodePath, &tunables)
+	centralCfg, err := readCentralConfig(context.Background(), centralPath, nodePath, &tunables)
 	if err != nil {
 		fatal("failed to read central config", err)
 	}

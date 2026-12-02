@@ -169,3 +169,40 @@ func TestHTTPPrefixHealthClosesResponseBody(t *testing.T) {
 		})
 	}
 }
+
+func TestPingPrefixHealthMetricOverridePreservesFailures(t *testing.T) {
+	monitor := &pingPrefixHealthMonitor{hasMetricOverride: true, metricOverride: 10}
+	for _, metric := range []uint32{INF, 250, INF} {
+		monitor.lastMetric.Store(metric)
+		want := uint32(10)
+		if metric == INF {
+			want = INF
+		}
+		if got := monitor.GetMetric(); got != want {
+			t.Fatalf("health metric %d: got %d, want %d", metric, got, want)
+		}
+	}
+}
+
+func TestPingPrefixHealthSetupErrorDemotes(t *testing.T) {
+	monitor := &pingPrefixHealthMonitor{
+		log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		prefix:      netip.MustParsePrefix("10.0.0.0/24"),
+		addr:        netip.MustParseAddr("10.0.0.1"),
+		bindIf:      "nylon-test0",
+		delay:       10 * time.Millisecond,
+		maxFailures: 1,
+		stop:        make(chan struct{}),
+	}
+	monitor.lastMetric.Store(250)
+	go monitor.run()
+	defer monitor.Stop()
+
+	assert.Eventually(t, func() bool {
+		return monitor.lastMetric.Load() == INF
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestPrefixHealthWrapperNilGetPrefix(t *testing.T) {
+	assert.Equal(t, netip.Prefix{}, PrefixHealthWrapper{}.GetPrefix())
+}

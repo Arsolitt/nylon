@@ -45,7 +45,7 @@ func TestBundleUnbundle(t *testing.T) {
 		Clients: []ClientCfg{
 			{NodeCfg{
 				Id:     "blah",
-				PubKey: NyPublicKey{},
+				PubKey: GenerateKey().Pubkey(),
 				Prefixes: []PrefixHealthWrapper{
 					{
 						&StaticPrefixHealth{
@@ -83,7 +83,7 @@ func TestBundleTamper(t *testing.T) {
 		Clients: []ClientCfg{
 			{NodeCfg{
 				Id:     "blah",
-				PubKey: NyPublicKey{},
+				PubKey: GenerateKey().Pubkey(),
 				Prefixes: []PrefixHealthWrapper{
 					{
 						&StaticPrefixHealth{

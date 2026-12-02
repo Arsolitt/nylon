@@ -1,6 +1,8 @@
 package state
 
 import (
+	"fmt"
+	"math"
 	"net/netip"
 	"strings"
 	"testing"
@@ -253,6 +255,10 @@ func TestTunablesOverridesRejected(t *testing.T) {
 		"router_tunables:\n  handshake_stale_warn: 151s\n  handshake_stale_demote: 150s\n",
 		"router_tunables:\n  handshake_stale_warn: 160s\n",
 		"router_tunables:\n  link_dead_threshold: 1ms\n",
+		"router_tunables:\n  loss_metric_gain: .nan\n",
+		"router_tunables:\n  loss_metric_cap: .inf\n",
+		"router_tunables:\n  loss_demotion_threshold: -.inf\n",
+		"router_tunables:\n  link_switch_deadband: .nan\n",
 	}
 	for _, src := range cases {
 		var cfg LocalCfg
@@ -292,4 +298,94 @@ func TestTunablesDefaultsLossMetric(t *testing.T) {
 	assert.Equal(t, 10.0, def.LossMetricGain)
 	assert.Equal(t, 10.0, def.LossMetricCap)
 	assert.Equal(t, 1.1, def.LinkSwitchDeadband, "the deadband default is unchanged")
+}
+
+func goldenObfProfile() *ObfProfile {
+	return &ObfProfile{
+		Jc:   5,
+		Jmin: 250,
+		Jmax: 800,
+		S1:   32,
+		S2:   28,
+		S3:   20,
+		S4:   16,
+		H1:   ObfHeaderRange{Min: 100, Max: 5000000},
+		H2:   ObfHeaderRange{Min: 10000000, Max: 200000000},
+		H3:   ObfHeaderRange{Min: 400000000, Max: 800000000},
+		H4:   ObfHeaderRange{Min: 1000000000, Max: 2100000000},
+	}
+}
+
+func TestObfProfileValidate(t *testing.T) {
+	assert.NoError(t, goldenObfProfile().Validate())
+	assert.NoError(t, (&ObfProfile{}).Validate())
+
+	t.Run("s1 above uint16", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.S1 = 70000
+		assert.ErrorContains(t, p.Validate(), "s1")
+	})
+	t.Run("s4 above uint16", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.S4 = 65536
+		assert.ErrorContains(t, p.Validate(), "s4")
+	})
+	t.Run("overlapping headers", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.H4 = ObfHeaderRange{Min: 1, Max: 150}
+		assert.ErrorContains(t, p.Validate(), "overlaps")
+	})
+	t.Run("adjacent headers", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.H4 = ObfHeaderRange{Min: 200000001, Max: 300000000}
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("zero ranges are unset", func(t *testing.T) {
+		p := &ObfProfile{
+			H1: ObfHeaderRange{},
+			H2: ObfHeaderRange{},
+			H3: ObfHeaderRange{},
+			H4: ObfHeaderRange{},
+		}
+		assert.NoError(t, p.Validate())
+	})
+}
+
+func TestObfPeerParamsValidate(t *testing.T) {
+	validSpec := "<b 0xc0ff><b 0x00000001><b 0x08><r 8><b 0x00><b 0x00><b 0x0040><b 0x00><b 0x01><t><r 40>"
+	assert.NoError(t, (&ObfPeerParams{
+		Protocol: "quic",
+		I1:       validSpec,
+		I2:       "<b 0xff><d><t>",
+		I3:       "<ds><dz 2><rc 4><rd 6>",
+	}).Validate())
+	assert.NoError(t, (&ObfPeerParams{}).Validate())
+
+	for _, spec := range []string{"<r -8>", "<rc -1>", "<rd -2>", "<dz -3>", "<b 0xff><r -1>"} {
+		p := &ObfPeerParams{I4: spec}
+		assert.Error(t, p.Validate(), spec)
+	}
+	for _, spec := range []string{"<r>", "<r x>", "<nope 1>", "<>", "<b>", "<b 0xabc>", "<b zz>", "<r 8"} {
+		p := &ObfPeerParams{I5: spec}
+		assert.Error(t, p.Validate(), spec)
+	}
+
+	overflow := fmt.Sprintf("<r %d><r 1>", math.MaxInt)
+	p := &ObfPeerParams{I1: overflow}
+	assert.Error(t, p.Validate())
+}
+
+func TestExpandCentralConfigSkipsInvalidAddresses(t *testing.T) {
+	valid := netip.MustParseAddr("192.0.2.1")
+	cfg := CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{
+			Id:        "router",
+			Addresses: []netip.Addr{{}, valid},
+		},
+	}}}
+
+	assert.NotPanics(t, func() { ExpandCentralConfig(&cfg) })
+	if assert.Len(t, cfg.Routers[0].Prefixes, 1) {
+		assert.Equal(t, AddrToPrefix(valid), cfg.Routers[0].Prefixes[0].GetPrefix())
+	}
 }

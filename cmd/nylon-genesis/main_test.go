@@ -218,3 +218,106 @@ func TestGenerateUnknownProtocolFails(t *testing.T) {
 		t.Errorf("no output file should be created on error; stat err = %v", statErr)
 	}
 }
+
+func TestGenerateRejectsNegativeMTU(t *testing.T) {
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	err := run(defaultPreset, false, "quic", -1, "node-a", false, outPath, false)
+	if err == nil {
+		t.Fatal("expected an error for negative mtu, got nil")
+	}
+	if !strings.Contains(err.Error(), "must be >= 0") {
+		t.Errorf("error should explain the negative mtu: %v", err)
+	}
+	if _, statErr := os.Stat(outPath); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("no output file should be created on error; stat err = %v", statErr)
+	}
+}
+
+func TestGenerateRejectsTinyMTU(t *testing.T) {
+	for _, random := range []bool{false, true} {
+		name := "preset profile"
+		if random {
+			name = "random profile"
+		}
+		t.Run(name, func(t *testing.T) {
+			outPath := filepath.Join(t.TempDir(), "out.yaml")
+			err := run(defaultPreset, random, "quic", 100, "node-a", false, outPath, false)
+			if err == nil {
+				t.Fatal("expected an error for mtu 100, got nil")
+			}
+			for _, want := range []string{"100", "maximum I-packet size"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error should contain %q: %v", want, err)
+				}
+			}
+			if _, statErr := os.Stat(outPath); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("no output file should be created on error; stat err = %v", statErr)
+			}
+		})
+	}
+}
+
+func TestGenerateDefaultMTUProducesNonFallbackChains(t *testing.T) {
+	// mtu 0 selects the preset default; the chains must still be real.
+	cfg := generate(t, defaultPreset, false, "quic", 0, "node-a,node-b", false)
+
+	if len(cfg.Routers) != 2 {
+		t.Fatalf("expected exactly 2 routers, got %d", len(cfg.Routers))
+	}
+	for i, r := range cfg.Routers {
+		if r.Obf == nil {
+			t.Fatalf("routers[%d].Obf is nil", i)
+		}
+		for j, seq := range []string{r.Obf.I1, r.Obf.I2, r.Obf.I3, r.Obf.I4, r.Obf.I5} {
+			if seq == "" {
+				continue
+			}
+			if seq == fallbackCPS {
+				t.Errorf("routers[%d].Obf.I%d is the bare %q fallback", i, j+1, fallbackCPS)
+			}
+			if n := amnezigo.CPSLength(seq); n <= minChainBytes {
+				t.Errorf("routers[%d].Obf.I%d is %d bytes, not a real chain", i, j+1, n)
+			}
+		}
+	}
+}
+
+func TestValidatePeerChainsRejectsFallback(t *testing.T) {
+	valid := "<b 0x01020304><rd 4>"
+	for _, tc := range []struct {
+		name    string
+		params  *state.ObfPeerParams
+		wantErr bool
+	}{
+		{
+			name:    "bare fallback",
+			params:  &state.ObfPeerParams{I1: valid, I2: fallbackCPS, I3: valid, I4: valid, I5: valid},
+			wantErr: true,
+		},
+		{
+			name:    "chain at fallback length",
+			params:  &state.ObfPeerParams{I1: valid, I2: "<rd 4>", I3: valid, I4: valid, I5: valid},
+			wantErr: true,
+		},
+		{
+			name:    "empty template I5 is allowed",
+			params:  &state.ObfPeerParams{I1: valid, I2: valid, I3: valid, I4: valid, I5: ""},
+			wantErr: false,
+		},
+		{
+			name:    "fallback embedded in a larger chain is allowed",
+			params:  &state.ObfPeerParams{I1: "<rd 5><t>", I2: valid, I3: valid, I4: valid, I5: valid},
+			wantErr: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePeerChains([]string{"node-a"}, map[string]*state.ObfPeerParams{"node-a": tc.params})
+			if tc.wantErr && err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/base64"
 	"testing"
 
 	"github.com/goccy/go-yaml"
@@ -37,4 +38,23 @@ port: abcd
 	y1 := LocalCfg{}
 	err := yaml.Unmarshal([]byte(x1), &y1)
 	assert.ErrorContains(t, err, "cannot unmarshal string")
+}
+
+func TestKeyUnmarshalRejectsInvalidLength(t *testing.T) {
+	for _, size := range []int{31, 33} {
+		text := base64.StdEncoding.EncodeToString(make([]byte, size))
+
+		var priv NyPrivateKey
+		err := priv.UnmarshalText([]byte(text))
+		assert.ErrorContains(t, err, "invalid key length")
+
+		var pub NyPublicKey
+		err = pub.UnmarshalText([]byte(text))
+		assert.ErrorContains(t, err, "invalid key length")
+	}
+
+	var priv NyPrivateKey
+	valid := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	assert.NoError(t, priv.UnmarshalText([]byte(valid)))
+	assert.Equal(t, NyPrivateKey{}, priv)
 }

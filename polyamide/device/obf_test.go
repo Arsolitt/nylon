@@ -156,3 +156,19 @@ func TestPairObfHeaderMismatch(t *testing.T) {
 		// expected: classification drop
 	}
 }
+
+// TestObfChainRejectsNegativeLengths checks that every length-taking builder
+// refuses negative values; negatives otherwise reach make() with a negative
+// size during handshake setup.
+func TestObfChainRejectsNegativeLengths(t *testing.T) {
+	for _, spec := range []string{"<r -8>", "<rc -8>", "<rd -8>", "<dz -1>"} {
+		if chain, err := newObfChain(spec); err == nil {
+			t.Errorf("newObfChain(%q) = %+v, want error", spec, chain)
+		}
+	}
+	for _, spec := range []string{"<r 0>", "<rc 1>", "<rd 2>", "<dz 4>"} {
+		if _, err := newObfChain(spec); err != nil {
+			t.Errorf("newObfChain(%q) failed: %v", spec, err)
+		}
+	}
+}

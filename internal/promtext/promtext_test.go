@@ -80,3 +80,53 @@ func TestValueFormatting(t *testing.T) {
 		}
 	}
 }
+
+func TestLabelValueEscaping(t *testing.T) {
+	tests := []struct {
+		name  string
+		label string
+		want  string
+	}{
+		{"plain", "write", "write"},
+		{"backslash", `C:\path`, `C:\\path`},
+		{"quote", `say "hi"`, `say \"hi\"`},
+		{"newline", "line1\nline2", `line1\nline2`},
+		{"tab", "a\tb", "a\tb"},
+		{"nul", "a\x00b", "a\x00b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			New(&buf).Metric("m", "h.", "gauge", map[string]string{"k": tt.label}, 1)
+			want := "m{k=\"" + tt.want + "\"} 1\n"
+			if !strings.HasSuffix(buf.String(), want) {
+				t.Errorf("output missing %q\ngot:\n%s", want, buf.String())
+			}
+		})
+	}
+}
+
+func TestHelpEscaping(t *testing.T) {
+	tests := []struct {
+		name string
+		help string
+		want string
+	}{
+		{"plain", "help text", "help text"},
+		{"backslash", `a\b`, `a\\b`},
+		{"newline", "a\nb", `a\nb`},
+		{"quote", `say "hi"`, `say "hi"`},
+		{"tab", "a\tb", "a\tb"},
+		{"nul", "a\x00b", "a\x00b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			New(&buf).Metric("m", tt.help, "gauge", nil, 1)
+			want := "# HELP m " + tt.want + "\n# TYPE m gauge\n"
+			if !strings.HasPrefix(buf.String(), want) {
+				t.Errorf("output missing prefix %q\ngot:\n%s", want, buf.String())
+			}
+		})
+	}
+}

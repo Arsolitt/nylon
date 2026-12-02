@@ -1,12 +1,17 @@
 package core
 
 import (
+	"fmt"
+	"math"
 	"net/netip"
 	"testing"
 
+	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/nylon/protocol"
 	"github.com/encodeous/nylon/state"
 	"github.com/gaissmai/bart"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // tcTestNylon builds a Nylon with Forward/Exit tables mirroring
@@ -98,4 +103,107 @@ func TestTCLocalExitUncoveredSelfAggregateDstIsTerminal(t *testing.T) {
 	if assert.True(t, ok) {
 		assert.Equal(t, state.NodeId("node-b"), entry.Nh, "no mesh nexthop for an uncovered dst")
 	}
+}
+
+// tcControlDevice returns a bare Device (no I/O, no default filters) so tests
+// can replay the Nylon-installed traffic-control filters in isolation.
+func tcControlDevice() *device.Device {
+	return &device.Device{Log: device.NewLogger(device.LogLevelSilent, "tc-test: ")}
+}
+
+// tcRunFilters mirrors TCBatch: filters run in reverse install order and the
+// first non-pass action wins.
+func tcRunFilters(dev *device.Device, elem *device.TCElement) device.TCAction {
+	if !elem.ParsePacket() || !elem.Validate() {
+		return device.TcDrop
+	}
+	for i := len(dev.TCFilters) - 1; i >= 0; i-- {
+		act, err := dev.TCFilters[i](dev, elem)
+		if err != nil {
+			return device.TcDrop
+		}
+		if act != device.TcPass {
+			return act
+		}
+	}
+	return device.TcPass
+}
+
+// tcControlElement builds a NyProtoId frame shaped like SendNylonBundle's.
+func tcControlElement() *device.TCElement {
+	elem := &device.TCElement{Buffer: new([device.MaxMessageSize]byte)}
+	elem.InitPacket(NyProtoId, device.PolyHeaderSize)
+	return elem
+}
+
+// tcIPv4Element builds a minimal outbound IPv4 packet for dst.
+func tcIPv4Element(dst [4]byte) *device.TCElement {
+	elem := &device.TCElement{Buffer: new([device.MaxMessageSize]byte)}
+	elem.Packet = elem.Buffer[device.MessageTransportHeaderSize : device.MessageTransportHeaderSize+20]
+	elem.Packet[0] = 4 << 4
+	elem.Packet[3] = 20 // total length
+	elem.Packet[8] = 64 // TTL
+	copy(elem.Packet[16:20], dst[:])
+	return elem
+}
+
+func TestTCRoutingFiltersSkipNylonControlFrames(t *testing.T) {
+	controlPeer := new(device.Peer)
+	defaultPeer := new(device.Peer)
+
+	for _, nh := range []state.NodeId{"node-b", "node-a"} {
+		for _, systemRouting := range []bool{false, true} {
+			t.Run(fmt.Sprintf("nh=%s/systemRouting=%v", nh, systemRouting), func(t *testing.T) {
+				n := tcTestNylon("node-b", map[netip.Prefix]RouteTableEntry{
+					pfx("0.0.0.0/0"):     {Nh: nh, Peer: defaultPeer},
+					pfx("10.100.0.2/32"): {Nh: "node-b"},
+				})
+				n.UseSystemRouting = systemRouting
+				n.Device = tcControlDevice()
+				n.InstallTC()
+
+				// The control frame's GetDst() is 0.0.0.0, inside the route.
+				entry, ok := n.router.Tables.Load().Forward.Lookup(netip.IPv4Unspecified())
+				require.True(t, ok)
+				require.Same(t, defaultPeer, entry.Peer)
+				assert.Equal(t, nh == "node-b", n.tcLocalExit(netip.IPv4Unspecified()),
+					"0.0.0.0 is a local exit only for a self-originated default route")
+
+				// An outgoing probe/route update must pass the Nylon filters so
+				// the device's own AllowedIPs filter can send it to its peer; it
+				// must not be bounced or rewritten to the default next hop.
+				out := tcControlElement()
+				out.ToPeer = controlPeer
+				assert.Equal(t, device.TcPass, tcRunFilters(n.Device, out))
+				assert.Same(t, controlPeer, out.ToPeer)
+
+				// An incoming control frame is consumed by the protocol
+				// consumer before any routing filter can see it.
+				in := tcControlElement()
+				in.FromPeer = controlPeer
+				assert.Equal(t, device.TcDrop, tcRunFilters(n.Device, in))
+
+				// Ordinary IPv4 traffic still follows the covering route. A
+				// self-originated default is an exit route and bounces instead.
+				if nh != "node-b" {
+					v4 := tcIPv4Element([4]byte{8, 8, 8, 8})
+					assert.Equal(t, device.TcForward, tcRunFilters(n.Device, v4))
+					assert.Same(t, defaultPeer, v4.ToPeer)
+				}
+			})
+		}
+	}
+}
+
+func TestSendNylonBundleRejectsOversizedPadding(t *testing.T) {
+	n := &Nylon{}
+	dev := &device.Device{Log: device.NewLogger(device.LogLevelSilent, "tc-test: ")}
+	dev.PopulatePools()
+	require.NoError(t, dev.IpcSet(fmt.Sprintf("s4=%d\nh1=1\nh2=2\nh3=3\nh4=4\n\n", math.MaxUint16)))
+	require.Equal(t, uint32(math.MaxUint16), dev.TransportPadding())
+	n.Device = dev
+
+	err := n.SendNylonBundle(&protocol.TransportBundle{}, nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "padding")
 }

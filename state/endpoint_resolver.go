@@ -19,10 +19,15 @@ type dnsLookup interface {
 // EndpointResolver centrally owns resolved endpoint state for a Nylon instance.
 // Cache entries are shared by every link configured with the same address.
 type EndpointResolver struct {
-	dns   dnsLookup
-	mu    sync.RWMutex
-	cache map[string]*endpointResolution
+	dns     dnsLookup
+	mu      sync.RWMutex
+	cache   map[string]*endpointResolution
+	timeout time.Duration // zero means defaultEndpointResolveTimeout
 }
+
+// defaultEndpointResolveTimeout bounds the SRV phase and the A/AAAA fallback
+// separately, so a slow SRV query cannot expire the fallback budget.
+const defaultEndpointResolveTimeout = 5 * time.Second
 
 type endpointResolution struct {
 	mu      sync.RWMutex
@@ -75,11 +80,10 @@ func (r *EndpointResolver) Resolve(endpoint string, expiry time.Duration) (netip
 		return value, nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if target, srvPort, err := r.dns.ResolveSRV(ctx, "nylon", "udp", host); err == nil {
-		if addrs, err := r.dns.ResolveName(ctx, target); err == nil && len(addrs) > 0 {
+	srvCtx, srvCancel := context.WithTimeout(context.Background(), r.timeoutOrDefault())
+	if target, srvPort, err := r.dns.ResolveSRV(srvCtx, "nylon", "udp", host); err == nil {
+		if addrs, err := r.dns.ResolveName(srvCtx, target); err == nil && len(addrs) > 0 {
+			srvCancel()
 			value = netip.AddrPortFrom(addrs[0], srvPort)
 			entry.mu.Lock()
 			entry.updated = time.Now()
@@ -88,8 +92,11 @@ func (r *EndpointResolver) Resolve(endpoint string, expiry time.Duration) (netip
 			return value, nil
 		}
 	}
+	srvCancel()
 
-	addrs, err := r.dns.ResolveName(ctx, host)
+	nameCtx, nameCancel := context.WithTimeout(context.Background(), r.timeoutOrDefault())
+	defer nameCancel()
+	addrs, err := r.dns.ResolveName(nameCtx, host)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
@@ -177,15 +184,21 @@ func parseEndpoint(value string) (host string, port uint16, err error) {
 		return "", 0, fmt.Errorf("invalid endpoint %q", value)
 	}
 	if addr, err := netip.ParseAddrPort(value); err == nil {
+		if addr.Port() == 0 {
+			return "", 0, fmt.Errorf("invalid endpoint %q: port must be between 1 and 65535", value)
+		}
 		return addr.Addr().String(), addr.Port(), nil
 	}
 	if addr, err := netip.ParseAddr(value); err == nil {
 		return addr.String(), uint16(DefaultPort), nil
 	}
 
-	host, portString, err := net.SplitHostPort(value)
-	if err != nil {
+	host, portString, splitErr := net.SplitHostPort(value)
+	if splitErr != nil {
 		if strings.Contains(value, ":") {
+			return "", 0, fmt.Errorf("invalid endpoint %q: %w", value, splitErr)
+		}
+		if err := validateEndpointHost(value); err != nil {
 			return "", 0, fmt.Errorf("invalid endpoint %q: %w", value, err)
 		}
 		return value, uint16(DefaultPort), nil
@@ -194,5 +207,58 @@ func parseEndpoint(value string) (host string, port uint16, err error) {
 	if err != nil {
 		return "", 0, fmt.Errorf("invalid port: %w", err)
 	}
+	if portValue == 0 {
+		return "", 0, fmt.Errorf("invalid endpoint %q: port must be between 1 and 65535", value)
+	}
+	if err := validateEndpointHost(host); err != nil {
+		return "", 0, fmt.Errorf("invalid endpoint %q: %w", value, err)
+	}
 	return host, uint16(portValue), nil
+}
+
+func validateEndpointHost(host string) error {
+	if host == "" {
+		return fmt.Errorf("host is empty")
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+
+	name := strings.TrimSuffix(host, ".")
+	if name == "" {
+		return fmt.Errorf("invalid hostname")
+	}
+	if len(name) > 253 {
+		return fmt.Errorf("invalid hostname: longer than 253 bytes")
+	}
+	numeric := true
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("invalid hostname: label length must be between 1 and 63 bytes")
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("invalid hostname: label must not start or end with a hyphen")
+		}
+		for i := range label {
+			c := label[i]
+			switch {
+			case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '-':
+				numeric = false
+			case c >= '0' && c <= '9':
+			default:
+				return fmt.Errorf("invalid hostname: character %q is not allowed", c)
+			}
+		}
+	}
+	if numeric {
+		return fmt.Errorf("invalid hostname: numeric host is not an IP address")
+	}
+	return nil
+}
+
+func (r *EndpointResolver) timeoutOrDefault() time.Duration {
+	if r.timeout > 0 {
+		return r.timeout
+	}
+	return defaultEndpointResolveTimeout
 }

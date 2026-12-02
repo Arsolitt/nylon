@@ -28,6 +28,7 @@ const observabilityTimeout = time.Second
 type observabilityServer struct {
 	server    *http.Server
 	listener  net.Listener
+	logger    *slog.Logger
 	closeOnce sync.Once
 }
 
@@ -59,10 +60,8 @@ func (n *Nylon) startObservability() error {
 
 	obs := &observabilityServer{
 		listener: listener,
-		server: &http.Server{
-			Handler:           mux,
-			ReadHeaderTimeout: 5 * time.Second,
-		},
+		logger:   obsLog,
+		server:   observabilityHTTPServer(mux),
 	}
 	n.observability = obs
 	obsLog.Info("observability server started", "address", listener.Addr())
@@ -80,11 +79,24 @@ func (n *Nylon) startObservability() error {
 	return nil
 }
 
+// observabilityHTTPServer bounds request headers, response writes, and idle
+// keep-alives so a stalled scrape cannot pin a handler forever.
+func observabilityHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
 func (o *observabilityServer) close() {
 	o.closeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = o.server.Shutdown(ctx)
+		if err := o.server.Shutdown(ctx); err != nil {
+			o.logger.Warn("observability server shutdown incomplete", "error", err)
+		}
 	})
 }
 
@@ -97,27 +109,37 @@ func (n *Nylon) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, "ok\n")
 }
 
-func (n *Nylon) statusSnapshot(ctx context.Context) (*protocol.StatusResponse, error) {
-	result := make(chan *protocol.StatusResponse, 1)
+// dispatchResult runs fn on the dispatch loop and returns its value, bounded
+// by ctx and daemon shutdown. Shared router state must only be read inside fn:
+// ApplyCentralConfig rewrites it from the same loop without a lock.
+func dispatchResult[T any](n *Nylon, ctx context.Context, fn func() T) (T, error) {
+	var zero T
+	result := make(chan T, 1)
 	select {
 	case n.DispatchChannel <- func() error {
-		result <- handleStatus(n, &protocol.StatusRequest{}).GetStatus()
+		result <- fn()
 		return nil
 	}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return zero, ctx.Err()
 	case <-n.Context.Done():
-		return nil, context.Cause(n.Context)
+		return zero, context.Cause(n.Context)
 	}
 
 	select {
-	case status := <-result:
-		return status, nil
+	case value := <-result:
+		return value, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return zero, ctx.Err()
 	case <-n.Context.Done():
-		return nil, context.Cause(n.Context)
+		return zero, context.Cause(n.Context)
 	}
+}
+
+func (n *Nylon) statusSnapshot(ctx context.Context) (*protocol.StatusResponse, error) {
+	return dispatchResult(n, ctx, func() *protocol.StatusResponse {
+		return handleStatus(n, &protocol.StatusRequest{}).GetStatus()
+	})
 }
 
 func (n *Nylon) handleReady(logger *slog.Logger, w http.ResponseWriter, r *http.Request) {
@@ -161,19 +183,24 @@ func (n *Nylon) handleMetrics(logger *slog.Logger, w http.ResponseWriter, r *htt
 	}, 1)
 }
 
-func (n *Nylon) handleDiscovery(w http.ResponseWriter, _ *http.Request) {
+func (n *Nylon) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	_, port, err := net.SplitHostPort(n.ObservabilityAddr)
 	if err != nil {
 		http.Error(w, "service discovery unavailable", http.StatusInternalServerError)
 		return
 	}
-	groups := make([]discoveryGroup, 0)
-	for _, node := range n.GetNodes() {
-		targets := make([]string, 0, len(node.Addresses))
-		for _, addr := range node.Addresses {
-			targets = append(targets, net.JoinHostPort(addr.String(), port))
-		}
-		if len(targets) != 0 {
+	ctx, cancel := context.WithTimeout(r.Context(), observabilityTimeout)
+	defer cancel()
+	groups, err := dispatchResult(n, ctx, func() []discoveryGroup {
+		groups := make([]discoveryGroup, 0)
+		for _, node := range n.GetNodes() {
+			targets := make([]string, 0, len(node.Addresses))
+			for _, addr := range node.Addresses {
+				targets = append(targets, net.JoinHostPort(addr.String(), port))
+			}
+			if len(targets) == 0 {
+				continue
+			}
 			nodeType := "router"
 			if n.IsClient(node.Id) {
 				nodeType = "passive"
@@ -186,6 +213,11 @@ func (n *Nylon) handleDiscovery(w http.ResponseWriter, _ *http.Request) {
 				},
 			})
 		}
+		return groups
+	})
+	if err != nil {
+		http.Error(w, "service discovery unavailable", http.StatusServiceUnavailable)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(groups)

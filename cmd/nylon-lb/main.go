@@ -108,7 +108,11 @@ LoadBalancer Service.`,
 		},
 	}
 
-	cmd.Version = buildinfo.Version
+	// buildinfo.String() appends the link-time commit; cobra's default
+	// template would prefix it with "nylon-lb version ", so print it exactly
+	// as the other nylon CLIs do.
+	cmd.Version = buildinfo.String()
+	cmd.SetVersionTemplate("{{.Version}}\n")
 
 	cmd.Flags().StringArrayVar(&opts.pools, "pool", nil, "named IPv4 pool to allocate LoadBalancer ingress IPs from (repeatable; name=cidr, e.g. shared=10.110.0.0/24)")
 	cmd.Flags().StringArrayVar(&opts.excludes, "exclude", nil, "pool IP to never allocate (repeatable; e.g. a probe address that must stay free)")
@@ -200,7 +204,17 @@ func run(opts *lbOptions) (err error) {
 	if err != nil {
 		return fmt.Errorf("building kube clientset: %w", err)
 	}
-	factory := informers.NewSharedInformerFactory(clientset, opts.resync)
+	// rest.Config.Timeout bounds request-scoped calls (including the
+	// controller's List/UpdateStatus), but it would also cut long-running
+	// watches, so informers get a copy with no client-level deadline; the
+	// watch context still bounds their lifetime.
+	informerCfg := rest.CopyConfig(cfg)
+	informerCfg.Timeout = 0
+	informerClientset, err := kubernetes.NewForConfig(informerCfg)
+	if err != nil {
+		return fmt.Errorf("building kube informer clientset: %w", err)
+	}
+	factory := informers.NewSharedInformerFactory(informerClientset, opts.resync)
 
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -214,15 +228,17 @@ func run(opts *lbOptions) (err error) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// writePrefixFile assumes the dir exists, so create it before the speaker
-	// ever runs (the DaemonSet mounts it, but bare-binary runs need this).
-	if err := os.MkdirAll(opts.prefixesDir, 0o755); err != nil {
-		return fmt.Errorf("creating prefixes dir %s: %w", opts.prefixesDir, err)
+	// writePrefixFile assumes the dir exists, so the speaker creates it before
+	// it ever runs (the DaemonSet mounts it, but bare-binary runs need this).
+	// The allocator needs neither the directory nor the binder.
+	speaker, err := newSpeakerFor(opts, clientset, factory, pools, nodeName, logger, metrics)
+	if err != nil {
+		return err
 	}
 
-	// Both components register their informer handlers at construction, so
-	// both are built unconditionally — a disabled component just never runs.
-	// Harmless: the handlers only enqueue keys, and Run is what drains.
+	// The controller registers informer handlers at construction, so it is
+	// built even when --allocator=false (harmless: handlers only enqueue keys,
+	// and Run is what drains). The speaker is built only when enabled.
 	controller := NewController(ControllerOptions{
 		Client:   clientset,
 		Factory:  factory,
@@ -233,34 +249,13 @@ func run(opts *lbOptions) (err error) {
 		Metrics:  metrics,
 	})
 
-	var binder AddrBinder
-	if opts.bindInterface != "" {
-		binder, err = newNetlinkBinder(opts.bindInterface, pools)
-		if err != nil {
-			return err
-		}
-	}
-	speaker, err := NewSpeaker(SpeakerOptions{
-		Client:      clientset,
-		Factory:     factory,
-		Pools:       pools,
-		LBClass:     opts.lbClass,
-		PrefixesDir: opts.prefixesDir,
-		NodeName:    nodeName,
-		Binder:      binder,
-		Logger:      logger.With("module", log.ScopeSpeaker),
-		Resync:      opts.resync,
-		Metrics:     metrics,
-	})
-	if err != nil {
-		return fmt.Errorf("building speaker: %w", err)
-	}
-
 	// The health server starts BEFORE cache sync so readiness is actually
 	// observable: /healthz answers 200 as soon as the process serves
 	// (liveness = process alive), /readyz stays 503 until the informer
 	// caches sync (readiness = able to reconcile), and /metrics exposes the
-	// metric set.
+	// metric set. /readyz is not leader-aware: an ex-leader exits the
+	// process immediately after losing the Lease (see runAllocatorElected),
+	// so the endpoint goes away rather than serving a stale Ready.
 	var synced atomic.Bool
 	var healthSrv *http.Server
 	if opts.healthAddr != "" {
@@ -309,7 +304,7 @@ func run(opts *lbOptions) (err error) {
 		}
 	}()
 
-	if opts.speaker {
+	if speaker != nil {
 		// The speaker runs on EVERY replica, never leader-elected: announce
 		// placement is per-node state (Cluster policy announces from every
 		// node; Local policy needs each node's own endpoint view), and the
@@ -344,6 +339,45 @@ func run(opts *lbOptions) (err error) {
 	}
 
 	return nil
+}
+
+// newSpeakerFor builds the per-node announcer, or returns nil when
+// --speaker=false. Constructing the speaker requires (and creates) the
+// prefixes directory and may need the netlink binder, so an allocator-only
+// replica on a node that has neither must not pay that cost.
+func newSpeakerFor(opts *lbOptions, client kubernetes.Interface, factory informers.SharedInformerFactory, pools *PoolSet, nodeName string, logger *slog.Logger, metrics *Metrics) (*Speaker, error) {
+	if !opts.speaker {
+		return nil, nil
+	}
+	// writePrefixFile assumes the dir exists, so create it before the speaker
+	// ever runs (the DaemonSet mounts it, but bare-binary runs need this).
+	if err := os.MkdirAll(opts.prefixesDir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating prefixes dir %s: %w", opts.prefixesDir, err)
+	}
+	var binder AddrBinder
+	if opts.bindInterface != "" {
+		var err error
+		binder, err = newNetlinkBinder(opts.bindInterface, pools)
+		if err != nil {
+			return nil, err
+		}
+	}
+	speaker, err := NewSpeaker(SpeakerOptions{
+		Client:      client,
+		Factory:     factory,
+		Pools:       pools,
+		LBClass:     opts.lbClass,
+		PrefixesDir: opts.prefixesDir,
+		NodeName:    nodeName,
+		Binder:      binder,
+		Logger:      logger.With("module", log.ScopeSpeaker),
+		Resync:      opts.resync,
+		Metrics:     metrics,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("building speaker: %w", err)
+	}
+	return speaker, nil
 }
 
 // runAllocatorElected starts the allocator under a Lease so exactly one
@@ -388,7 +422,21 @@ func runAllocatorElected(ctx context.Context, controller *Controller, clientset 
 				if metrics != nil {
 					metrics.Leader.Store(0)
 				}
+				// client-go invokes this on every Run exit, including a
+				// shutdown-driven one, so a stopped elector during shutdown is
+				// not an error. An unsolicited loss is fatal: Controller.Run
+				// shuts its workqueue down on return, so it cannot be reused
+				// in-process, and the replica would keep its /readyz port
+				// serving Ready without holding the Lease. Exit non-zero so
+				// the DaemonSet restarts it; logs are written synchronously
+				// and metrics live in memory, so skipping the remaining
+				// defers loses nothing.
+				if !leadershipLossIsFatal(ctx) {
+					logger.Info("allocator leadership released on shutdown", "identity", identity)
+					return
+				}
 				logger.Warn("lost allocator leadership", "identity", identity)
+				os.Exit(1)
 			},
 		},
 		Name: leaseName,
@@ -398,6 +446,13 @@ func runAllocatorElected(ctx context.Context, controller *Controller, clientset 
 		return
 	}
 	elector.Run(ctx)
+}
+
+// leadershipLossIsFatal reports whether the leader elector stopping must
+// terminate the process. client-go calls OnStoppedLeading on every Run exit,
+// so a stop caused by context cancellation (SIGTERM) is not fatal.
+func leadershipLossIsFatal(ctx context.Context) bool {
+	return ctx.Err() == nil
 }
 
 // serviceAccountNamespace reads the in-cluster namespace file, falling back
@@ -430,5 +485,10 @@ func kubeConfig(path string) (*rest.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("building kube client config: %w", err)
 	}
+	// Bound request-scoped API calls so a half-open connection cannot park a
+	// reconciliation worker until leader loss. Leader election uses its own
+	// renew deadline, and run gives informer watches a separate untimed
+	// client, so this does not cut them.
+	cfg.Timeout = 30 * time.Second
 	return cfg, nil
 }

@@ -25,7 +25,17 @@ var reloadCmd = &cobra.Command{
 			os.Exit(1)
 		}
 		if !resp.Ok {
-			fmt.Fprintln(os.Stderr, "Error:", resp.Error)
+			msg := resp.Error
+			if msg == "" {
+				msg = resp.GetReload().GetMessage()
+			}
+			if jsonOut {
+				printJSON(resp)
+			}
+			if msg == "" {
+				msg = "reload rejected"
+			}
+			fmt.Fprintln(os.Stderr, "Error:", msg)
 			os.Exit(1)
 		}
 		if jsonOut {
@@ -44,5 +54,4 @@ func init() {
 	rootCmd.AddCommand(reloadCmd)
 	reloadCmd.Flags().StringP("interface", "i", "nylon", "Interface name")
 	reloadCmd.Flags().Bool("json", false, "Output as JSON")
-	reloadCmd.Flags().String("file", "", "Path to local central config file")
 }

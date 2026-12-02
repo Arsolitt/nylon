@@ -1,10 +1,14 @@
 package core
 
 import (
+	"bytes"
+	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/encodeous/nylon/polyamide/conn"
 	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/nylon/polyamide/tun/tuntest"
 	"github.com/encodeous/nylon/state"
 	"github.com/goccy/go-yaml"
 )
@@ -26,7 +30,10 @@ func testObfProfile() *state.ObfProfile {
 }
 
 func TestObfDeviceIPCNilProfileEmitsCompatDefaults(t *testing.T) {
-	want := "h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n"
+	want := "jc=0\njmin=0\njmax=0\n" +
+		"s1=0\ns2=0\ns3=0\ns4=0\n" +
+		"h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+		"i1=\ni2=\ni3=\ni4=\ni5=\n"
 	if got := obfDeviceIPC(nil, nil); got != want {
 		t.Errorf("obfDeviceIPC(nil, nil) = %q, want %q", got, want)
 	}
@@ -35,7 +42,8 @@ func TestObfDeviceIPCNilProfileEmitsCompatDefaults(t *testing.T) {
 func TestObfDeviceIPCFullProfile(t *testing.T) {
 	want := "jc=2\njmin=50\njmax=90\n" +
 		"s1=30\ns2=25\ns3=15\ns4=10\n" +
-		"h1=100-200\nh2=300-400\nh3=500-600\nh4=700-800\n"
+		"h1=100-200\nh2=300-400\nh3=500-600\nh4=700-800\n" +
+		"i1=\ni2=\ni3=\ni4=\ni5=\n"
 	if got := obfDeviceIPC(testObfProfile(), nil); got != want {
 		t.Errorf("obfDeviceIPC(profile, nil) = %q, want %q", got, want)
 	}
@@ -49,8 +57,10 @@ func TestObfDeviceIPCLocalParams(t *testing.T) {
 	}
 
 	t.Run("compat profile keeps h lines before i lines", func(t *testing.T) {
-		want := "h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
-			"i1=16-28-100-4\ni3=150-3-1\n"
+		want := "jc=0\njmin=0\njmax=0\n" +
+			"s1=0\ns2=0\ns3=0\ns4=0\n" +
+			"h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+			"i1=16-28-100-4\ni2=\ni3=150-3-1\ni4=\ni5=\n"
 		if got := obfDeviceIPC(nil, local); got != want {
 			t.Errorf("obfDeviceIPC(nil, local) = %q, want %q", got, want)
 		}
@@ -60,25 +70,125 @@ func TestObfDeviceIPCLocalParams(t *testing.T) {
 		want := "jc=2\njmin=50\njmax=90\n" +
 			"s1=30\ns2=25\ns3=15\ns4=10\n" +
 			"h1=100-200\nh2=300-400\nh3=500-600\nh4=700-800\n" +
-			"i1=16-28-100-4\ni3=150-3-1\n"
+			"i1=16-28-100-4\ni2=\ni3=150-3-1\ni4=\ni5=\n"
 		if got := obfDeviceIPC(testObfProfile(), local); got != want {
 			t.Errorf("obfDeviceIPC(profile, local) = %q, want %q", got, want)
 		}
 	})
 
-	t.Run("only non-empty specs emit i lines", func(t *testing.T) {
+	t.Run("empty specs emit explicit empty values", func(t *testing.T) {
 		got := obfDeviceIPC(nil, local)
-		for _, forbidden := range []string{"i2=", "i4=", "i5="} {
-			if strings.Contains(got, forbidden) {
-				t.Errorf("obfDeviceIPC emitted %q line for an empty spec: %q", forbidden, got)
+		for _, want := range []string{"i2=\n", "i4=\n", "i5=\n"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("obfDeviceIPC missed %q line for an empty spec: %q", want, got)
 			}
 		}
 	})
 
-	t.Run("empty local params emit no i lines", func(t *testing.T) {
-		want := "h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n"
+	t.Run("removing a spec clears its slot", func(t *testing.T) {
+		got := obfDeviceIPC(nil, &state.ObfPeerParams{Protocol: "quic", I3: "150-3-1"})
+		if strings.Contains(got, "i1=16-28-100-4") {
+			t.Errorf("obfDeviceIPC kept the removed i1 spec: %q", got)
+		}
+		if !strings.Contains(got, "i1=\n") {
+			t.Errorf("obfDeviceIPC did not emit an empty i1 slot: %q", got)
+		}
+	})
+
+	t.Run("empty local params emit empty i lines", func(t *testing.T) {
+		want := "jc=0\njmin=0\njmax=0\n" +
+			"s1=0\ns2=0\ns3=0\ns4=0\n" +
+			"h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+			"i1=\ni2=\ni3=\ni4=\ni5=\n"
 		if got := obfDeviceIPC(nil, &state.ObfPeerParams{Protocol: "quic"}); got != want {
 			t.Errorf("obfDeviceIPC(nil, empty local) = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestObfDeviceIPCResetsVanillaAfterProfile drives the real UAPI setter: the
+// merge must overwrite the previous profile's junk/padding/I-chain state when
+// the config switches back to the vanilla profile.
+func TestObfDeviceIPCResetsVanillaAfterProfile(t *testing.T) {
+	dev := device.NewDevice(
+		tuntest.NewChannelTUN().TUN(),
+		conn.NewDefaultBind(),
+		device.NewLogger(device.LogLevelError, ""),
+	)
+	defer dev.Close()
+
+	local := &state.ObfPeerParams{I1: "<r 12>", I2: "<b 0102>"}
+	if err := dev.IpcSet(obfDeviceIPC(testObfProfile(), local)); err != nil {
+		t.Fatalf("apply non-trivial profile: %v", err)
+	}
+	before, err := dev.IpcGet()
+	if err != nil {
+		t.Fatalf("read device state after profile: %v", err)
+	}
+	for _, want := range []string{
+		"jc=2\n", "jmin=50\n", "jmax=90\n",
+		"s1=30\n", "s2=25\n", "s3=15\n", "s4=10\n",
+		"i1=<r 12>\n", "i2=<b 0102>\n",
+	} {
+		if !strings.Contains(before, want) {
+			t.Fatalf("device state after profile missing %q:\n%s", want, before)
+		}
+	}
+
+	if err := dev.IpcSet(obfDeviceIPC(nil, nil)); err != nil {
+		t.Fatalf("apply vanilla profile: %v", err)
+	}
+	after, err := dev.IpcGet()
+	if err != nil {
+		t.Fatalf("read device state after vanilla: %v", err)
+	}
+	for _, forbidden := range []string{
+		"jc=", "jmin=", "jmax=",
+		"s1=", "s2=", "s3=", "s4=",
+		"i1=", "i2=", "i3=", "i4=", "i5=",
+	} {
+		if strings.Contains(after, forbidden) {
+			t.Errorf("vanilla switch left %q in device state:\n%s", forbidden, after)
+		}
+	}
+	// The device folds equal Min/Max header ranges back to a single value on read.
+	for _, want := range []string{"h1=1\n", "h2=2\n", "h3=3\n", "h4=4\n"} {
+		if !strings.Contains(after, want) {
+			t.Errorf("vanilla switch did not pin %q:\n%s", want, after)
+		}
+	}
+}
+
+func TestLocalRouterRoleGuard(t *testing.T) {
+	newClientNylon := func() *Nylon {
+		n := testNylonWithPrefixes()
+		n.Clients = []state.ClientCfg{{NodeCfg: n.Routers[0].NodeCfg}}
+		n.Routers = nil
+		return n
+	}
+	want := `local id "node" is not a router`
+
+	t.Run("wireguard init", func(t *testing.T) {
+		err := newClientNylon().initWireGuard()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("initWireGuard error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("system apply", func(t *testing.T) {
+		err := newClientNylon().enqueueSystemApply()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("enqueueSystemApply error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("system apply call site logs instead of panicking", func(t *testing.T) {
+		var buf bytes.Buffer
+		n := newClientNylon()
+		n.Log = slog.New(slog.NewTextHandler(&buf, nil))
+		n.requestSystemApply()
+		if !strings.Contains(buf.String(), "is not a router") {
+			t.Fatalf("requestSystemApply log = %q, want the descriptive role error", buf.String())
 		}
 	})
 }

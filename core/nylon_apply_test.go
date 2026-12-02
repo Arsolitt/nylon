@@ -156,6 +156,10 @@ func TestHandleNylonPacketDropsUnknownRetiredPeer(t *testing.T) {
 	})
 }
 
+// testNodeKey is a deterministic non-zero node key; central validation rejects
+// zero public keys, and the local key must match the router entry.
+var testNodeKey = state.NyPrivateKey{1}
+
 func testNylonWithPrefixes(prefixes ...state.PrefixHealthWrapper) *Nylon {
 	id := state.NodeId("node")
 	tunables := state.DefaultRouterTunables()
@@ -164,7 +168,8 @@ func testNylonWithPrefixes(prefixes ...state.PrefixHealthWrapper) *Nylon {
 		ConfigState: state.ConfigState{
 			CentralCfg: testCentralConfig(id, prefixes...),
 			LocalCfg: state.LocalCfg{
-				Id: id,
+				Id:  id,
+				Key: testNodeKey,
 			},
 		},
 		RouterState: &state.RouterState{
@@ -185,6 +190,7 @@ func testCentralConfig(id state.NodeId, prefixes ...state.PrefixHealthWrapper) s
 			{
 				NodeCfg: state.NodeCfg{
 					Id:       id,
+					PubKey:   testNodeKey.Pubkey(),
 					Prefixes: prefixes,
 				},
 			},

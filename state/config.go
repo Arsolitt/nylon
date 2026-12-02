@@ -2,9 +2,12 @@ package state
 
 import (
 	"cmp"
+	"encoding/hex"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,14 +39,36 @@ type ObfProfile struct {
 }
 
 // Validate performs structural load-time checks. Deep parameter validation
-// (padding collisions, header-range viability) belongs to the genesis tool.
+// (padding collisions) belongs to the genesis tool.
 func (p *ObfProfile) Validate() error {
 	if p.Jmin > p.Jmax {
 		return fmt.Errorf("jmin (%d) must not exceed jmax (%d)", p.Jmin, p.Jmax)
 	}
-	for i, h := range [4]ObfHeaderRange{p.H1, p.H2, p.H3, p.H4} {
+	for i, s := range [4]uint32{p.S1, p.S2, p.S3, p.S4} {
+		if s > 65535 {
+			return fmt.Errorf("s%d (%d) must not exceed 65535", i+1, s)
+		}
+	}
+	ranges := [4]ObfHeaderRange{p.H1, p.H2, p.H3, p.H4}
+	for i, h := range ranges {
 		if h.Min > h.Max {
 			return fmt.Errorf("h%d min (%d) must not exceed max (%d)", i+1, h.Min, h.Max)
+		}
+	}
+	// The device accepts identical zero ranges; only configured ranges must
+	// be pairwise disjoint.
+	for i := range ranges {
+		if ranges[i].Min == 0 && ranges[i].Max == 0 {
+			continue
+		}
+		for j := i + 1; j < len(ranges); j++ {
+			if ranges[j].Min == 0 && ranges[j].Max == 0 {
+				continue
+			}
+			if ranges[i].Min <= ranges[j].Max && ranges[j].Min <= ranges[i].Max {
+				return fmt.Errorf("h%d (%d-%d) overlaps h%d (%d-%d)",
+					i+1, ranges[i].Min, ranges[i].Max, j+1, ranges[j].Min, ranges[j].Max)
+			}
 		}
 	}
 	return nil
@@ -58,6 +83,96 @@ type ObfPeerParams struct {
 	I3       string `yaml:",omitempty"`
 	I4       string `yaml:",omitempty"`
 	I5       string `yaml:",omitempty"`
+}
+
+// Validate checks the sender-local I-packet specs. The device parses each
+// "<tag args>" component into a slice length, so a negative length would
+// panic on the first handshake instead of failing at config load.
+func (p *ObfPeerParams) Validate() error {
+	if p == nil {
+		return nil
+	}
+	for i, spec := range [5]string{p.I1, p.I2, p.I3, p.I4, p.I5} {
+		if spec == "" {
+			continue
+		}
+		if err := validateObfSpec(spec); err != nil {
+			return fmt.Errorf("i%d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func validateObfSpec(spec string) error {
+	fixedLen := 0
+	remaining := spec
+	for {
+		start := strings.IndexByte(remaining, '<')
+		if start == -1 {
+			break
+		}
+		end := strings.IndexByte(remaining[start:], '>')
+		if end == -1 {
+			return fmt.Errorf("missing enclosing >")
+		}
+		end += start
+
+		parts := strings.Fields(remaining[start+1 : end])
+		if len(parts) == 0 {
+			return fmt.Errorf("empty tag")
+		}
+		arg := ""
+		if len(parts) > 1 {
+			arg = parts[1]
+		}
+		n, err := obfComponentFixedLen(parts[0], arg)
+		if err != nil {
+			return err
+		}
+		if n > math.MaxInt-fixedLen {
+			return fmt.Errorf("<%s>: computed fixed length overflows", parts[0])
+		}
+		fixedLen += n
+		remaining = remaining[end+1:]
+	}
+	return nil
+}
+
+// obfComponentFixedLen returns the length a component contributes to a
+// zero-length source packet, mirroring the device's obf builders.
+func obfComponentFixedLen(tag, arg string) (int, error) {
+	switch tag {
+	case "b":
+		hexArg := strings.TrimPrefix(arg, "0x")
+		if len(hexArg) == 0 {
+			return 0, fmt.Errorf("<b>: empty argument")
+		}
+		if len(hexArg)%2 != 0 {
+			return 0, fmt.Errorf("<b>: odd amount of symbols")
+		}
+		if _, err := hex.DecodeString(hexArg); err != nil {
+			return 0, fmt.Errorf("<b>: %w", err)
+		}
+		return len(hexArg) / 2, nil
+	case "t":
+		return 4, nil
+	case "r", "rc", "rd", "dz":
+		if arg == "" {
+			return 0, fmt.Errorf("<%s>: missing length argument", tag)
+		}
+		length, err := strconv.Atoi(arg)
+		if err != nil {
+			return 0, fmt.Errorf("<%s>: %w", tag, err)
+		}
+		if length < 0 {
+			return 0, fmt.Errorf("<%s>: length must not be negative, got %d", tag, length)
+		}
+		return length, nil
+	case "d", "ds":
+		return 0, nil
+	default:
+		return 0, fmt.Errorf("unknown tag <%s>", tag)
+	}
 }
 
 type NodeCfg struct {
@@ -475,6 +590,11 @@ func expandNodeAddresses(node *NodeCfg) {
 		prefixes[prefix.GetPrefix()] = struct{}{}
 	}
 	for _, addr := range node.Addresses {
+		// Invalid entries are reported by CentralConfigValidator; AddrToPrefix
+		// panics on them.
+		if !addr.IsValid() {
+			continue
+		}
 		prefix := AddrToPrefix(addr)
 		if _, ok := prefixes[prefix]; ok {
 			continue

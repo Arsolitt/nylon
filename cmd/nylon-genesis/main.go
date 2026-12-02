@@ -101,6 +101,9 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 	if err != nil {
 		return err
 	}
+	if mtu < 0 {
+		return fmt.Errorf("--mtu must be >= 0, got %d (0 selects the preset default %d)", mtu, preset.MTU)
+	}
 	if mtu == 0 {
 		mtu = preset.MTU
 	}
@@ -130,6 +133,9 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 			return fmt.Errorf("internal error: compat profile invalid: %w", err)
 		}
 	} else {
+		if err := validateMTUBudget(mtu, preset.S1); err != nil {
+			return err
+		}
 		if random {
 			// One attempt draws the shared S/H/J (mesh-uniform by
 			// construction) plus one I-set per peer; a draw can collide a
@@ -240,7 +246,67 @@ func generatePeerParams(profile *state.ObfProfile, protocol string, mtu int, pee
 		}
 		peerParams[id] = params
 	}
+	if err := validatePeerChains(peers, peerParams); err != nil {
+		return nil, err
+	}
 	return peerParams, nil
+}
+
+const (
+	// maxISize mirrors amnezigo's unexported calculateMaxISize
+	// (amnezigo/cps.go): mtu - reserve(49) - handshakeSize(149) - s1. The
+	// handshake budget is WGInitiationSize plus one guard byte; neither
+	// amnezigo constant is exported.
+	mtuReserve = 49
+
+	// minChainBytes is amnezigo's smallest CPS length: the bare "<t>"
+	// timestamp tag. A real I-interval must be longer than this.
+	minChainBytes = 4
+	fallbackCPS   = "<t>"
+)
+
+// maxIPacketSize returns the largest I-packet byte length amnezigo can build
+// for the given MTU and S1.
+func maxIPacketSize(mtu, s1 int) int {
+	return mtu - mtuReserve - amnezigo.WGInitiationSize - 1 - s1
+}
+
+// validateMTUBudget rejects an MTU too small for any I-interval: with a
+// maximum at or below the fallback size every candidate collapses to "<t>",
+// silently disabling payload camouflage.
+func validateMTUBudget(mtu, s1 int) error {
+	maxI := maxIPacketSize(mtu, s1)
+	if maxI <= minChainBytes {
+		return fmt.Errorf("--mtu %d is too small: maximum I-packet size would be %d (mtu - %d - %d - s1 %d), which must exceed %d to build a real I1-I5 chain instead of the bare %q fallback",
+			mtu, maxI, mtuReserve, amnezigo.WGInitiationSize+1, s1, minChainBytes, fallbackCPS)
+	}
+	return nil
+}
+
+// validatePeerChains rejects a generated I-set whose intervals are the bare
+// "<t>" fallback or no longer than it, which carries no payload camouflage.
+// Empty intervals are skipped because named templates intentionally leave I5
+// empty; only a requested (non-empty) interval must be a real chain.
+func validatePeerChains(peers []string, peerParams map[string]*state.ObfPeerParams) error {
+	for _, id := range peers {
+		p := peerParams[id]
+		if p == nil {
+			return fmt.Errorf("peer %s: no I-set generated", id)
+		}
+		for i, seq := range []string{p.I1, p.I2, p.I3, p.I4, p.I5} {
+			if seq == "" {
+				continue
+			}
+			n := amnezigo.CPSLength(seq)
+			if seq == fallbackCPS {
+				return fmt.Errorf("peer %s: I%d is the bare %q fallback; refusing to seal a profile without payload camouflage", id, i+1, fallbackCPS)
+			}
+			if n <= minChainBytes {
+				return fmt.Errorf("peer %s: I%d is %d bytes, at most the %d-byte fallback size; refusing to seal a degenerate I-chain", id, i+1, n, minChainBytes)
+			}
+		}
+	}
+	return nil
 }
 
 // generatePeerI draws one peer's I1-I5 until it satisfies the size invariant

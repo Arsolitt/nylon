@@ -32,19 +32,37 @@ const (
 
 type TCFilter func(dev *Device, packet *TCElement) (TCAction, error)
 
+// polyProtoVersion is the pseudo IP version used for polyamide control frames;
+// it must match core.NyProtoId. Only version 4 and 6 frames carry a destination
+// that AllowedIPs.Lookup accepts.
+const polyProtoVersion = 8
+
 func TCFAllowedip(dev *Device, packet *TCElement) (TCAction, error) {
+	if packet == nil || len(packet.Packet) == 0 {
+		return TcDrop, nil
+	}
 	if packet.ToPeer != nil {
 		return TcForward, nil
 	}
-	peer := dev.Allowedips.Lookup(packet.GetDstBytes())
-	if peer != nil {
-		packet.ToPeer = peer
-		//fmt.Printf("fw: %s -> %s\n", packet.GetDst().String(), peer)
-		return TcForward, nil
-	}
+	switch packet.GetIPVersion() {
+	case 4, 6:
+		peer := dev.Allowedips.Lookup(packet.GetDstBytes())
+		if peer != nil {
+			packet.ToPeer = peer
+			//fmt.Printf("fw: %s -> %s\n", packet.GetDst().String(), peer)
+			return TcForward, nil
+		}
 
-	//fmt.Printf("nfw addr: %s\n", packet.GetDst().String())
-	return TcPass, nil
+		//fmt.Printf("nfw addr: %s\n", packet.GetDst().String())
+		return TcPass, nil
+	case polyProtoVersion:
+		// poly control frames are consumed by a later filter; passing them on
+		// keeps control traffic working. Other versions must never reach
+		// TCFBounce, which would inject them into the TUN.
+		return TcPass, nil
+	default:
+		return TcDrop, nil
+	}
 }
 
 func TCFDrop(dev *Device, packet *TCElement) (TCAction, error) {

@@ -67,6 +67,10 @@ type Nylon struct {
 	Device        *device.Device
 	observability *observabilityServer
 
+	// distFetches guards central-config fetches so a stalled repository never
+	// accumulates overlapping requests. Keyed by repository URL.
+	distFetches sync.Map
+
 	// system reconciliation (aliases and routes) runs off the dispatch loop
 	sysApply struct {
 		ops      SysApplyOps
@@ -242,17 +246,37 @@ func (n *Nylon) Init() error {
 		return err
 	}
 
-	// check for central config updates
+	// check for central config updates. The poller is registered
+	// unconditionally so that adding or removing dist: on a live reload starts
+	// or stops polling instead of requiring a restart.
 	if n.CentralCfg.Dist != nil {
 		for _, repo := range n.CentralCfg.Dist.Repos {
-			n.Log.Info("config source", "repo", repo)
+			n.Log.Info("config source", "repo", redactRepoURL(repo))
 		}
-		n.RepeatTask(func() error { return checkForConfigUpdates(n) }, n.CentralUpdateDelay)
 	}
+	n.RepeatTask(func() error { return checkForConfigUpdates(n) }, n.CentralUpdateDelay)
 	if n.DynamicPrefixesDir != "" {
 		go n.watchDynamicPrefixes(n.DynamicPrefixesDir)
 	}
 	return nil
+}
+
+// errShutdownSignal marks a cancellation requested by SIGINT/SIGTERM, which is
+// a clean shutdown rather than a failure.
+var errShutdownSignal = errors.New("received shutdown signal")
+
+// terminationCause maps the context cause recorded at shutdown to the error
+// returned by Start: a signal is clean, every other cancellation is reported so
+// the process can exit non-zero.
+func terminationCause(cause error) error {
+	if errors.Is(cause, errShutdownSignal) {
+		return nil
+	}
+	if cause == nil {
+		// A nil cause cannot prove a signal shutdown, so it is not clean.
+		return context.Canceled
+	}
+	return cause
 }
 
 func (n *Nylon) Start() error {
@@ -266,20 +290,17 @@ func (n *Nylon) Start() error {
 
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(c)
 	go func() {
 		select {
 		case <-c:
-			n.Cancel(errors.New("received shutdown signal"))
+			n.Cancel(errShutdownSignal)
 		case <-n.Context.Done():
 			return
 		}
 	}()
 
-	err := n.mainLoop()
-	if err != nil {
-		return err
-	}
-	return nil
+	return n.mainLoop()
 }
 
 func (n *Nylon) Stop() {
@@ -320,8 +341,9 @@ func (n *Nylon) mainLoop() error {
 			n.AppliedSystem.Aliases = out.appliedAliases
 			n.AppliedSystem.Routes = out.appliedRoutes
 			if out.err != nil {
+				// Do not enqueue an immediate retry: a persistent failure would
+				// turn into a fork/exec loop. The periodic reconciler retries.
 				n.Log.Warn("runtime reconciliation incomplete; will retry", "err", out.err)
-				n.sysApply.pending = true
 			}
 			if n.sysApply.pending {
 				n.sysApply.pending = false
@@ -332,7 +354,8 @@ func (n *Nylon) mainLoop() error {
 		}
 	}
 endLoop:
-	n.Log.Info("stopped main loop", "reason", context.Cause(n.Context).Error())
+	cause := context.Cause(n.Context)
+	n.Log.Info("stopped main loop", "reason", cause)
 	n.Stop()
 	n.Log.Info("cleaning up modules")
 	err := n.Cleanup()
@@ -340,7 +363,7 @@ endLoop:
 		n.Log.Error("error occurred during Stop: ", "error", err)
 	}
 	n.Log.Info("stopped")
-	return nil
+	return terminationCause(cause)
 }
 
 func (n *Nylon) Cleanup() error {

@@ -19,6 +19,8 @@ type recordingTun struct {
 	mu     sync.Mutex
 	seqs   []uint32 // 4-byte payload of each delivered frame
 	calls  []int    // frames per Write call
+	lens   []int    // length of each delivered frame
+	caps   []int    // capacity of each delivered frame
 	events chan tun.Event
 
 	// writeGate, when non-nil, blocks every Write call until it is closed. It
@@ -43,6 +45,8 @@ func (t *recordingTun) Write(bufs [][]byte, offset int) (int, error) {
 	t.calls = append(t.calls, len(bufs))
 	for _, b := range bufs {
 		t.seqs = append(t.seqs, binary.BigEndian.Uint32(b[offset:]))
+		t.lens = append(t.lens, len(b))
+		t.caps = append(t.caps, cap(b))
 	}
 	return len(bufs), nil
 }
@@ -75,6 +79,18 @@ func (t *recordingTun) delivered() []uint32 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return append([]uint32(nil), t.seqs...)
+}
+
+func (t *recordingTun) frameCaps() []int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]int(nil), t.caps...)
+}
+
+func (t *recordingTun) frameLens() []int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]int(nil), t.lens...)
 }
 
 // newBounceDevice builds a Device with one TUN writer queue and no writer
@@ -137,6 +153,87 @@ func TestTunWriterCoalescesQueuedBatches(t *testing.T) {
 	}
 }
 
+// TestTunWriteVectorOver128Flows pins the bound on a single TUN write. The
+// drain can append a full group after a partial one, so 255 frames can
+// accumulate; the writer must split that across calls instead of handing it to
+// the GRO path, whose item tables hold exactly maxTunWriteBatch flows and panic
+// on the next one. Every frame must still arrive exactly once, in order.
+func TestTunWriteVectorOver128Flows(t *testing.T) {
+	dev, rec := newBounceDevice(t)
+	tcs := NewTCState()
+
+	// A first group of 127 followed by a full group makes the drain append past
+	// the batch size before it stops.
+	dev.enqueueBounceWrite(tcs, bounceElems(dev, 0, maxTunWriteBatch-1))
+	dev.enqueueBounceWrite(tcs, bounceElems(dev, maxTunWriteBatch-1, maxTunWriteBatch))
+	const total = 2*maxTunWriteBatch - 1
+
+	dev.tun.wg.Add(1)
+	go dev.RoutineTUNWriter(0, dev.tun.writers[0])
+	defer func() {
+		close(dev.tun.writers[0].stop)
+		dev.tun.wg.Wait()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for rec.frameCount() < total && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := rec.frameCount(); got != total {
+		t.Fatalf("writer delivered %d/%d frames", got, total)
+	}
+	if got := rec.maxFramesPerCall(); got > maxTunWriteBatch {
+		t.Fatalf("write call carried %d frames, want at most %d", got, maxTunWriteBatch)
+	}
+	seqs := rec.delivered()
+	for i, seq := range seqs {
+		if seq != uint32(i) {
+			t.Fatalf("delivery order broken at frame %d: got %d", i, seq)
+		}
+	}
+}
+
+// TestTunWriterAddsGROHeadroom pins the frames the writer hands to the TUN:
+// logical length unchanged, but a full message buffer of capacity so userspace
+// GRO can extend them in place. With cap == len GRO refuses every coalesce and
+// the batch degenerates to one syscall per frame.
+func TestTunWriterAddsGROHeadroom(t *testing.T) {
+	dev, rec := newBounceDevice(t)
+	tcs := NewTCState()
+
+	const frames = 4
+	dev.enqueueBounceWrite(tcs, bounceElems(dev, 0, frames))
+
+	dev.tun.wg.Add(1)
+	go dev.RoutineTUNWriter(0, dev.tun.writers[0])
+	defer func() {
+		close(dev.tun.writers[0].stop)
+		dev.tun.wg.Wait()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for rec.frameCount() < frames && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := rec.frameCount(); got != frames {
+		t.Fatalf("writer delivered %d/%d frames", got, frames)
+	}
+
+	caps := rec.frameCaps()
+	lens := rec.frameLens()
+	if len(caps) != frames || len(lens) != frames {
+		t.Fatalf("recorded %d caps and %d lengths, want %d", len(caps), len(lens), frames)
+	}
+	for i, c := range caps {
+		if c != MaxMessageSize {
+			t.Fatalf("frame %d has capacity %d, want %d (GRO headroom)", i, c, MaxMessageSize)
+		}
+		if lens[i] >= c {
+			t.Fatalf("frame %d length %d does not stay right-sized below capacity %d", i, lens[i], c)
+		}
+	}
+}
+
 // TestBounceQueueFramesBounded floods a writer queue that no writer is draining
 // and pins three invariants: the queue is bounded in frames, every dropped
 // frame is counted, and the frames that survive are an in-order prefix (the
@@ -191,7 +288,9 @@ drained:
 
 // TestBounceQueueFramesRightSized pins that a queued bounce frame is a
 // right-sized copy of its packet, not a reference to a full 64 KiB message
-// buffer: the queue's memory is its frame count times its frame size.
+// buffer: the queue's memory is its frame count times its frame size. The GRO
+// headroom is not reserved per queued frame; it is added per bounded write
+// batch (see TestTunWriterAddsGROHeadroom).
 func TestBounceQueueFramesRightSized(t *testing.T) {
 	dev, _ := newBounceDevice(t)
 	tcs := NewTCState()
@@ -216,8 +315,12 @@ func TestBounceQueueFramesRightSized(t *testing.T) {
 		t.Fatalf("queued frame buffer is %d bytes, want %d (offset %d + %d-byte payload)",
 			got, want, frame.offset, payload)
 	}
-	if limit := MaxMessageSize / 4; len(frame.buf) >= limit {
-		t.Fatalf("queued frame pins %d bytes, want less than %d", len(frame.buf), limit)
+	if cap(frame.buf) < len(frame.buf) {
+		t.Fatalf("queued frame cap %d is below len %d", cap(frame.buf), len(frame.buf))
+	}
+	if got := cap(frame.buf); got != len(frame.buf) {
+		t.Fatalf("queued frame reserves %d bytes for a %d-byte frame; GRO headroom belongs to the write batch",
+			got, len(frame.buf))
 	}
 	if got := binary.BigEndian.Uint32(frame.buf[frame.offset:]); got != seq {
 		t.Fatalf("queued frame carries sequence %d, want %d", got, seq)

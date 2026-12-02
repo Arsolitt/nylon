@@ -39,20 +39,35 @@ type sysApplyOutcome struct {
 // request, so a reconciliation that is already in flight only marks the
 // incoming one as pending instead of blocking the caller.
 func (n *Nylon) requestSystemApply() {
+	if err := n.enqueueSystemApply(); err != nil {
+		n.Log.Error("cannot reconcile system state", "err", err)
+	}
+}
+
+// enqueueSystemApply validates the local node role and queues the OS-level
+// request. A local id that is not a router returns a descriptive error instead
+// of panicking; programmatic callers may reach this before startup validation
+// runs.
+func (n *Nylon) enqueueSystemApply() error {
+	localNode, err := n.localRouterNode()
+	if err != nil {
+		return err
+	}
 	if n.NoNetConfigure || n.NoTun || n.Device == nil {
-		return
+		return nil
 	}
 	if n.sysApply.inFlight {
 		n.sysApply.pending = true
-		return
+		return nil
 	}
 	n.sysApply.inFlight = true
 	n.sysApply.requests <- sysApplyRequest{
-		desiredAliases: slices.Clone(n.GetRouter(n.LocalCfg.Id).Addresses),
+		desiredAliases: slices.Clone(localNode.Addresses),
 		desiredRoutes:  n.ComputeSysRouteTable(),
 		appliedAliases: slices.Clone(n.AppliedSystem.Aliases),
 		appliedRoutes:  slices.Clone(n.AppliedSystem.Routes),
 	}
+	return nil
 }
 
 // RoutineSystemApply performs the OS-level reconciliation on its own goroutine

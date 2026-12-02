@@ -66,9 +66,21 @@ func TestDynamicPrefixAnnounceAndWithdraw(t *testing.T) {
 	waitForDynamicPrefix(t, errs, a, b, vip, false)
 }
 
+type dynamicPrefixObservation int
+
+const (
+	// dynamicPrefixPresent means a advertises the prefix and b routes it.
+	dynamicPrefixPresent dynamicPrefixObservation = iota
+	// dynamicPrefixAbsent means at least one node confirmed the prefix is
+	// gone; both probes completed.
+	dynamicPrefixAbsent
+	// dynamicPrefixTimeout means a probe never ran, so nothing was learned.
+	dynamicPrefixTimeout
+)
+
 // waitForDynamicPrefix polls (via Dispatch, so reads race-free) until node a
 // has/hasn't advertised the prefix and node b has/hasn't selected a route
-// for it.
+// for it. A dispatch that never runs is a failure, not an absence.
 func waitForDynamicPrefix(t *testing.T, errs <-chan error, a, b *core.Nylon, prefix netip.Prefix, want bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -78,15 +90,24 @@ func waitForDynamicPrefix(t *testing.T, errs <-chan error, a, b *core.Nylon, pre
 			t.Fatal(err)
 		default:
 		}
-		if dynamicPrefixState(a, b, prefix) == want {
-			return
+		switch dynamicPrefixState(a, b, prefix) {
+		case dynamicPrefixTimeout:
+			t.Fatalf("timed out observing dynamic prefix %s: main loop did not dispatch", prefix)
+		case dynamicPrefixPresent:
+			if want {
+				return
+			}
+		case dynamicPrefixAbsent:
+			if !want {
+				return
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for dynamic prefix %s want=%v", prefix, want)
 }
 
-func dynamicPrefixState(a, b *core.Nylon, prefix netip.Prefix) bool {
+func dynamicPrefixState(a, b *core.Nylon, prefix netip.Prefix) dynamicPrefixObservation {
 	aState := make(chan bool, 1)
 	bState := make(chan bool, 1)
 	a.Dispatch(func() error {
@@ -99,18 +120,20 @@ func dynamicPrefixState(a, b *core.Nylon, prefix netip.Prefix) bool {
 		bState <- ok
 		return nil
 	})
+	var advertised bool
 	select {
-	case advertised := <-aState:
-		if !advertised {
-			return false
-		}
+	case advertised = <-aState:
 	case <-time.After(2 * time.Second):
-		return false
+		return dynamicPrefixTimeout
 	}
+	var routed bool
 	select {
-	case routed := <-bState:
-		return routed
+	case routed = <-bState:
 	case <-time.After(2 * time.Second):
-		return false
+		return dynamicPrefixTimeout
 	}
+	if advertised && routed {
+		return dynamicPrefixPresent
+	}
+	return dynamicPrefixAbsent
 }

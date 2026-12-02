@@ -15,6 +15,13 @@ const (
 	NyProtoId = 8
 )
 
+// isIPVersion reports whether ver carries an IPv4 or IPv6 packet. NyProtoId
+// frames use a different version and must not enter IP routing: GetDst reports
+// 0.0.0.0 for them, which a covering default route would match.
+func isIPVersion(ver int) bool {
+	return ver == 4 || ver == 6
+}
+
 // polyamide traffic control for nylon
 
 func (n *Nylon) InstallTC() {
@@ -44,6 +51,9 @@ func (n *Nylon) InstallTC() {
 	// bounce back packets if using system routing
 	if n.UseSystemRouting {
 		n.Device.InstallFilter(func(dev *device.Device, packet *device.TCElement) (device.TCAction, error) {
+			if !isIPVersion(packet.GetIPVersion()) {
+				return device.TcPass, nil
+			}
 			if packet.Incoming() {
 				// bounce incoming packets
 				//dev.Log.Verbosef("BounceFwd packet: %v -> %v", packet.GetSrc(), packet.GetDst())
@@ -53,6 +63,9 @@ func (n *Nylon) InstallTC() {
 		})
 		// forward only outgoing packets based on the routing table
 		n.Device.InstallFilter(func(dev *device.Device, packet *device.TCElement) (device.TCAction, error) {
+			if !isIPVersion(packet.GetIPVersion()) {
+				return device.TcPass, nil
+			}
 			entry, ok := n.router.Tables.Load().Forward.Lookup(packet.GetDst())
 			if ok && !packet.Incoming() {
 				if entry.Blackhole {
@@ -69,6 +82,9 @@ func (n *Nylon) InstallTC() {
 	} else {
 		// forward packets based on the routing table
 		n.Device.InstallFilter(func(dev *device.Device, packet *device.TCElement) (device.TCAction, error) {
+			if !isIPVersion(packet.GetIPVersion()) {
+				return device.TcPass, nil
+			}
 			entry, ok := n.router.Tables.Load().Forward.Lookup(packet.GetDst())
 			if ok {
 				if entry.Blackhole {
@@ -85,7 +101,10 @@ func (n *Nylon) InstallTC() {
 
 		// handle TTL
 		n.Device.InstallFilter(func(dev *device.Device, packet *device.TCElement) (device.TCAction, error) {
-			if packet.Incoming() && (packet.GetIPVersion() == 4 || packet.GetIPVersion() == 6) {
+			if !isIPVersion(packet.GetIPVersion()) {
+				return device.TcPass, nil
+			}
+			if packet.Incoming() {
 				// allow traceroute to figure out the route
 				ttl := packet.GetTTL()
 				if ttl >= 1 {
@@ -107,6 +126,11 @@ func (n *Nylon) InstallTC() {
 
 	// bounce back packets destined for the current node
 	n.Device.InstallFilter(func(dev *device.Device, packet *device.TCElement) (device.TCAction, error) {
+		// NyProtoId frames carry no address; GetDst would report 0.0.0.0, which
+		// a self-originated default route makes a local exit.
+		if !isIPVersion(packet.GetIPVersion()) {
+			return device.TcPass, nil
+		}
 		// we should only accept packets destined to us, but not our passive clients
 		if n.tcLocalExit(packet.GetDst()) {
 			if n.DBG_trace_tc {
@@ -135,6 +159,9 @@ func (n *Nylon) InstallTC() {
 // longest-match and forwards instead of bouncing. Held (blackholed)
 // more-specifics are excluded so the forward filter drops them rather than
 // letting a covering aggregate resurrect delivery.
+//
+// Callers must only pass IPv4/IPv6 destinations: non-IP frames report
+// 0.0.0.0 and are filtered by protocol version before this lookup.
 func (n *Nylon) tcLocalExit(dst netip.Addr) bool {
 	entry, ok := n.router.Tables.Load().Forward.Lookup(dst)
 	return ok && entry.Nh == n.Id && !entry.Blackhole
@@ -149,6 +176,20 @@ func (n *Nylon) SendNylonBundle(pkt *protocol.TransportBundle, endpoint conn.End
 	padding := n.Device.TransportPadding()
 	tce.Padding = padding
 	offset := int(padding) + device.MessageTransportOffsetContent + device.PolyHeaderSize
+	// InitPacket slices the frame at padding+MessageTransportHeaderSize and the
+	// marshal below writes at offset, so padding+19 plus the payload must fit
+	// the message buffer (its length is device.MaxMessageSize). A padding this
+	// large would otherwise panic on the first control send.
+	if offset > len(tce.Buffer) {
+		n.Device.PutMessageBuffer(tce.Buffer)
+		n.Device.PutTCElement(tce)
+		return fmt.Errorf("transport padding %d exceeds the %d-byte message limit", padding, device.MaxMessageSize)
+	}
+	if size := proto.Size(pkt); offset+size > len(tce.Buffer) {
+		n.Device.PutMessageBuffer(tce.Buffer)
+		n.Device.PutTCElement(tce)
+		return fmt.Errorf("transport bundle of %d bytes with padding %d exceeds the %d-byte message limit", size, padding, device.MaxMessageSize)
+	}
 	buf, err := proto.MarshalOptions{
 		Deterministic: true,
 	}.MarshalAppend(tce.Buffer[offset:offset], pkt)
