@@ -193,16 +193,19 @@ func (p *Pool) broadcast() netip.Addr {
 	return netip.AddrFrom4([4]byte{byte(u >> 24), byte(u >> 16), byte(u >> 8), byte(u)})
 }
 
-// Allocate returns the lowest address in the pool that is neither reserved
-// (network + broadcast + excludes) nor already taken. Allocation state is
-// DERIVED from live Services by the caller and never stored, so Allocate is
-// a pure function of taken.
-func (p *Pool) Allocate(taken map[netip.Addr]struct{}) (netip.Addr, bool) {
+// Allocate returns the lowest address in the pool that is not reserved by
+// reserved and not already taken. reserved is the allocatability predicate
+// for one address: Pool.Reserved for a single pool, PoolSet.Reserved when the
+// pool may overlap others, so an address that is the network or broadcast of
+// ANY containing pool is never handed out. Allocation state is DERIVED from
+// live Services by the caller and never stored, so Allocate is a pure
+// function of taken and reserved.
+func (p *Pool) Allocate(taken map[netip.Addr]struct{}, reserved func(netip.Addr) bool) (netip.Addr, bool) {
 	first := networkUint(p.network().As4()) + 1
 	last := networkUint(p.broadcast().As4())
 	for u := first; u < last; u++ {
 		addr := netip.AddrFrom4([4]byte{byte(u >> 24), byte(u >> 16), byte(u >> 8), byte(u)})
-		if p.Reserved(addr) {
+		if reserved(addr) {
 			continue
 		}
 		if _, bad := taken[addr]; bad {

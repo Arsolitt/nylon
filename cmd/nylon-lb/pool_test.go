@@ -69,7 +69,7 @@ func TestPoolAllocateLowestFree(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ip, ok := pool.Allocate(tt.taken)
+			ip, ok := pool.Allocate(tt.taken, pool.Reserved)
 			assert.Equal(t, tt.wantOK, ok)
 			assert.Equal(t, tt.wantIP, ip)
 		})
@@ -79,12 +79,12 @@ func TestPoolAllocateLowestFree(t *testing.T) {
 	// increasing order, then fails.
 	taken := map[netip.Addr]struct{}{}
 	for i := 1; i <= 6; i++ {
-		ip, ok := pool.Allocate(taken)
+		ip, ok := pool.Allocate(taken, pool.Reserved)
 		require.True(t, ok, "allocation %d of 6 usable addresses failed", i)
 		assert.Equal(t, netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}), ip, "allocation %d", i)
 		taken[ip] = struct{}{}
 	}
-	_, ok := pool.Allocate(taken)
+	_, ok := pool.Allocate(taken, pool.Reserved)
 	assert.False(t, ok, "seventh allocation must fail after all 6 usable addresses")
 }
 
@@ -92,12 +92,12 @@ func TestPoolAllocateSkipsExcludes(t *testing.T) {
 	pool, err := ParsePool("192.0.2.0/29", []string{"192.0.2.1"})
 	require.NoError(t, err)
 
-	ip, ok := pool.Allocate(nil)
+	ip, ok := pool.Allocate(nil, pool.Reserved)
 	assert.True(t, ok)
 	assert.Equal(t, mustAddr(t, "192.0.2.2"), ip, "excluded .1 must be skipped")
 
 	// With .2 and .3 taken, allocation lands on .4, still never on .1.
-	ip, ok = pool.Allocate(takenOf("192.0.2.2", "192.0.2.3"))
+	ip, ok = pool.Allocate(takenOf("192.0.2.2", "192.0.2.3"), pool.Reserved)
 	assert.True(t, ok)
 	assert.Equal(t, mustAddr(t, "192.0.2.4"), ip)
 }
@@ -186,7 +186,7 @@ func TestParsePoolMasksPrefix(t *testing.T) {
 	// masked network.
 	pool, err := ParsePool("10.0.0.77/29", nil)
 	require.NoError(t, err)
-	ip, ok := pool.Allocate(nil)
+	ip, ok := pool.Allocate(nil, pool.Reserved)
 	assert.True(t, ok)
 	assert.Equal(t, mustAddr(t, "10.0.0.73"), ip)
 }
@@ -203,7 +203,7 @@ func TestParsePoolSetValid(t *testing.T) {
 
 	shared, ok := pools.Get("shared")
 	require.True(t, ok, "shared pool must resolve")
-	ip, ok := shared.Allocate(takenOf("192.0.2.1", "192.0.2.2"))
+	ip, ok := shared.Allocate(takenOf("192.0.2.1", "192.0.2.2"), pools.Reserved)
 	require.True(t, ok)
 	assert.Equal(t, mustAddr(t, "192.0.2.3"), ip,
 		"the containing pool's exclude (.1) must be skipped")
@@ -299,12 +299,12 @@ func TestPoolSetExcludeScopedToContainingPool(t *testing.T) {
 	private, ok := pools.Get("private")
 	require.True(t, ok)
 
-	ip, ok := shared.Allocate(nil)
+	ip, ok := shared.Allocate(nil, pools.Reserved)
 	require.True(t, ok)
 	assert.Equal(t, mustAddr(t, "192.0.2.2"), ip,
 		"the excluded .1 must be skipped inside the containing pool")
 
-	ip, ok = private.Allocate(nil)
+	ip, ok = private.Allocate(nil, pools.Reserved)
 	require.True(t, ok)
 	assert.Equal(t, mustAddr(t, "198.51.100.1"), ip,
 		"the exclude must not leak into the sibling pool")
@@ -339,4 +339,43 @@ func TestPoolSetReservedAndExcluded(t *testing.T) {
 	assert.True(t, pools.Reserved(mustAddr(t, "192.0.2.0")), "shared network address is reserved")
 	assert.False(t, pools.Reserved(mustAddr(t, "192.0.2.8")))
 	assert.False(t, pools.Excluded(mustAddr(t, "192.0.2.8")))
+}
+
+// With overlapping pools, an address that is the network or broadcast of one
+// pool can be an ordinary host of another. Allocation must skip it: the
+// pool-set predicate reserves it even though the selected pool alone would
+// consider it usable.
+func TestPoolSetAllocateSkipsReservationsFromOverlappingPools(t *testing.T) {
+	pools, err := ParsePoolSet(
+		[]string{"wide=192.0.2.0/27", "narrow=192.0.2.8/29"},
+		nil,
+	)
+	require.NoError(t, err)
+	wide, ok := pools.Get("wide")
+	require.True(t, ok)
+
+	// .8 and .15 are the narrow pool's network and broadcast addresses but
+	// lie inside the wide pool's usable range; only the narrow pool reserves
+	// them, so the per-pool predicate would hand them out.
+	assert.False(t, wide.Reserved(mustAddr(t, "192.0.2.8")), "wide pool alone sees .8 as usable")
+	assert.False(t, wide.Reserved(mustAddr(t, "192.0.2.15")), "wide pool alone sees .15 as usable")
+	assert.True(t, pools.Reserved(mustAddr(t, "192.0.2.8")), "narrow network reserves .8")
+	assert.True(t, pools.Reserved(mustAddr(t, "192.0.2.15")), "narrow broadcast reserves .15")
+
+	ip, ok := wide.Allocate(takenOf(
+		"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4",
+		"192.0.2.5", "192.0.2.6", "192.0.2.7",
+	), pools.Reserved)
+	require.True(t, ok)
+	assert.Equal(t, mustAddr(t, "192.0.2.9"), ip,
+		"the overlapping pool's network address must not be allocated")
+
+	taken := make(map[netip.Addr]struct{})
+	for i := 1; i <= 14; i++ {
+		taken[netip.AddrFrom4([4]byte{192, 0, 2, byte(i)})] = struct{}{}
+	}
+	ip, ok = wide.Allocate(taken, pools.Reserved)
+	require.True(t, ok)
+	assert.Equal(t, mustAddr(t, "192.0.2.16"), ip,
+		"the overlapping pool's broadcast address must not be allocated")
 }

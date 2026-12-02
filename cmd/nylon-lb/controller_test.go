@@ -698,6 +698,88 @@ func TestControllerDuplicateIngressConvergesToOneOwner(t *testing.T) {
 		"the lowest-key holder must keep the duplicate and the other must reassign")
 }
 
+// Duplicate ingress with more than two holders must still converge on exactly
+// one owner: the deterministic lowest-key holder keeps the address and every
+// other holder reassigns to a distinct one.
+func TestControllerDuplicateIngressConvergesWithManyHolders(t *testing.T) {
+	cs, _, _ := ctrlHarness(t, mustPoolSet(t))
+
+	names := []string{"aaa", "bbb", "ccc", "ddd"}
+	for _, name := range names {
+		svc := ctrlService(name, ctrlWithPool("test"))
+		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.1"}}
+		_, err := cs.CoreV1().Services("default").Create(context.Background(), svc, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	assert.Eventually(t, func() bool {
+		seen := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			ips := ctrlStatusIngress(t, cs, name)
+			if len(ips) != 1 {
+				return false
+			}
+			seen[ips[0]] = struct{}{}
+		}
+		return len(seen) == len(names) &&
+			slices.Equal(ctrlStatusIngress(t, cs, "aaa"), []string{"192.0.2.1"})
+	}, 5*time.Second, 50*time.Millisecond,
+		"the lowest-key holder must keep the duplicate and every other holder must reassign")
+}
+
+// An address reserved by any containing pool must not be kept: .15 is the
+// broadcast of the narrow pool but an ordinary host of the wide pool, so a
+// wide Service that acquired it must be reassigned.
+func TestControllerOverlappingPoolReservedIngressReassigned(t *testing.T) {
+	pools, err := ParsePoolSet(
+		[]string{"wide=192.0.2.0/27", "narrow=192.0.2.8/29"},
+		nil,
+	)
+	require.NoError(t, err)
+	cs, _, _ := ctrlHarness(t, pools)
+
+	seeded := ctrlService("web", ctrlWithPool("wide"))
+	seeded.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.15"}}
+	_, err = cs.CoreV1().Services("default").Create(context.Background(), seeded, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	ctrlAwaitIngress(t, cs, "web", "192.0.2.1")
+}
+
+// A spec.loadBalancerIP that is an ordinary host of the selected pool but
+// the network or broadcast address of an overlapping pool is refused with a
+// BadLoadBalancerIP warning; the Service still allocates from its own pool.
+func TestControllerOverlappingPoolRejectsReservedRequestedIP(t *testing.T) {
+	tests := []struct {
+		name      string
+		requested string
+	}{
+		{name: "network of the overlapping pool", requested: "192.0.2.8"},
+		{name: "broadcast of the overlapping pool", requested: "192.0.2.15"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pools, err := ParsePoolSet(
+				[]string{"wide=192.0.2.0/27", "narrow=192.0.2.8/29"},
+				nil,
+			)
+			require.NoError(t, err)
+			cs, rec, _ := ctrlHarness(t, pools)
+
+			_, err = cs.CoreV1().Services("default").Create(
+				context.Background(),
+				ctrlService("req", ctrlWithPool("wide"), func(s *corev1.Service) {
+					s.Spec.LoadBalancerIP = tt.requested
+				}),
+				metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			ctrlAwaitIngress(t, cs, "req", "192.0.2.1")
+			ctrlAwaitEvent(t, rec, "BadLoadBalancerIP")
+		})
+	}
+}
+
 // A status conflict must surface as a reconcile error so the worker's single
 // AddRateLimited call records it. The old nil return let processNextWorkItem
 // Forget the key, pinning conflict retries to the 5 ms base delay.
