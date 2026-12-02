@@ -564,17 +564,25 @@ func handleTrace(n *Nylon, rw *bufio.ReadWriter) error {
 		}
 		return device.ErrIPCStatusHandled
 	}
-	// Send initial OK
-	if err := writeResponse(rw, &protocol.IpcResponse{Ok: true}); err != nil {
-		return err
-	}
+	// Register before acknowledging: events emitted in the window between the
+	// OK response and registration would otherwise be lost, because the client
+	// starts producing them as soon as it observes the ack. Registration also
+	// fails once the trace has closed (shutdown); report that rather than
+	// acknowledging a stream that will never carry events.
 	// Socket writes stay on this handler goroutine. The queue plus buffered
 	// channel keep a client that stops reading from blocking Submit callers.
 	ch := make(chan interface{}, traceQueueSize)
 	if !n.Trace.register(ch) {
+		if err := writeResponse(rw, errResponse("tracing unavailable: trace closed")); err != nil {
+			return err
+		}
 		return device.ErrIPCStatusHandled
 	}
 	defer n.Trace.Unregister(ch)
+	// Send initial OK once the subscription is live.
+	if err := writeResponse(rw, &protocol.IpcResponse{Ok: true}); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
