@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -40,11 +41,15 @@ func setupTwoNodeHarness(t *testing.T) (*VirtualHarness, chan error) {
 	return vh, errs
 }
 
-func ipcCall(t *testing.T, n *core.Nylon, req *protocol.IpcRequest) *protocol.IpcResponse {
-	t.Helper()
+// ipcCall performs one IPC request and hands the outcome back to the caller so
+// that assertions run on the test goroutine, never on a dispatch or spawned
+// goroutine where require would call Goexit.
+func ipcCall(n *core.Nylon, req *protocol.IpcRequest) (*protocol.IpcResponse, error) {
 	m := protojson.MarshalOptions{EmitUnpopulated: true}
 	data, err := m.Marshal(req)
-	require.NoError(t, err)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
 	data = append(data, '\n')
 
 	var outBuf bytes.Buffer
@@ -53,12 +58,21 @@ func ipcCall(t *testing.T, n *core.Nylon, req *protocol.IpcRequest) *protocol.Ip
 		bufio.NewWriter(&outBuf),
 	)
 	err = core.HandleNylonIPC(n, rw)
-	require.True(t, errors.Is(err, device.ErrIPCStatusHandled), "unexpected error: %v", err)
+	if !errors.Is(err, device.ErrIPCStatusHandled) {
+		return nil, fmt.Errorf("handle ipc call: expected %v, got %v", device.ErrIPCStatusHandled, err)
+	}
 
 	resp := &protocol.IpcResponse{}
 	um := protojson.UnmarshalOptions{DiscardUnknown: true}
-	require.NoError(t, um.Unmarshal(outBuf.Bytes(), resp))
-	return resp
+	if err := um.Unmarshal(outBuf.Bytes(), resp); err != nil {
+		return nil, fmt.Errorf("unmarshal response: %w", err)
+	}
+	return resp, nil
+}
+
+type ipcOutcome struct {
+	resp *protocol.IpcResponse
+	err  error
 }
 
 func TestIPCStatus(t *testing.T) {
@@ -70,9 +84,10 @@ func TestIPCStatus(t *testing.T) {
 	time.Sleep(3 * time.Second)
 
 	a := vh.Nylons[vh.IndexOf("a")].Load()
-	resp := ipcCall(t, a, &protocol.IpcRequest{
+	resp, err := ipcCall(a, &protocol.IpcRequest{
 		Request: &protocol.IpcRequest_Status{Status: &protocol.StatusRequest{}},
 	})
+	require.NoError(t, err)
 
 	assert.True(t, resp.Ok)
 	s := resp.GetStatus()
@@ -113,9 +128,10 @@ func TestIPCProbeReportsTimeout(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	a := vh.Nylons[vh.IndexOf("a")].Load()
-	resp := ipcCall(t, a, &protocol.IpcRequest{
+	resp, err := ipcCall(a, &protocol.IpcRequest{
 		Request: &protocol.IpcRequest_Probe{Probe: &protocol.ProbeRequest{PeerId: "b", TimeoutMs: 100}},
 	})
+	require.NoError(t, err)
 
 	require.True(t, resp.Ok, resp.Error)
 	results := resp.GetProbe().GetResults()
@@ -147,18 +163,19 @@ func TestIPCReloadConfig(t *testing.T) {
 
 	a := vh.Nylons[vh.IndexOf("a")].Load()
 	a.ConfigPath = tmpFile
-	done := make(chan *protocol.IpcResponse, 1)
+	done := make(chan ipcOutcome, 1)
 	go func() {
-		resp := ipcCall(t, a, &protocol.IpcRequest{
+		resp, err := ipcCall(a, &protocol.IpcRequest{
 			Request: &protocol.IpcRequest_Reload{Reload: &protocol.ReloadRequest{}},
 		})
-		done <- resp
+		done <- ipcOutcome{resp: resp, err: err}
 	}()
 
 	select {
-	case resp := <-done:
-		assert.True(t, resp.Ok)
-		r := resp.GetReload()
+	case out := <-done:
+		require.NoError(t, out.err)
+		assert.True(t, out.resp.Ok)
+		r := out.resp.GetReload()
 		assert.Equal(t, protocol.ReloadResult_NOOP, r.Result)
 	case err := <-errs:
 		t.Fatal(err)
@@ -175,9 +192,10 @@ func TestIPCProbeNonNeighbour(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	a := vh.Nylons[vh.IndexOf("a")].Load()
-	resp := ipcCall(t, a, &protocol.IpcRequest{
+	resp, err := ipcCall(a, &protocol.IpcRequest{
 		Request: &protocol.IpcRequest_Probe{Probe: &protocol.ProbeRequest{PeerId: "nonexistent"}},
 	})
+	require.NoError(t, err)
 
 	assert.False(t, resp.Ok)
 	assert.Contains(t, resp.Error, "not a neighbour")
@@ -191,20 +209,21 @@ func TestIPCTraceDisabled(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	a := vh.Nylons[vh.IndexOf("a")].Load()
-	done := make(chan *protocol.IpcResponse, 1)
+	done := make(chan ipcOutcome, 1)
 	a.Dispatch(func() error {
 		// Trace should fail since DBG_trace_tc is false by default
-		resp := ipcCall(t, a, &protocol.IpcRequest{
+		resp, err := ipcCall(a, &protocol.IpcRequest{
 			Request: &protocol.IpcRequest_Trace{Trace: &protocol.TraceRequest{}},
 		})
-		done <- resp
+		done <- ipcOutcome{resp: resp, err: err}
 		return nil
 	})
 
 	select {
-	case resp := <-done:
-		assert.False(t, resp.Ok)
-		assert.Contains(t, resp.Error, "tracing not enabled")
+	case out := <-done:
+		require.NoError(t, out.err)
+		assert.False(t, out.resp.Ok)
+		assert.Contains(t, out.resp.Error, "tracing not enabled")
 	case err := <-errs:
 		t.Fatal(err)
 	case <-time.After(10 * time.Second):
@@ -220,7 +239,12 @@ func TestIPCMalformedRequest(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	a := vh.Nylons[vh.IndexOf("a")].Load()
-	done := make(chan bool, 1)
+	type malformedOutcome struct {
+		handleErr    error
+		unmarshalErr error
+		resp         *protocol.IpcResponse
+	}
+	done := make(chan malformedOutcome, 1)
 	a.Dispatch(func() error {
 		// Send garbage
 		var outBuf bytes.Buffer
@@ -230,17 +254,18 @@ func TestIPCMalformedRequest(t *testing.T) {
 		)
 		err := core.HandleNylonIPC(a, rw)
 		// Should write an error response, not crash
-		assert.True(t, errors.Is(err, device.ErrIPCStatusHandled), "unexpected error: %v", err)
 		resp := &protocol.IpcResponse{}
 		um := protojson.UnmarshalOptions{DiscardUnknown: true}
-		assert.NoError(t, um.Unmarshal(outBuf.Bytes(), resp))
-		assert.False(t, resp.Ok)
-		done <- true
+		unmarshalErr := um.Unmarshal(outBuf.Bytes(), resp)
+		done <- malformedOutcome{handleErr: err, unmarshalErr: unmarshalErr, resp: resp}
 		return nil
 	})
 
 	select {
-	case <-done:
+	case out := <-done:
+		assert.True(t, errors.Is(out.handleErr, device.ErrIPCStatusHandled), "unexpected error: %v", out.handleErr)
+		assert.NoError(t, out.unmarshalErr)
+		assert.False(t, out.resp.Ok)
 	case err := <-errs:
 		t.Fatal(err)
 	case <-time.After(10 * time.Second):

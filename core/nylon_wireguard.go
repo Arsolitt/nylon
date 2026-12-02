@@ -44,26 +44,63 @@ func resolveTunOptions(cfg *state.LocalCfg) tun.CreateOptions {
 // preserves byte-level vanilla behavior for existing meshes and the
 // version-skew window (design §2.4). I-packets are sender-local: only this
 // node's own ObfPeerParams apply.
+//
+// The UAPI setter merges omitted device keys with the current device state, so
+// every knob is rendered with an explicit value on every call. A switch to the
+// vanilla profile must overwrite junk/padding/I-chain state left by the
+// previous profile instead of inheriting it.
 func obfDeviceIPC(obf *state.ObfProfile, local *state.ObfPeerParams) string {
 	var b strings.Builder
 	if obf == nil {
+		b.WriteString("jc=0\njmin=0\njmax=0\n")
+		b.WriteString("s1=0\ns2=0\ns3=0\ns4=0\n")
 		b.WriteString("h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n")
 	} else {
 		fmt.Fprintf(&b, "jc=%d\njmin=%d\njmax=%d\n", obf.Jc, obf.Jmin, obf.Jmax)
 		fmt.Fprintf(&b, "s1=%d\ns2=%d\ns3=%d\ns4=%d\n", obf.S1, obf.S2, obf.S3, obf.S4)
-		fmt.Fprintf(&b, "h1=%d-%d\n", obf.H1.Min, obf.H1.Max)
-		fmt.Fprintf(&b, "h2=%d-%d\n", obf.H2.Min, obf.H2.Max)
-		fmt.Fprintf(&b, "h3=%d-%d\n", obf.H3.Min, obf.H3.Max)
-		fmt.Fprintf(&b, "h4=%d-%d\n", obf.H4.Min, obf.H4.Max)
-	}
-	if local != nil {
-		for i, spec := range [5]string{local.I1, local.I2, local.I3, local.I4, local.I5} {
-			if spec != "" {
-				fmt.Fprintf(&b, "i%d=%s\n", i+1, spec)
-			}
+		// An unset (0-0) range means the vanilla WireGuard message type for that
+		// slot. Emit the effective range: the device rejects any overlap among
+		// the four H ranges, and 0-0 overlaps 0-0.
+		for i, h := range obf.EffectiveHeaders() {
+			fmt.Fprintf(&b, "h%d=%d-%d\n", i+1, h.Min, h.Max)
 		}
 	}
+	var specs [5]string
+	if local != nil {
+		specs = [5]string{local.I1, local.I2, local.I3, local.I4, local.I5}
+	}
+	// An empty value clears the slot; a removed spec must not survive the merge.
+	for i, spec := range specs {
+		fmt.Fprintf(&b, "i%d=%s\n", i+1, sanitizeObfSpec(spec))
+	}
 	return b.String()
+}
+
+// sanitizeObfSpec returns spec when every byte is printable ASCII and "" when
+// it is not. Specs are interpolated into the line-based UAPI stream, so a CR,
+// LF or NUL would terminate the i%d line and let the remainder be parsed as
+// further device or peer directives. Config validation rejects such specs;
+// this is the last-line defense on the emitter itself.
+func sanitizeObfSpec(spec string) string {
+	for i := range len(spec) {
+		if spec[i] < 0x20 || spec[i] > 0x7e {
+			return ""
+		}
+	}
+	return spec
+}
+
+// localRouterNode returns the local node's config when the local id has the
+// router role. A local id that exists only as a client (or is absent) is a
+// configuration error, not a panic: programmatic callers may reach this
+// before startup validation runs.
+func (n *Nylon) localRouterNode() (*state.NodeCfg, error) {
+	id := n.Id
+	node := n.TryGetNode(id)
+	if node == nil || !n.IsRouter(id) {
+		return nil, fmt.Errorf("local id %q is not a router", id)
+	}
+	return node, nil
 }
 
 func (n *Nylon) obfDeviceIPC() string {
@@ -71,6 +108,11 @@ func (n *Nylon) obfDeviceIPC() string {
 }
 
 func (n *Nylon) initWireGuard() error {
+	localNode, err := n.localRouterNode()
+	if err != nil {
+		return err
+	}
+
 	dev, tdev, itfName, err := NewWireGuardDevice(n)
 	if err != nil {
 		return err
@@ -123,7 +165,7 @@ listen_port=%d
 	}
 
 	if !n.NoNetConfigure && !n.NoTun {
-		for _, addr := range n.GetRouter(n.LocalCfg.Id).Addresses {
+		for _, addr := range localNode.Addresses {
 			err := ConfigureAlias(n.Log, itfName, addr)
 			if err != nil {
 				n.Log.Error("failed to configure alias", "err", err)
@@ -206,9 +248,11 @@ func (n *Nylon) SyncWireGuard() error {
 
 	// (re-)apply the AWG 2.0 obfuscation knobs; a config reload may switch the
 	// S/H profile live. In-flight handshakes can fail for one rekey window —
-	// maintenance-action semantics (design §2.4).
+	// maintenance-action semantics (design §2.4). A rejected profile must not
+	// freeze reconciliation: the remaining sync still converges, and the next
+	// tick retries the knob merge.
 	if err := n.Device.IpcSet(n.obfDeviceIPC()); err != nil {
-		return fmt.Errorf("failed to apply obf profile: %v", err)
+		n.Log.Warn("failed to apply obf profile; continuing WireGuard sync", "config", n.ConfigPath, "err", err)
 	}
 	desired := make(map[state.NodeId]state.NyPublicKey)
 	for _, peer := range n.GetPeers(n.Id) {

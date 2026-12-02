@@ -94,9 +94,11 @@ func TestPartialLossReroutesViaTransit(t *testing.T) {
 	}
 
 	status := func(n *core.Nylon) *protocol.StatusResponse {
-		return ipcCall(t, n, &protocol.IpcRequest{
+		resp, err := ipcCall(n, &protocol.IpcRequest{
 			Request: &protocol.IpcRequest_Status{Status: &protocol.StatusRequest{}},
-		}).GetStatus()
+		})
+		require.NoError(t, err)
+		return resp.GetStatus()
 	}
 	selectedNh := func(st *protocol.StatusResponse, prefix string) string {
 		for _, r := range st.GetRoutes().GetSelected() {

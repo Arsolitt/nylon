@@ -109,11 +109,16 @@ No I-pattern content is verified when a packet is received: the live receive pat
 
 ### Validation Limits
 
-Nylon rejects invalid profiles at apply time rather than producing a broken mesh:
+Nylon validates obf profiles when it loads the config, before any device apply:
 
-- Header ranges (`h1`–`h4`) must not overlap each other; an overlapping set fails with an `overlap` error.
-- Genesis-generated header ranges must stay clear of the vanilla WireGuard type ids 1–4. This clearance is enforced at generation time by [nylon-genesis](/guides/genesis); a hand-written `central.yaml` overlapping 1–4 is not rejected at apply.
+- The four effective header ranges (`h1`–`h4`; an unset `0-0` range resolves to the vanilla value for its slot, `1-1` through `4-4`) must not overlap each other; an overlapping set is rejected at config validation (startup, `nylon verify`, and every config apply) with an `overlaps` error.
+- Genesis-generated header ranges must stay clear of the vanilla WireGuard type ids 1–4. This clearance is enforced at generation time by [nylon-genesis](/guides/genesis); config validation does not reserve 1–4 for explicitly set ranges, but an unset slot contributes its vanilla value (`1-1` through `4-4`) to the overlap check.
+- `s1`–`s4` are each capped at the device message buffer minus the 1420-byte default MTU and the 19-byte transport framing (`MaxMessageSize − 1420 − 19` = `64096` on the Linux build), so an MTU-sized transport packet plus `s4` still fits the buffer. The per-node `mtu` budget uses the same overhead, and an omitted `mtu` is checked as the 1420-byte default.
+- Junk generation is bounded: `jc` ≤ 64 datagrams per handshake and `jmin`/`jmax` ≤ 4096 bytes, with `jmin` ≤ `jmax`. Values that would turn one handshake into an allocation burst are rejected before apply.
+- I-specs (`i1`–`i5`) are validated at config load as a tag grammar: printable ASCII only; spaces only between tags and between a tag name and its argument; every other byte inside a `<...>` component; only the device's tags (`<b>`, `<t>`, `<r>`, `<rc>`, `<rd>`, `<dz>`, `<d>`, `<ds>`) with at most one argument; and an accumulated fixed length no greater than the device message buffer. Unknown tags, text outside tags, negative lengths, odd or invalid hex, extra arguments, and overflow are rejected. The UAPI emitter additionally blanks any spec containing non-printable bytes as a last-line defense.
 - AmneziaWG 3.x-only parameters (`header_protection_key`, `content_padding_addition`, `random_trailers`, `disable_cookies`, `rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, and `max_handshake_attempts`) are rejected only at the device UAPI boundary, where the parser fails them with `UAPI knob %q is AWG 3.x-only and unsupported by this AWG 2.0 build`. They are not `central.yaml` fields — the config decoder silently ignores unknown YAML keys, so a hand-written 3.x parameter under `obf:` is ignored, not rejected. No non-2.0 wire format can be activated.
+
+A device rejection is non-fatal. If applying the profile to the UAPI fails, nylon logs `failed to apply obf profile; continuing WireGuard sync` as a warning and keeps syncing WireGuard rather than aborting the daemon.
 
 ## Generating Profiles with nylon-genesis
 

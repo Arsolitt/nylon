@@ -124,6 +124,28 @@ func (p *PoolSet) Contains(ip netip.Addr) bool {
 	return false
 }
 
+// Excluded reports whether ANY member pool explicitly excludes ip.
+func (p *PoolSet) Excluded(ip netip.Addr) bool {
+	for _, name := range p.order {
+		if p.byName[name].Excluded(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reserved reports whether any member pool containing ip reserves it: one
+// pool's reservation wins, matching --exclude being pushed into every pool
+// that contains the address.
+func (p *PoolSet) Reserved(ip netip.Addr) bool {
+	for _, name := range p.order {
+		if p.byName[name].Reserved(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // Names returns the configured pool names in declaration order.
 func (p *PoolSet) Names() []string {
 	return slices.Clone(p.order)
@@ -137,22 +159,53 @@ func (p *Pool) exclude(addr netip.Addr) {
 
 // Contains reports whether ip falls inside the pool's CIDR range. This is a
 // plain range check: the network and broadcast addresses count as inside;
-// Allocate is what keeps them from ever being handed out.
+// Excluded and Reserved are the allocatability predicates.
 func (p *Pool) Contains(ip netip.Addr) bool {
 	return p.cidr.Contains(ip)
 }
 
-// Allocate returns the lowest address in the pool that is neither implicitly
-// reserved (network + broadcast), explicitly excluded, nor already taken.
-// Allocation state is DERIVED from live Services by the caller and never
-// stored, so Allocate is a pure function of taken.
-func (p *Pool) Allocate(taken map[netip.Addr]struct{}) (netip.Addr, bool) {
-	network := p.cidr.Addr().As4()
+// Excluded reports whether ip is explicitly excluded from allocation (an
+// --exclude match).
+func (p *Pool) Excluded(ip netip.Addr) bool {
+	_, ok := p.excluded[ip]
+	return ok
+}
+
+// Reserved reports whether ip is inside the pool but must never be handed
+// out: the network address, the broadcast address, or an explicit exclude.
+// Addresses outside the CIDR are not reserved; Contains is the range test.
+func (p *Pool) Reserved(ip netip.Addr) bool {
+	if !p.Contains(ip) {
+		return false
+	}
+	return p.Excluded(ip) || ip == p.network() || ip == p.broadcast()
+}
+
+// network returns the pool's network address.
+func (p *Pool) network() netip.Addr {
+	return p.cidr.Addr()
+}
+
+// broadcast returns the pool's broadcast address.
+func (p *Pool) broadcast() netip.Addr {
 	hostBits := uint(32 - p.cidr.Bits())
-	broadcast := networkUint(network) | uint32(uint64(1)<<hostBits-1)
-	for u := networkUint(network) + 1; u < broadcast; u++ {
+	u := networkUint(p.cidr.Addr().As4()) | uint32(uint64(1)<<hostBits-1)
+	return netip.AddrFrom4([4]byte{byte(u >> 24), byte(u >> 16), byte(u >> 8), byte(u)})
+}
+
+// Allocate returns the lowest address in the pool that is not reserved by
+// reserved and not already taken. reserved is the allocatability predicate
+// for one address: Pool.Reserved for a single pool, PoolSet.Reserved when the
+// pool may overlap others, so an address that is the network or broadcast of
+// ANY containing pool is never handed out. Allocation state is DERIVED from
+// live Services by the caller and never stored, so Allocate is a pure
+// function of taken and reserved.
+func (p *Pool) Allocate(taken map[netip.Addr]struct{}, reserved func(netip.Addr) bool) (netip.Addr, bool) {
+	first := networkUint(p.network().As4()) + 1
+	last := networkUint(p.broadcast().As4())
+	for u := first; u < last; u++ {
 		addr := netip.AddrFrom4([4]byte{byte(u >> 24), byte(u >> 16), byte(u >> 8), byte(u)})
-		if _, bad := p.excluded[addr]; bad {
+		if reserved(addr) {
 			continue
 		}
 		if _, bad := taken[addr]; bad {

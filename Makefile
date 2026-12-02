@@ -3,7 +3,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 LDFLAGS ?= -s -w -X github.com/encodeous/nylon/internal/buildinfo.Version=$(VERSION) -X github.com/encodeous/nylon/internal/buildinfo.Commit=$(COMMIT)
 NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-GOTESTSUM ?= go run gotest.tools/gotestsum@latest --
+GOTESTSUM ?= go run gotest.tools/gotestsum@v1.13.0 --
 export CGO_ENABLED ?= 0
 
 .DEFAULT_GOAL := build
@@ -20,11 +20,13 @@ nylon-genesis:
 nylon-lb:
 	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/nylon-lb ./cmd/nylon-lb
 
+# -race needs cgo on Linux; the global export keeps release builds cgo-free, so
+# re-enable it for the race-enabled recipes only.
 test:
-	$(GOTESTSUM) --race -tags=router_test ./...
+	CGO_ENABLED=1 $(GOTESTSUM) --race -tags=router_test ./...
 
 test-integration:
-	$(GOTESTSUM) --race -tags=integration ./integration/...
+	CGO_ENABLED=1 $(GOTESTSUM) --race -tags=integration ./integration/...
 
 test-e2e:
 	$(GOTESTSUM) -tags=e2e ./e2e/... -parallel $(NPROC)

@@ -70,16 +70,22 @@ func (n *Nylon) RequestSeqno(neigh state.NodeId, src state.Source, seqno uint16,
 	old := nio.SeqnoDedup.Get(src)
 	maxSeq := seqno
 	if old != nil {
-		maxSeq = max(seqno, old.Value())
 		if SeqnoGe(old.Value(), seqno) {
 			return // we have already sent such a request before
+		}
+		maxSeq = old.Value()
+		if SeqnoLt(maxSeq, seqno) {
+			maxSeq = seqno
 		}
 	}
 	nio.SeqnoDedup.Set(src, maxSeq, ttlcache.DefaultTTL)
 	req, ok := nio.SeqnoReq[src]
-	if !ok || seqno < req.V1 {
+	if !ok {
 		req = state.Pair[uint16, uint8]{V1: seqno, V2: hopCnt}
 	} else {
+		// The pending request must carry the freshest seqno the dedup gate
+		// accepted; keeping an older one would suppress the newer request.
+		req.V1 = seqno
 		if hopCnt > req.V2 {
 			req.V2 = hopCnt
 		}
@@ -119,7 +125,11 @@ func (n *Nylon) TableInsertRoute(prefix netip.Prefix, route state.SelRoute) {
 	tables := n.router.Tables.Load()
 	nf := tables.Forward.Clone()
 	ne := tables.Exit.Clone()
-	if route.Metric == state.INF {
+	// A next hop can name a passive client that was removed from the config
+	// while its route is still being installed. Such a node has no WireGuard
+	// peer, so install a blackhole instead of panicking on the lookup.
+	ncfg := n.TryGetNode(nh)
+	if route.Metric == state.INF || ncfg == nil {
 		nf.Insert(prefix, RouteTableEntry{
 			Nh:        nh,
 			Blackhole: true,
@@ -128,7 +138,7 @@ func (n *Nylon) TableInsertRoute(prefix netip.Prefix, route state.SelRoute) {
 		n.router.Tables.Store(&ForwardingTables{Forward: nf, Exit: ne})
 		return
 	}
-	peer := n.Device.LookupPeer(device.NoisePublicKey(n.GetNode(nh).PubKey))
+	peer := n.Device.LookupPeer(device.NoisePublicKey(ncfg.PubKey))
 	nf.Insert(prefix, RouteTableEntry{
 		Nh:   nh,
 		Peer: peer,
@@ -220,6 +230,11 @@ func (n *Nylon) GcRouter() error {
 	}
 	for _, nio := range n.router.IO {
 		nio.SeqnoDedup.DeleteExpired()
+	}
+	for prefix, last := range n.router.unknownPrefixWarns {
+		if time.Since(last) >= n.UnknownPrefixWarnInterval {
+			delete(n.router.unknownPrefixWarns, prefix)
+		}
 	}
 	return nil
 }
@@ -449,7 +464,17 @@ func (n *Nylon) flushIO() error {
 			continue
 		}
 		if best != nil && best.IsActive() {
-			peer := n.Device.LookupPeer(device.NoisePublicKey(n.GetNode(neigh.Id).PubKey))
+			ncfg := n.TryGetNode(neigh.Id)
+			if ncfg == nil {
+				continue
+			}
+			peer := n.Device.LookupPeer(device.NoisePublicKey(ncfg.PubKey))
+			if peer == nil {
+				// The device peer disappeared before this flush; drop the
+				// neighbour's queued control messages instead of dereferencing
+				// a nil peer in SendNylonBundle.
+				continue
+			}
 			for {
 				bundle := &protocol.TransportBundle{}
 				tLength := 0

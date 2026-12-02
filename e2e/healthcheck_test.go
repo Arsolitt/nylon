@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/encodeous/nylon/protocol"
 	"github.com/encodeous/nylon/state"
 	"github.com/stretchr/testify/assert"
+	"github.com/testcontainers/testcontainers-go"
 )
 
 func TestHealthcheckPing(t *testing.T) {
@@ -56,7 +58,7 @@ func TestHealthcheckPing(t *testing.T) {
 	// 1 would be default
 	central.Routers[0].Prefixes = []state.PrefixHealthWrapper{
 		{
-			&state.PingPrefixHealth{
+			PrefixHealth: &state.PingPrefixHealth{
 				Prefix: netip.MustParsePrefix("10.0.1.4/32"),
 				Addr:   netip.MustParseAddr("10.0.1.4"),
 				Metric: new(uint32(10)),
@@ -69,7 +71,7 @@ func TestHealthcheckPing(t *testing.T) {
 	// RouteSwitchMinImprovement correctly refused the switch (CI, 2026-11-22).
 	central.Routers[1].Prefixes = []state.PrefixHealthWrapper{
 		{
-			&state.PingPrefixHealth{
+			PrefixHealth: &state.PingPrefixHealth{
 				Prefix: netip.MustParsePrefix("10.0.1.4/32"),
 				Addr:   netip.MustParseAddr("10.0.1.4"),
 				Metric: new(state.DurationToMetric(10 * time.Second)),
@@ -185,7 +187,7 @@ health.service.test. 0 IN A %s
 	// Configure Primary with HTTP check (Metric 10)
 	central.Routers[1].Prefixes = []state.PrefixHealthWrapper{
 		{
-			&state.HTTPPrefixHealth{
+			PrefixHealth: &state.HTTPPrefixHealth{
 				Prefix: servicePrefix,
 				URL:    fmt.Sprintf("http://%s:8080/health", healthHost),
 				Delay:  new(1 * time.Second),
@@ -199,7 +201,7 @@ health.service.test. 0 IN A %s
 	backupMetric := state.DurationToMetric(10 * time.Second)
 	central.Routers[2].Prefixes = []state.PrefixHealthWrapper{
 		{
-			&state.StaticPrefixHealth{
+			PrefixHealth: &state.StaticPrefixHealth{
 				Prefix: servicePrefix,
 				Metric: backupMetric,
 			},
@@ -264,4 +266,68 @@ health.service.test. 0 IN A %s
 	h.WaitForStatus(t, "client", func(status *protocol.StatusResponse) bool {
 		return HasSelectedRoute(status, "10.0.3.1/32", "primary", "primary")
 	})
+}
+
+func TestHasSelectedRouteRejectsRetractedRoute(t *testing.T) {
+	statusWithMetric := func(metric uint32) *protocol.StatusResponse {
+		return &protocol.StatusResponse{
+			Routes: &protocol.RouteTables{
+				Selected: []*protocol.SelRoute{
+					{
+						PubRoute: &protocol.PubRoute{
+							Source: &protocol.Source{Prefix: "10.0.3.1/32", NodeId: "primary"},
+							Fd:     &protocol.FD{Metric: metric},
+						},
+						Nh: "primary",
+					},
+				},
+			},
+		}
+	}
+
+	assert.True(t, HasSelectedRoute(statusWithMetric(10), "10.0.3.1/32", "primary", "primary"))
+	assert.False(t, HasSelectedRoute(statusWithMetric(state.INF), "10.0.3.1/32", "primary", "primary"),
+		"a retracted route with an INF metric must not count as a usable selected route")
+}
+
+func TestStartNodesParallelReportsFailures(t *testing.T) {
+	startErr := errors.New("container start failed")
+	specs := []NodeSpec{{Name: "ok"}, {Name: "bad"}}
+	outcomes := startNodesParallel(specs, func(spec NodeSpec) (testcontainers.Container, error) {
+		if spec.Name == "bad" {
+			return nil, startErr
+		}
+		return nil, nil
+	})
+
+	assert.Len(t, outcomes, len(specs))
+	var failures, successes int
+	for _, outcome := range outcomes {
+		if outcome.err != nil {
+			failures++
+			assert.ErrorIs(t, outcome.err, startErr)
+			assert.Equal(t, "bad", outcome.name)
+			continue
+		}
+		successes++
+	}
+	assert.Equal(t, 1, failures)
+	assert.Equal(t, 1, successes)
+}
+
+func TestUnifiedLogConsumerClassifiesStderr(t *testing.T) {
+	manager := NewLogManager()
+	var events []LogEvent
+	manager.Observe(func(event LogEvent) {
+		events = append(events, event)
+	})
+
+	consumer := &UnifiedLogConsumer{Node: "node", Manager: manager}
+	consumer.Accept(testcontainers.Log{LogType: testcontainers.StdoutLog, Content: []byte("info\n")})
+	consumer.Accept(testcontainers.Log{LogType: testcontainers.StderrLog, Content: []byte("boom\n")})
+
+	if assert.Len(t, events, 2) {
+		assert.Equal(t, SourceStdout, events[0].Source)
+		assert.Equal(t, SourceStderr, events[1].Source)
+	}
 }

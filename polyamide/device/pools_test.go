@@ -63,8 +63,8 @@ func TestWaitPool(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if max.Load() != p.max {
-		t.Errorf("Actual maximum count (%d) != ideal maximum count (%d)", max, p.max)
+	if actual := max.Load(); actual != p.max {
+		t.Errorf("Actual maximum count (%d) != ideal maximum count (%d)", actual, p.max)
 	}
 }
 

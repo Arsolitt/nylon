@@ -105,7 +105,14 @@ func run() error {
 	}
 	sort.Strings(paths)
 
-	// Step 2: copy the attribution files of every component.
+	// Step 2: rebuild licenses/ from scratch. Removing the old tree first makes
+	// components that dropped out of the dependency graph visible as deletions
+	// to the CI gate that diffs NOTICE and licenses/.
+	if err := os.RemoveAll(licensesDir); err != nil {
+		return fmt.Errorf("remove %s: %w", licensesDir, err)
+	}
+
+	// Step 3: copy the attribution files of every component.
 	files := make(map[string]*moduleFiles, len(paths))
 	written := 0
 	for _, path := range paths {
@@ -138,13 +145,13 @@ func run() error {
 		files[path] = mf
 	}
 
-	// Step 3: write NOTICE.
+	// Step 4: write NOTICE.
 	notice, notices := renderNotice(paths, mods, files)
 	if err := os.WriteFile(noticePath, notice, 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", noticePath, err)
 	}
 
-	// Step 4: report.
+	// Step 5: report.
 	fmt.Printf("noticegen: %d components, %d with NOTICE files, %d license files written\n",
 		len(paths), notices, written)
 	return nil

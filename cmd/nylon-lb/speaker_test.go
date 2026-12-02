@@ -578,6 +578,43 @@ func TestSpeakerAnnouncesAcrossPools(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "binder should have ensured both pools' ingress IPs")
 }
 
+// TestSpeakerCollidingNamesBothSurvive: DNS-1123 names may contain hyphens,
+// so namespace/name pairs that collide under naive "ns-name" concatenation
+// must get distinct announce files and both announces must survive the
+// resync passes that rewrite them.
+func TestSpeakerCollidingNamesBothSurvive(t *testing.T) {
+	h := newSpkHarness(t, "uk-node-1")
+	first := mustAddr(t, "10.110.0.30")
+	second := mustAddr(t, "10.110.0.31")
+
+	h.createService(spkService("a", "b-c", first.String(), ""))
+	h.createService(spkService("a-b", "c", second.String(), ""))
+
+	firstPath := filepath.Join(h.dir, fileName("a", "b-c"))
+	secondPath := filepath.Join(h.dir, fileName("a-b", "c"))
+	assert.NotEqual(t, firstPath, secondPath, "distinct Services must own distinct announce files")
+
+	for _, tc := range []struct {
+		path string
+		ip   netip.Addr
+	}{
+		{firstPath, first},
+		{secondPath, second},
+	} {
+		assert.Eventually(t, func() bool {
+			data, err := os.ReadFile(tc.path)
+			return err == nil && string(data) == spkGolden(tc.ip)
+		}, 2*time.Second, 10*time.Millisecond, "each Service must own its announce file")
+	}
+	assert.Eventually(t, func() bool {
+		ensured := h.binder.ensuredList()
+		return slices.Contains(ensured, first) && slices.Contains(ensured, second)
+	}, 2*time.Second, 10*time.Millisecond, "both ingress IPs should bind")
+	assert.Never(t, func() bool {
+		return !spkExists(firstPath) || !spkExists(secondPath)
+	}, 300*time.Millisecond, 10*time.Millisecond, "one announce must not overwrite the other across resyncs")
+}
+
 // TestSpeakerGCUnbindsForeignPoolAnnounce: an announce file orphaned by a
 // removed Service whose address lives in the private pool is garbage-
 // collected and its address unbound — any-pool fileAnnouncedIPs is what
@@ -648,6 +685,58 @@ func TestExpiredDrainUnbinds(t *testing.T) {
 		return slices.Contains(h.binder.removedList(), ip)
 	}, 2*time.Second, 10*time.Millisecond, "expired drain should unbind the address")
 	assert.False(t, h.binder.contains(ip), "address should be gone after the drain expires")
+}
+
+// TestSweepSkipsExcludedAddress: an in-pool address the operator excluded
+// (for example a statically bound VIP) must never be unbound by the drift
+// sweep, even though no Service desires it.
+func TestSweepSkipsExcludedAddress(t *testing.T) {
+	h := newSpkHarness(t, "uk-node-1")
+	excluded := mustAddr(t, "10.110.0.1") // the harness's configured --exclude
+	assert.NoError(t, h.binder.Ensure(excluded))
+
+	assert.Never(t, func() bool {
+		return slices.Contains(h.binder.removedList(), excluded)
+	}, 500*time.Millisecond, 10*time.Millisecond, "an excluded static address must never be swept")
+	assert.True(t, h.binder.contains(excluded), "the excluded address should stay bound")
+}
+
+// TestReassignmentDrainsBeforeUnbind: a Service whose status moves to a new
+// ingress IP has its announce file rewritten in place, so the stale-file
+// path never sees the old address. The sweep must keep the old address bound
+// for the drain delay and unbind it only once the window has expired.
+func TestReassignmentDrainsBeforeUnbind(t *testing.T) {
+	h := newSpkHarnessWithClient(t, fake.NewSimpleClientset(), "uk-node-1", "", 500*time.Millisecond)
+	oldIP := mustAddr(t, "10.110.0.40")
+	newIP := mustAddr(t, "10.110.0.41")
+
+	h.createService(spkService("default", "move", oldIP.String(), ""))
+	path := filepath.Join(h.dir, fileName("default", "move"))
+	assert.Eventually(t, func() bool {
+		data, err := os.ReadFile(path)
+		return err == nil && string(data) == spkGolden(oldIP)
+	}, 2*time.Second, 10*time.Millisecond, "the initial allocation should announce")
+	assert.Eventually(t, func() bool { return h.binder.contains(oldIP) },
+		2*time.Second, 10*time.Millisecond, "the initial allocation should bind")
+
+	next := spkService("default", "move", newIP.String(), "")
+	spkObserved(t, "service default/move", func() error {
+		_, err := h.client.CoreV1().Services("default").Update(context.Background(), next, metav1.UpdateOptions{})
+		return err
+	}, []*spkHarness{h}, spkServiceObserved(next))
+
+	assert.Eventually(t, func() bool {
+		data, err := os.ReadFile(path)
+		return err == nil && string(data) == spkGolden(newIP)
+	}, 2*time.Second, 10*time.Millisecond, "reassignment should rewrite the announce file to the new IP")
+	assert.Eventually(t, func() bool { return h.binder.contains(newIP) },
+		2*time.Second, 10*time.Millisecond, "the reassigned IP should bind")
+
+	assert.Never(t, func() bool { return slices.Contains(h.binder.removedList(), oldIP) },
+		200*time.Millisecond, 10*time.Millisecond, "the old IP must stay bound through the drain window")
+	assert.Eventually(t, func() bool { return slices.Contains(h.binder.removedList(), oldIP) },
+		2*time.Second, 10*time.Millisecond, "the old IP should unbind once the drain expires")
+	assert.False(t, h.binder.contains(oldIP), "the old IP should be gone after the drain")
 }
 
 // spkSingleMode marks a Service as nylon.io/announce: single.

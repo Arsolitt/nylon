@@ -26,6 +26,10 @@ import (
 const (
 	cloneDevicePath = "/dev/net/tun"
 	ifReqSize       = unix.IFNAMSIZ + 64
+	// maxTUNMTU is the largest frame the TUN read buffer holds after the
+	// virtio header is stripped. A larger MTU could never be delivered to the
+	// datapath, so creation refuses it instead of failing every oversized read.
+	maxTUNMTU = 65535
 	// iffBackpressure is IFF_BACKPRESSURE from uapi/linux/if_tun.h. The kernel
 	// then stops the queue instead of dropping when the internal ring is full,
 	// so an attached qdisc applies backpressure. Kernels that do not know the
@@ -416,6 +420,13 @@ func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 	return tun.WriteQueue(0, bufs, offset)
 }
 
+// GROCapable reports whether the device coalesces the frames of one write call
+// into GSO packets. That requires IFF_VNET_HDR, which the device only has when
+// the kernel accepted it at creation time.
+func (tun *NativeTun) GROCapable() bool {
+	return tun.vnetHdr
+}
+
 // WriteQueue writes bufs to the given TUN queue. Each queue keeps its own
 // coalescing state, so queues never share GRO tables.
 func (tun *NativeTun) WriteQueue(q int, bufs [][]byte, offset int) (int, error) {
@@ -462,6 +473,9 @@ func (tun *NativeTun) WriteQueue(q int, bufs [][]byte, offset int) (int, error) 
 // each buffer. It mutates sizes to reflect the size of each element of bufs,
 // and returns the number of packets read.
 func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, error) {
+	if offset > len(bufs[0]) {
+		return 0, fmt.Errorf("TUN read offset %d exceeds buffer length %d", offset, len(bufs[0]))
+	}
 	var hdr virtioNetHdr
 	err := hdr.decode(in)
 	if err != nil {
@@ -544,6 +558,9 @@ func (tun *NativeTun) readPacket(
 	offset int,
 	read func([]byte) (int, error),
 ) (int, int, error) {
+	if offset > len(bufs[0]) {
+		return 0, 0, fmt.Errorf("TUN read offset %d exceeds buffer length %d", offset, len(bufs[0]))
+	}
 	readInto := bufs[0][offset:]
 	if tun.vnetHdr {
 		readInto = readBuff
@@ -775,6 +792,15 @@ func openQueue(name string, flags uint16) (*os.File, string, error) {
 	return os.NewFile(uintptr(nfd), cloneDevicePath), ifr.Name(), nil
 }
 
+// validateTUNMTU rejects an MTU the frame buffers cannot service. A zero or
+// negative MTU is also refused before a link is created for it.
+func validateTUNMTU(mtu int) error {
+	if mtu <= 0 || mtu > maxTUNMTU {
+		return fmt.Errorf("invalid TUN MTU %d: must be between 1 and %d", mtu, maxTUNMTU)
+	}
+	return nil
+}
+
 // CreateTUN creates a Device with the provided name and MTU.
 func CreateTUN(name string, mtu int) (Device, error) {
 	return CreateTUNWithOptions(name, mtu, DefaultCreateOptions())
@@ -784,6 +810,9 @@ func CreateTUN(name string, mtu int) (Device, error) {
 // options. More than one queue requires kernel support for IFF_MULTI_QUEUE;
 // when that is unavailable the device falls back to a single queue.
 func CreateTUNWithOptions(name string, mtu int, opts CreateOptions) (Device, error) {
+	if err := validateTUNMTU(mtu); err != nil {
+		return nil, err
+	}
 	queues := opts.Queues
 	if queues < 1 {
 		queues = 1
@@ -859,6 +888,9 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 // createTUNFromFiles creates a Device from one or more queue files of the same
 // TUN interface. The first file is the primary queue.
 func createTUNFromFiles(files []*os.File, mtu int) (Device, error) {
+	if err := validateTUNMTU(mtu); err != nil {
+		return nil, err
+	}
 	tun := &NativeTun{
 		tunFile:                 files[0],
 		events:                  make(chan Event, 5),

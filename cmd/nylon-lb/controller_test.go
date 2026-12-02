@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"slices"
@@ -12,8 +13,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 
 	"github.com/stretchr/testify/assert"
@@ -670,4 +674,261 @@ func TestControllerStateMetricsTrackClusterState(t *testing.T) {
 	// Deleting an owned Service drops it from both gauges immediately.
 	require.NoError(t, cs.CoreV1().Services("default").Delete(context.Background(), "bare", metav1.DeleteOptions{}))
 	awaitGauges(1, 0)
+}
+
+// Two owned Services seeded with the same in-pool ingress address must heal
+// onto exactly one owner: the deterministic lowest-key holder keeps the
+// address and the other holder reassigns to a fresh one.
+func TestControllerDuplicateIngressConvergesToOneOwner(t *testing.T) {
+	cs, _, _ := ctrlHarness(t, mustPoolSet(t))
+
+	for _, name := range []string{"one", "two"} {
+		svc := ctrlService(name, ctrlWithPool("test"))
+		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.1"}}
+		_, err := cs.CoreV1().Services("default").Create(context.Background(), svc, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	assert.Eventually(t, func() bool {
+		one := ctrlStatusIngress(t, cs, "one")
+		two := ctrlStatusIngress(t, cs, "two")
+		return slices.Equal(one, []string{"192.0.2.1"}) &&
+			len(two) == 1 && two[0] != "192.0.2.1"
+	}, 5*time.Second, 50*time.Millisecond,
+		"the lowest-key holder must keep the duplicate and the other must reassign")
+}
+
+// Duplicate ingress with more than two holders must still converge on exactly
+// one owner: the deterministic lowest-key holder keeps the address and every
+// other holder reassigns to a distinct one.
+func TestControllerDuplicateIngressConvergesWithManyHolders(t *testing.T) {
+	cs, _, _ := ctrlHarness(t, mustPoolSet(t))
+
+	names := []string{"aaa", "bbb", "ccc", "ddd"}
+	for _, name := range names {
+		svc := ctrlService(name, ctrlWithPool("test"))
+		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.1"}}
+		_, err := cs.CoreV1().Services("default").Create(context.Background(), svc, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	assert.Eventually(t, func() bool {
+		seen := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			ips := ctrlStatusIngress(t, cs, name)
+			if len(ips) != 1 {
+				return false
+			}
+			seen[ips[0]] = struct{}{}
+		}
+		return len(seen) == len(names) &&
+			slices.Equal(ctrlStatusIngress(t, cs, "aaa"), []string{"192.0.2.1"})
+	}, 5*time.Second, 50*time.Millisecond,
+		"the lowest-key holder must keep the duplicate and every other holder must reassign")
+}
+
+// An address reserved by any containing pool must not be kept: .15 is the
+// broadcast of the narrow pool but an ordinary host of the wide pool, so a
+// wide Service that acquired it must be reassigned.
+func TestControllerOverlappingPoolReservedIngressReassigned(t *testing.T) {
+	pools, err := ParsePoolSet(
+		[]string{"wide=192.0.2.0/27", "narrow=192.0.2.8/29"},
+		nil,
+	)
+	require.NoError(t, err)
+	cs, _, _ := ctrlHarness(t, pools)
+
+	seeded := ctrlService("web", ctrlWithPool("wide"))
+	seeded.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.15"}}
+	_, err = cs.CoreV1().Services("default").Create(context.Background(), seeded, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	ctrlAwaitIngress(t, cs, "web", "192.0.2.1")
+}
+
+// A spec.loadBalancerIP that is an ordinary host of the selected pool but
+// the network or broadcast address of an overlapping pool is refused with a
+// BadLoadBalancerIP warning; the Service still allocates from its own pool.
+func TestControllerOverlappingPoolRejectsReservedRequestedIP(t *testing.T) {
+	tests := []struct {
+		name      string
+		requested string
+	}{
+		{name: "network of the overlapping pool", requested: "192.0.2.8"},
+		{name: "broadcast of the overlapping pool", requested: "192.0.2.15"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pools, err := ParsePoolSet(
+				[]string{"wide=192.0.2.0/27", "narrow=192.0.2.8/29"},
+				nil,
+			)
+			require.NoError(t, err)
+			cs, rec, _ := ctrlHarness(t, pools)
+
+			_, err = cs.CoreV1().Services("default").Create(
+				context.Background(),
+				ctrlService("req", ctrlWithPool("wide"), func(s *corev1.Service) {
+					s.Spec.LoadBalancerIP = tt.requested
+				}),
+				metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			ctrlAwaitIngress(t, cs, "req", "192.0.2.1")
+			ctrlAwaitEvent(t, rec, "BadLoadBalancerIP")
+		})
+	}
+}
+
+// A status conflict must surface as a reconcile error so the worker's single
+// AddRateLimited call records it. The old nil return let processNextWorkItem
+// Forget the key, pinning conflict retries to the 5 ms base delay.
+func TestControllerConflictRequeuesWithBackoff(t *testing.T) {
+	cs := fake.NewSimpleClientset(ctrlService("conflict", ctrlWithPool("test")))
+	cs.PrependReactor("update", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewConflict(
+			schema.GroupResource{Resource: "services"}, "conflict", errors.New("stale status"))
+	})
+	factory := informers.NewSharedInformerFactory(cs, 0)
+	controller := NewController(ControllerOptions{
+		Client:  cs,
+		Factory: factory,
+		Pools:   mustPoolSet(t),
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	factory.Start(ctx.Done())
+	for typ, synced := range factory.WaitForCacheSync(ctx.Done()) {
+		require.Truef(t, synced, "informer %v failed to sync", typ)
+	}
+	t.Cleanup(controller.queue.ShutDown)
+
+	controller.queue.Add("default/conflict")
+	require.True(t, controller.processNextWorkItem())
+
+	assert.Equal(t, 1, controller.queue.NumRequeues("default/conflict"),
+		"a conflict must go through AddRateLimited instead of Forget")
+}
+
+// An excluded, network, or broadcast address in spec.loadBalancerIP is not
+// usable: it draws a BadLoadBalancerIP warning and the pool allocation wins.
+func TestControllerRejectsReservedRequestedIP(t *testing.T) {
+	tests := []struct {
+		name      string
+		requested string
+		excludes  []string
+	}{
+		{name: "excluded", requested: "192.0.2.2", excludes: []string{"192.0.2.2"}},
+		{name: "network", requested: "192.0.2.0"},
+		{name: "broadcast", requested: "192.0.2.7"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pools, err := ParsePoolSet([]string{"test=192.0.2.0/29"}, tt.excludes)
+			require.NoError(t, err)
+			cs, rec, _ := ctrlHarness(t, pools)
+
+			_, err = cs.CoreV1().Services("default").Create(
+				context.Background(),
+				ctrlService("req", ctrlWithPool("test"), func(s *corev1.Service) {
+					s.Spec.LoadBalancerIP = tt.requested
+				}),
+				metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			ctrlAwaitIngress(t, cs, "req", "192.0.2.1")
+			ctrlAwaitEvent(t, rec, "BadLoadBalancerIP")
+		})
+	}
+}
+
+// A non-LoadBalancer Service's stale spec.loadBalancerIP does not reserve the
+// address: Kubernetes does not clear the field on a type change, but only a
+// LoadBalancer Service can claim an address.
+func TestControllerNonLoadBalancerRequestDoesNotReserve(t *testing.T) {
+	cs, _, _ := ctrlHarness(t, mustPoolSet(t))
+
+	clusterIP := ctrlService("cluster", func(s *corev1.Service) {
+		s.Spec.Type = corev1.ServiceTypeClusterIP
+		s.Spec.LoadBalancerIP = "192.0.2.1"
+	})
+	_, err := cs.CoreV1().Services("default").Create(context.Background(), clusterIP, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	_, err = cs.CoreV1().Services("default").Create(
+		context.Background(), ctrlService("web", ctrlWithPool("test")), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	ctrlAwaitIngress(t, cs, "web", "192.0.2.1")
+	assert.Empty(t, ctrlStatusIngress(t, cs, "cluster"), "non-LoadBalancer Service must not be allocated")
+}
+
+// The update handler must report a LoadBalancer-to-other type transition from
+// oldObj: the apiserver clears status.loadBalancer before persisting, so
+// reconcile never sees the addresses that were released.
+func TestControllerTypeChangeReleaseUsesOldStatus(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	recorder := record.NewFakeRecorder(16)
+	metrics := NewMetrics("test-node")
+	factory := informers.NewSharedInformerFactory(cs, 0)
+	controller := NewController(ControllerOptions{
+		Client:   cs,
+		Factory:  factory,
+		Pools:    mustPoolSet(t),
+		Recorder: recorder,
+		Metrics:  metrics,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	oldSvc := ctrlService("flip", ctrlWithPool("test"))
+	oldSvc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.1"}}
+	newSvc := oldSvc.DeepCopy()
+	newSvc.Spec.Type = corev1.ServiceTypeClusterIP
+	newSvc.Status.LoadBalancer = corev1.LoadBalancerStatus{}
+
+	controller.noteTypeChangeRelease(oldSvc, newSvc)
+
+	assert.Equal(t, int64(1), metrics.Releases.Load())
+	events := strings.Join(ctrlDrainEvents(recorder), "\n")
+	assert.Contains(t, events, "Released")
+	assert.Contains(t, events, "192.0.2.1")
+}
+
+// A type change on an owned Service increments nylon_lb_releases_total and
+// emits Released even though the new object's status is already empty.
+func TestControllerTypeChangeCountsRelease(t *testing.T) {
+	cs, rec, _, metrics := ctrlHarnessMetrics(t, mustPoolSet(t), "")
+
+	_, err := cs.CoreV1().Services("default").Create(
+		context.Background(), ctrlService("flip", ctrlWithPool("test")), metav1.CreateOptions{})
+	require.NoError(t, err)
+	ctrlAwaitIngress(t, cs, "flip", "192.0.2.1")
+
+	svc, err := cs.CoreV1().Services("default").Get(context.Background(), "flip", metav1.GetOptions{})
+	require.NoError(t, err)
+	updated := svc.DeepCopy()
+	updated.Spec.Type = corev1.ServiceTypeClusterIP
+	_, err = cs.CoreV1().Services("default").Update(context.Background(), updated, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	ctrlAwaitEvent(t, rec, "Released")
+	assert.Eventually(t, func() bool {
+		return metrics.Releases.Load() >= 1
+	}, 5*time.Second, 50*time.Millisecond, "type-change release must increment nylon_lb_releases_total")
+}
+
+// A settled-looking ingress on a reserved address (an --exclude here) is not
+// kept: the keep check rejects it and the allocator reassigns a usable one.
+func TestControllerReplacesReservedIngress(t *testing.T) {
+	pools, err := ParsePoolSet([]string{"test=192.0.2.0/29"}, []string{"192.0.2.2"})
+	require.NoError(t, err)
+	cs, _, _ := ctrlHarness(t, pools)
+
+	seeded := ctrlService("web", ctrlWithPool("test"))
+	seeded.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.2"}}
+	_, err = cs.CoreV1().Services("default").Create(context.Background(), seeded, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	ctrlAwaitIngress(t, cs, "web", "192.0.2.1")
 }

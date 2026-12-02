@@ -282,6 +282,113 @@ func TestGSOSplitReturnsPopulatedCountOnOverflow(t *testing.T) {
 	}
 }
 
+// TestGSOSplitRejectsOversizedSegment pins that a GSO segment larger than its
+// destination buffer is dropped with an error instead of panicking in the
+// checksum slice.
+func TestGSOSplitRejectsOversizedSegment(t *testing.T) {
+	hdr := virtioNetHdr{
+		flags:      unix.VIRTIO_NET_HDR_F_NEEDS_CSUM,
+		gsoType:    unix.VIRTIO_NET_HDR_GSO_UDP_L4,
+		gsoSize:    100,
+		hdrLen:     28,
+		csumStart:  20,
+		csumOffset: 6,
+	}
+	in := udp4Packet(ip4PortA, ip4PortB, 200)[offset:]
+	// The first 128-byte segment fits the first buffer; the second does not.
+	out := [][]byte{make([]byte, 128), make([]byte, 64)}
+	sizes := make([]int, len(out))
+
+	count, err := gsoSplit(in, hdr, out, sizes, 0, false)
+	if !errors.Is(err, errGSOSplitOverflow) {
+		t.Fatalf("gsoSplit error = %v, want %v", err, errGSOSplitOverflow)
+	}
+	if count != 1 {
+		t.Fatalf("gsoSplit returned %d populated buffers, want 1", count)
+	}
+}
+
+// TestHandleGROAtFlowBound pins that a write vector of exactly the batch bound
+// fits the GRO item pool: one new flow per frame is the worst case, and the
+// writer never hands GRO more than that. A 129th flow would pop an empty pool.
+func TestHandleGROAtFlowBound(t *testing.T) {
+	frames := make([][]byte, conn.IdealBatchSize)
+	for i := range frames {
+		src := netip.AddrPortFrom(ip4PortA.Addr(), uint16(i+1))
+		frames[i] = udp4Packet(src, ip4PortB, 100)
+	}
+
+	toWrite := make([]int, 0, len(frames))
+	if err := handleGRO(frames, offset, newTCPGROTable(), newUDPGROTable(), true, &toWrite); err != nil {
+		t.Fatalf("handleGRO: %v", err)
+	}
+	if len(toWrite) != len(frames) {
+		t.Fatalf("distinct flows produced %d writes, want %d", len(toWrite), len(frames))
+	}
+}
+
+// TestHandleGROCoalescesWithWriteBatchCapacity pins the two frame shapes the
+// bounce writer can hand to the TUN. A right-sized frame (cap == len) has no
+// room to append, so GRO refuses the merge; a right-sized length with a full
+// message buffer of capacity coalesces consecutive segments into one write.
+func TestHandleGROCoalescesWithWriteBatchCapacity(t *testing.T) {
+	packet := udp4Packet(ip4PortA, ip4PortB, 1000)
+	makeFrame := func(capacity int) []byte {
+		frame := make([]byte, len(packet), capacity)
+		copy(frame, packet)
+		return frame
+	}
+
+	tight := [][]byte{makeFrame(len(packet)), makeFrame(len(packet))}
+	toWrite := make([]int, 0, 2)
+	if err := handleGRO(tight, offset, newTCPGROTable(), newUDPGROTable(), true, &toWrite); err != nil {
+		t.Fatalf("handleGRO with right-sized frames: %v", err)
+	}
+	if len(toWrite) != 2 {
+		t.Fatalf("right-sized frames produced %d writes, want 2", len(toWrite))
+	}
+
+	loose := [][]byte{makeFrame(65535), makeFrame(65535)}
+	toWrite = toWrite[:0]
+	if err := handleGRO(loose, offset, newTCPGROTable(), newUDPGROTable(), true, &toWrite); err != nil {
+		t.Fatalf("handleGRO with spare-capacity frames: %v", err)
+	}
+	if len(toWrite) != 1 {
+		t.Fatalf("spare-capacity frames produced %d writes, want 1 (GRO refused the merge)", len(toWrite))
+	}
+	firstLen := len(packet) - offset
+	wantLen := 2*firstLen - 20 - udphLen
+	if got := len(loose[toWrite[0]][offset:]); got != wantLen {
+		t.Fatalf("coalesced frame is %d bytes, want %d", got, wantLen)
+	}
+}
+
+func TestValidateTUNMTU(t *testing.T) {
+	for _, mtu := range []int{1, 576, 1420, maxTUNMTU} {
+		if err := validateTUNMTU(mtu); err != nil {
+			t.Errorf("validateTUNMTU(%d) = %v, want nil", mtu, err)
+		}
+	}
+	const tooLarge = maxTUNMTU + 1
+	for _, mtu := range []int{0, -1, tooLarge} {
+		if err := validateTUNMTU(mtu); err == nil {
+			t.Errorf("validateTUNMTU(%d) = nil, want error", mtu)
+		}
+	}
+}
+
+// TestCreateTUNFromFileRejectsInvalidMTU pins that creation validates the MTU
+// before it touches the queue files, so an invalid value fails cleanly even
+// when no link can be opened.
+func TestCreateTUNFromFileRejectsInvalidMTU(t *testing.T) {
+	const tooLarge = maxTUNMTU + 1
+	for _, mtu := range []int{0, -1, tooLarge} {
+		if _, err := CreateTUNFromFile(nil, mtu); err == nil {
+			t.Errorf("CreateTUNFromFile(nil, %d) succeeded, want an MTU error", mtu)
+		}
+	}
+}
+
 func flipTCP4Checksum(b []byte) []byte {
 	at := virtioNetHdrLen + 20 + 16 // 20 byte ipv4 header; tcp csum offset is 16
 	b[at] ^= 0xFF

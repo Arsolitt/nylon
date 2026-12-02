@@ -6,17 +6,14 @@ ARG VERSION
 ARG COMMIT
 WORKDIR /src
 
+# TLS roots for the scratch runtime stage; installing them here makes the COPY
+# source explicit instead of relying on the base image's package set.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w -X github.com/encodeous/nylon/internal/buildinfo.Version=${VERSION} -X github.com/encodeous/nylon/internal/buildinfo.Commit=${COMMIT}" -o /nylon ./cmd/nylon
-
-FROM scratch
-
-# Copy binary from builder
-COPY --from=builder /nylon /usr/local/bin/nylon
-
-WORKDIR /app/config
-
-ENTRYPOINT ["/usr/local/bin/nylon", "run"]
 
 FROM ubuntu:latest AS debug
 
@@ -48,3 +45,14 @@ COPY --from=builder /nylon /usr/local/bin/nylon
 WORKDIR /app/config
 
 ENTRYPOINT ["/usr/local/bin/nylon", "run", "-v", "-w", "--dbg-trace-tc"]
+
+# Last stage: the default target of a plain `docker build .` is the runtime image.
+FROM scratch AS runtime
+
+# Copy binary and TLS roots from builder
+COPY --from=builder /nylon /usr/local/bin/nylon
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+WORKDIR /app/config
+
+ENTRYPOINT ["/usr/local/bin/nylon", "run"]

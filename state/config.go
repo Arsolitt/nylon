@@ -2,15 +2,48 @@ package state
 
 import (
 	"cmp"
+	"encoding/hex"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/goccy/go-yaml"
 	"go4.org/netipx"
 )
+
+const (
+	// nylonTransportOverhead is the framing between an MTU-sized payload and
+	// the device transport message buffer: the transport content offset plus
+	// the poly header. The per-node MTU budget in validation.go and the
+	// s1..s4 budget below both derive from it.
+	nylonTransportOverhead = device.MessageTransportOffsetContent + device.PolyHeaderSize
+
+	// The device allocates Jc junk datagrams of Jmin..Jmax bytes before every
+	// handshake leaves (JunkPackets), so unbounded values turn one handshake
+	// into an allocation burst. nylon-genesis emits Jc <= 10 (amnezigo draws
+	// 0..10 and the presets top out at 10) and Jmin/Jmax <= 1100 (presets;
+	// random draws stay in 64..1024). These caps accept all of that with
+	// headroom while keeping the worst case bounded.
+	maxObfJunkCount = 64
+	maxObfJunkSize  = 4096
+
+	// maxObfSpecFixedLen bounds the fixed (zero-payload) length of one
+	// I-packet spec. The device renders the whole chain into a single
+	// datagram sized by its message buffer, and genesis emits under 1.2 KB.
+	maxObfSpecFixedLen = device.MaxMessageSize
+)
+
+// maxObfSPrefix returns the largest s1..s4 value that still leaves room for a
+// device.DefaultMTU transport message in the device message buffer, using the
+// same overhead as the per-node MTU budget check.
+func maxObfSPrefix() uint32 {
+	return uint32(device.MaxMessageSize - device.DefaultMTU - nylonTransportOverhead)
+}
 
 // ObfHeaderRange is an inclusive uint32 range mapping to the UAPI "min-max" form.
 type ObfHeaderRange struct {
@@ -36,17 +69,60 @@ type ObfProfile struct {
 }
 
 // Validate performs structural load-time checks. Deep parameter validation
-// (padding collisions, header-range viability) belongs to the genesis tool.
+// (padding collisions) belongs to the genesis tool.
 func (p *ObfProfile) Validate() error {
 	if p.Jmin > p.Jmax {
 		return fmt.Errorf("jmin (%d) must not exceed jmax (%d)", p.Jmin, p.Jmax)
+	}
+	if p.Jc > maxObfJunkCount {
+		return fmt.Errorf("jc (%d) must not exceed %d (device junk datagram count per handshake)", p.Jc, maxObfJunkCount)
+	}
+	if p.Jmin > maxObfJunkSize {
+		return fmt.Errorf("jmin (%d) must not exceed %d (device junk datagram size)", p.Jmin, maxObfJunkSize)
+	}
+	if p.Jmax > maxObfJunkSize {
+		return fmt.Errorf("jmax (%d) must not exceed %d (device junk datagram size)", p.Jmax, maxObfJunkSize)
+	}
+	maxS := maxObfSPrefix()
+	for i, s := range [4]uint32{p.S1, p.S2, p.S3, p.S4} {
+		if s > maxS {
+			return fmt.Errorf("s%d (%d) must not exceed %d (device message buffer %d minus default mtu %d and %d bytes of transport overhead)",
+				i+1, s, maxS, device.MaxMessageSize, device.DefaultMTU, nylonTransportOverhead)
+		}
 	}
 	for i, h := range [4]ObfHeaderRange{p.H1, p.H2, p.H3, p.H4} {
 		if h.Min > h.Max {
 			return fmt.Errorf("h%d min (%d) must not exceed max (%d)", i+1, h.Min, h.Max)
 		}
 	}
+	// An unset (0-0) header range means the vanilla WireGuard message type for
+	// that slot. The device rejects any overlap among the ranges it is given,
+	// including two unset ranges, so compare the effective ranges that
+	// obfDeviceIPC actually sends rather than the raw zeros.
+	ranges := p.EffectiveHeaders()
+	for i := range ranges {
+		for j := i + 1; j < len(ranges); j++ {
+			if ranges[i].Min <= ranges[j].Max && ranges[j].Min <= ranges[i].Max {
+				return fmt.Errorf("h%d (%d-%d) overlaps h%d (%d-%d)",
+					i+1, ranges[i].Min, ranges[i].Max, j+1, ranges[j].Min, ranges[j].Max)
+			}
+		}
+	}
 	return nil
+}
+
+// EffectiveHeaders returns the header range configured for each slot. An unset
+// (0-0) range resolves to the vanilla WireGuard message type for that slot
+// (h1=1-1, h2=2-2, h3=3-3, h4=4-4), which is what the device receives.
+func (p *ObfProfile) EffectiveHeaders() [4]ObfHeaderRange {
+	ranges := [4]ObfHeaderRange{p.H1, p.H2, p.H3, p.H4}
+	for i := range ranges {
+		if ranges[i].Min == 0 && ranges[i].Max == 0 {
+			slot := uint32(i + 1)
+			ranges[i] = ObfHeaderRange{Min: slot, Max: slot}
+		}
+	}
+	return ranges
 }
 
 // ObfPeerParams carries the sender-local I-packet (CPS) parameters of one
@@ -58,6 +134,118 @@ type ObfPeerParams struct {
 	I3       string `yaml:",omitempty"`
 	I4       string `yaml:",omitempty"`
 	I5       string `yaml:",omitempty"`
+}
+
+// Validate checks the sender-local I-packet specs. The device parses each
+// "<tag args>" component into a slice length, so a negative length would
+// panic on the first handshake instead of failing at config load.
+func (p *ObfPeerParams) Validate() error {
+	if p == nil {
+		return nil
+	}
+	for i, spec := range [5]string{p.I1, p.I2, p.I3, p.I4, p.I5} {
+		if spec == "" {
+			continue
+		}
+		if err := validateObfSpec(spec); err != nil {
+			return fmt.Errorf("i%d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// validateObfSpec checks the grammar of one I-packet spec. Specs are emitted
+// verbatim into the line-based UAPI stream (i%d=<spec>), so anything outside
+// printable ASCII could terminate the line and inject further directives, and
+// text outside a <...> tag is silently ignored by the device parser. Accept
+// only a sequence of well-formed <tag [arg]> components with spaces between
+// them, and bound the fixed length the chain allocates at handshake time.
+func validateObfSpec(spec string) error {
+	for i := range len(spec) {
+		if spec[i] < 0x20 || spec[i] > 0x7e {
+			return fmt.Errorf("byte 0x%02x at offset %d is not printable ASCII", spec[i], i)
+		}
+	}
+	fixedLen := 0
+	for i := 0; i < len(spec); {
+		switch spec[i] {
+		case ' ':
+			i++
+		case '<':
+			end := strings.IndexByte(spec[i:], '>')
+			if end == -1 {
+				return fmt.Errorf("missing enclosing >")
+			}
+			end += i
+
+			parts := strings.Fields(spec[i+1 : end])
+			if len(parts) == 0 {
+				return fmt.Errorf("empty tag")
+			}
+			if len(parts) > 2 {
+				return fmt.Errorf("<%s>: unexpected extra arguments", parts[0])
+			}
+			arg := ""
+			if len(parts) == 2 {
+				arg = parts[1]
+			}
+			n, err := obfComponentFixedLen(parts[0], arg)
+			if err != nil {
+				return err
+			}
+			if n > math.MaxInt-fixedLen {
+				return fmt.Errorf("<%s>: computed fixed length overflows", parts[0])
+			}
+			fixedLen += n
+			if fixedLen > maxObfSpecFixedLen {
+				return fmt.Errorf("fixed length %d exceeds the %d-byte device message limit", fixedLen, maxObfSpecFixedLen)
+			}
+			i = end + 1
+		default:
+			return fmt.Errorf("unexpected byte %q outside a tag", spec[i])
+		}
+	}
+	return nil
+}
+
+// obfComponentFixedLen returns the length a component contributes to a
+// zero-length source packet, mirroring the device's obf builders.
+func obfComponentFixedLen(tag, arg string) (int, error) {
+	switch tag {
+	case "b":
+		hexArg := strings.TrimPrefix(arg, "0x")
+		if len(hexArg) == 0 {
+			return 0, fmt.Errorf("<b>: empty argument")
+		}
+		if len(hexArg)%2 != 0 {
+			return 0, fmt.Errorf("<b>: odd amount of symbols")
+		}
+		if len(hexArg)/2 > maxObfSpecFixedLen {
+			return 0, fmt.Errorf("<b>: %d bytes exceed the %d-byte device message limit", len(hexArg)/2, maxObfSpecFixedLen)
+		}
+		if _, err := hex.DecodeString(hexArg); err != nil {
+			return 0, fmt.Errorf("<b>: %w", err)
+		}
+		return len(hexArg) / 2, nil
+	case "t":
+		return 4, nil
+	case "r", "rc", "rd", "dz":
+		if arg == "" {
+			return 0, fmt.Errorf("<%s>: missing length argument", tag)
+		}
+		length, err := strconv.Atoi(arg)
+		if err != nil {
+			return 0, fmt.Errorf("<%s>: %w", tag, err)
+		}
+		if length < 0 {
+			return 0, fmt.Errorf("<%s>: length must not be negative, got %d", tag, length)
+		}
+		return length, nil
+	case "d", "ds":
+		return 0, nil
+	default:
+		return 0, fmt.Errorf("unknown tag <%s>", tag)
+	}
 }
 
 type NodeCfg struct {
@@ -475,6 +663,11 @@ func expandNodeAddresses(node *NodeCfg) {
 		prefixes[prefix.GetPrefix()] = struct{}{}
 	}
 	for _, addr := range node.Addresses {
+		// Invalid entries are reported by CentralConfigValidator; AddrToPrefix
+		// panics on them.
+		if !addr.IsValid() {
+			continue
+		}
 		prefix := AddrToPrefix(addr)
 		if _, ok := prefixes[prefix]; ok {
 			continue

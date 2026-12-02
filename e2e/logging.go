@@ -173,7 +173,7 @@ type UnifiedLogConsumer struct {
 
 func (c *UnifiedLogConsumer) Accept(l testcontainers.Log) {
 	source := SourceStdout
-	if l.LogType == "stderr" {
+	if strings.EqualFold(l.LogType, testcontainers.StderrLog) {
 		source = SourceStderr
 	}
 	content := StripAnsi(string(l.Content))

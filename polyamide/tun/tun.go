@@ -50,6 +50,14 @@ type MultiQueueDevice interface {
 	Backpressure() bool // true when IFF_BACKPRESSURE was accepted by the kernel
 }
 
+// GRODevice is implemented by TUN devices that coalesce the frames of one
+// write call into GSO packets. It is an optional capability: devices without it
+// are written one frame at a time, so the datapath must not reserve GRO
+// headroom for them.
+type GRODevice interface {
+	GROCapable() bool
+}
+
 type Device interface {
 	// File returns the file descriptor of the device.
 	File() *os.File

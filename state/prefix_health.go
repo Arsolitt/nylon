@@ -138,10 +138,14 @@ type pingPrefixHealthMonitor struct {
 }
 
 func (p *pingPrefixHealthMonitor) GetMetric() uint32 {
+	metric := p.lastMetric.Load()
+	if metric == INF {
+		return INF
+	}
 	if p.hasMetricOverride {
 		return p.metricOverride
 	}
-	return p.lastMetric.Load()
+	return metric
 }
 
 func (p *pingPrefixHealthMonitor) Stop() {
@@ -177,11 +181,13 @@ func (p *pingPrefixHealthMonitor) run() {
 			}
 		}
 		if err != nil {
+			p.lastMetric.Store(INF)
 			p.log.Error("failed to get bind address", "error", err)
 			continue
 		}
 		pinger, err := ping.New(bind4, bind6)
 		if err != nil {
+			p.lastMetric.Store(INF)
 			p.log.Error("failed to start pinger", "error", err)
 			continue
 		}
@@ -318,6 +324,9 @@ type PrefixHealthWrapper struct {
 }
 
 func (p PrefixHealthWrapper) GetPrefix() netip.Prefix {
+	if p.PrefixHealth == nil {
+		return netip.Prefix{}
+	}
 	return p.PrefixHealth.GetPrefix()
 }
 

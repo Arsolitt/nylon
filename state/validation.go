@@ -2,12 +2,17 @@ package state
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+
+	"github.com/encodeous/nylon/polyamide/device"
 )
 
 var namePattern, _ = regexp.Compile("^[0-9a-z._/-]+$")
@@ -18,6 +23,21 @@ func NameValidator(s string) error {
 	}
 	if len(s) > 100 {
 		return fmt.Errorf("len(\"%s\") = %d > 100 is too long", s, len(s))
+	}
+	return nil
+}
+
+const maxInterfaceNameLen = 15 // IFNAMSIZ - 1
+
+func validateInterfaceName(s string) error {
+	if len(s) == 0 || len(s) > maxInterfaceNameLen {
+		return fmt.Errorf("must be 1-%d bytes, got %d", maxInterfaceNameLen, len(s))
+	}
+	if strings.ContainsAny(s, "/:") {
+		return fmt.Errorf("must not contain '/' or ':'")
+	}
+	if strings.ContainsFunc(s, unicode.IsSpace) {
+		return fmt.Errorf("must not contain whitespace")
 	}
 	return nil
 }
@@ -37,9 +57,8 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 		return fmt.Errorf("no_tun cannot be used with use_system_routing")
 	}
 	if node.InterfaceName != "" {
-		err = NameValidator(node.InterfaceName)
-		if err != nil {
-			return fmt.Errorf("interface name is invalid: %v", err)
+		if err = validateInterfaceName(node.InterfaceName); err != nil {
+			return fmt.Errorf("interface name is invalid: %w", err)
 		}
 	}
 	if node.TunQueues != nil && (*node.TunQueues < 1 || *node.TunQueues > 32) {
@@ -47,6 +66,22 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 	}
 	if node.TunTxQueueLen != nil && (*node.TunTxQueueLen < 0 || *node.TunTxQueueLen > 1<<20) {
 		return fmt.Errorf("tun_txqueuelen must be between 0 and %d, got %d", 1<<20, *node.TunTxQueueLen)
+	}
+	// SendNylonBundle sizes the transport packet as MTU plus the transport
+	// padding (S4) and MessageTransportOffsetContent + PolyHeaderSize, and
+	// stores the total in a uint16 length field. An unset MTU falls back to
+	// device.DefaultMTU, so the same budget applies to it.
+	mtu := int64(device.DefaultMTU)
+	if node.MTU != nil {
+		mtu = int64(*node.MTU)
+	}
+	maxS4 := uint32(0)
+	if central != nil && central.Obf != nil {
+		maxS4 = central.Obf.S4
+	}
+	maxMTU := int64(device.MaxMessageSize-nylonTransportOverhead) - int64(maxS4)
+	if mtu < 576 || mtu > maxMTU {
+		return fmt.Errorf("mtu must be between 576 and %d, got %d", maxMTU, mtu)
 	}
 	if err := validateTunablesOverrides(node.Tunables); err != nil {
 		return err
@@ -78,11 +113,14 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 			return fmt.Errorf("invalid prefix %s", p)
 		}
 	}
-	// check that node is in central config
+	// check that node is in central config and allowed to run routing code
 	if central != nil {
-		centralNode := central.TryGetNode(node.Id)
-		if centralNode == nil {
-			return fmt.Errorf("node %s is not in central config", node.Id)
+		if !central.IsRouter(node.Id) {
+			return fmt.Errorf("node %s must be configured as a router in central config", node.Id)
+		}
+		centralNode := central.GetRouter(node.Id)
+		if centralNode.PubKey != node.Key.Pubkey() {
+			return fmt.Errorf("node %s public key does not match central router %s", node.Id, centralNode.Id)
 		}
 		if node.NoTun && (len(centralNode.Addresses) != 0 || len(centralNode.Prefixes) != 0) {
 			return fmt.Errorf("no_tun node %s cannot advertise addresses or prefixes", node.Id)
@@ -94,6 +132,17 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 func validateTunablesOverrides(o *TunablesOverrides) error {
 	if o == nil {
 		return nil
+	}
+	floats := map[string]*float64{
+		"loss_metric_gain":        o.LossMetricGain,
+		"loss_metric_cap":         o.LossMetricCap,
+		"loss_demotion_threshold": o.LossDemotionThreshold,
+		"link_switch_deadband":    o.LinkSwitchDeadband,
+	}
+	for name, f := range floats {
+		if f != nil && (math.IsNaN(*f) || math.IsInf(*f, 0)) {
+			return fmt.Errorf("%s must be a finite number, got %v", name, *f)
+		}
 	}
 	positive := map[string]*time.Duration{
 		"probe_delay":                   o.ProbeDelay,
@@ -161,6 +210,7 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 		}
 	}
 	nodes := make([]string, 0)
+	pubKeys := make(map[NyPublicKey]NodeId, len(cfg.Routers)+len(cfg.Clients))
 	for _, node := range cfg.Routers {
 		err := NameValidator(string(node.Id))
 		if err != nil {
@@ -169,6 +219,21 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 		if slices.Contains(nodes, string(node.Id)) {
 			return fmt.Errorf("duplicate router id %s", node.Id)
 		}
+		if err := validateNodeEntries("router", &node.NodeCfg); err != nil {
+			return err
+		}
+		if node.Obf != nil {
+			if err := node.Obf.Validate(); err != nil {
+				return fmt.Errorf("router %s has invalid obf params: %w", node.Id, err)
+			}
+		}
+		if node.PubKey == (NyPublicKey{}) {
+			return fmt.Errorf("router %s has an empty public key", node.Id)
+		}
+		if prev, ok := pubKeys[node.PubKey]; ok {
+			return fmt.Errorf("duplicate public key shared by %s and router %s", prev, node.Id)
+		}
+		pubKeys[node.PubKey] = node.Id
 		for _, endpoint := range node.Endpoints {
 			if _, _, err := parseEndpoint(endpoint); err != nil {
 				return fmt.Errorf("router %s has invalid endpoint: %w", node.Id, err)
@@ -184,6 +249,21 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 		if slices.Contains(nodes, string(node.Id)) {
 			return fmt.Errorf("duplicate client id %s", node.Id)
 		}
+		if err := validateNodeEntries("client", &node.NodeCfg); err != nil {
+			return err
+		}
+		if node.Obf != nil {
+			if err := node.Obf.Validate(); err != nil {
+				return fmt.Errorf("client %s has invalid obf params: %w", node.Id, err)
+			}
+		}
+		if node.PubKey == (NyPublicKey{}) {
+			return fmt.Errorf("client %s has an empty public key", node.Id)
+		}
+		if prev, ok := pubKeys[node.PubKey]; ok {
+			return fmt.Errorf("duplicate public key shared by %s and client %s", prev, node.Id)
+		}
+		pubKeys[node.PubKey] = node.Id
 		nodes = append(nodes, string(node.Id))
 	}
 	_, err := ParseGraph(cfg.Graph, nodes)
@@ -237,44 +317,6 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 			return fmt.Errorf("invalid dynamic prefix range %s", r)
 		}
 	}
-	// validate prefixes
-	phs := make([]PrefixHealthWrapper, 0)
-	for _, c := range cfg.Clients {
-		phs = append(phs, c.Prefixes...)
-	}
-	for _, c := range cfg.Routers {
-		phs = append(phs, c.Prefixes...)
-	}
-	for _, p := range phs {
-		if !p.GetPrefix().IsValid() {
-			return fmt.Errorf("invalid prefix %s", p.GetPrefix())
-		}
-		switch v := p.PrefixHealth.(type) {
-		case *StaticPrefixHealth:
-			// ok
-		case *PingPrefixHealth:
-			if !v.Addr.IsValid() {
-				return fmt.Errorf("invalid ping address %s for prefix %s", v.Addr, p.GetPrefix())
-			}
-			if v.Delay != nil && *v.Delay <= 0 {
-				return fmt.Errorf("ping delay must be greater than 0 for prefix %s", p.GetPrefix())
-			}
-			if v.MaxFailures != nil && *v.MaxFailures <= 0 {
-				return fmt.Errorf("ping max_failures must be greater than 0 for prefix %s", p.GetPrefix())
-			}
-		case *HTTPPrefixHealth:
-			_, err := url.Parse(v.URL)
-			if err != nil {
-				return fmt.Errorf("invalid HTTP URL %s for prefix %s: %v", v.URL, p.GetPrefix(), err)
-			}
-			if v.Delay != nil && *v.Delay <= 0 {
-				return fmt.Errorf("HTTP delay must be greater than 0 for prefix %s", p.GetPrefix())
-			}
-		default:
-			return fmt.Errorf("unknown prefix health type for prefix %s", p.GetPrefix())
-		}
-	}
-
 	// ensure that passive nodes only advertise static prefixes
 	for _, client := range cfg.Clients {
 		for _, prefix := range client.Prefixes {
@@ -284,6 +326,61 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 			default:
 				return fmt.Errorf("passive clients may not advertise non-static prefixes")
 			}
+		}
+	}
+	return nil
+}
+
+// validateNodeEntries checks the per-node address and prefix-health entries.
+// Addresses are checked before prefix health so malformed entries fail with
+// the node id and list index instead of panicking in AddrToPrefix.
+func validateNodeEntries(kind string, node *NodeCfg) error {
+	for i, addr := range node.Addresses {
+		if !addr.IsValid() {
+			return fmt.Errorf("%s %s has invalid address at index %d: %s", kind, node.Id, i, addr)
+		}
+	}
+	for i, p := range node.Prefixes {
+		if p.PrefixHealth == nil {
+			return fmt.Errorf("%s %s has nil prefix health at index %d", kind, node.Id, i)
+		}
+		var prefix netip.Prefix
+		switch v := p.PrefixHealth.(type) {
+		case *StaticPrefixHealth:
+			if v == nil {
+				return fmt.Errorf("%s %s has nil prefix health at index %d", kind, node.Id, i)
+			}
+			prefix = v.Prefix
+		case *PingPrefixHealth:
+			if v == nil {
+				return fmt.Errorf("%s %s has nil prefix health at index %d", kind, node.Id, i)
+			}
+			prefix = v.Prefix
+			if !v.Addr.IsValid() {
+				return fmt.Errorf("%s %s has invalid ping address %s for prefix at index %d", kind, node.Id, v.Addr, i)
+			}
+			if v.Delay != nil && *v.Delay <= 0 {
+				return fmt.Errorf("%s %s ping delay must be greater than 0 for prefix at index %d", kind, node.Id, i)
+			}
+			if v.MaxFailures != nil && *v.MaxFailures <= 0 {
+				return fmt.Errorf("%s %s ping max_failures must be greater than 0 for prefix at index %d", kind, node.Id, i)
+			}
+		case *HTTPPrefixHealth:
+			if v == nil {
+				return fmt.Errorf("%s %s has nil prefix health at index %d", kind, node.Id, i)
+			}
+			prefix = v.Prefix
+			if _, err := url.Parse(v.URL); err != nil {
+				return fmt.Errorf("%s %s has invalid HTTP URL %s for prefix at index %d: %v", kind, node.Id, v.URL, i, err)
+			}
+			if v.Delay != nil && *v.Delay <= 0 {
+				return fmt.Errorf("%s %s HTTP delay must be greater than 0 for prefix at index %d", kind, node.Id, i)
+			}
+		default:
+			return fmt.Errorf("%s %s has unknown prefix health type for prefix at index %d", kind, node.Id, i)
+		}
+		if !prefix.IsValid() {
+			return fmt.Errorf("%s %s has invalid prefix at index %d: %s", kind, node.Id, i, prefix)
 		}
 	}
 	return nil

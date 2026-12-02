@@ -23,7 +23,7 @@ One binary contains two components that you can enable and disable independently
 | `--pool` | required | Named IPv4 pool to allocate LoadBalancer addresses from, as `name=cidr` (e.g. `shared=192.0.2.0/24`). Repeat the flag for each pool. |
 | `--exclude` | none | Excludes addresses from the pool. Repeat the flag as needed. |
 | `--lb-class` | none | `loadBalancerClass` to claim. Empty claims all `type=LoadBalancer` Services; set it to scope nylon-lb to its own class and coexist with other LB controllers. |
-| `--prefixes-dir` | `/etc/nylon/prefixes.d` | Directory the speaker writes announce files into. |
+| `--prefixes-dir` | `/etc/nylon/prefixes.d` | Directory the speaker writes announce files into (unused with `--speaker=false`). |
 | `--bind-interface` | `lo` | Interface to bind announced addresses to. Set it empty (`--bind-interface=`) to disable binding. |
 | `--kubeconfig` | none | Path to a kubeconfig file. |
 | `--node-name` | hostname | Name of this node. Must match the Kubernetes node name for `externalTrafficPolicy: Local` to work. |
@@ -56,13 +56,13 @@ Logs are structured and carry the component name `nylon-lb`, `node=<name>`, and 
 
 ### Announce files
 
-For every Service it should announce, the speaker writes one file named `lb-<namespace>-<service>.json` into `--prefixes-dir`:
+For every Service it should announce, the speaker writes one file into `--prefixes-dir`, named `lb-<base64url(ns/name)>.json` — the `ns/name` pair encoded with unpadded base64url. For `default/web` the file is `lb-ZGVmYXVsdC93ZWI.json`:
 
-```json title="lb-default-web.json"
+```json title="lb-ZGVmYXVsdC93ZWI.json"
 {"version":1,"prefixes":[{"type":"static","prefix":"192.0.2.10/32","metric":0}]}
 ```
 
-The file is compact JSON plus a trailing newline. The `lb-` prefix is the garbage-collection boundary: nylon-lb removes exactly the files it owns and never touches anything else in the directory, such as `00-vip.json`.
+The name is opaque: do not parse it, and do not expect `lb-<namespace>-<service>.json`. The encoding is injective — distinct Services never share a file (concatenating namespace and name with a hyphen would collide namespace `a`, name `b-c` with namespace `a-b`, name `c`) — and uses only `[A-Za-z0-9_-]`, so it cannot escape the directory. The file is compact JSON plus a trailing newline. The `lb-` prefix is the garbage-collection boundary: nylon-lb removes exactly the files it owns and never touches anything else in the directory, such as `00-vip.json`.
 
 Writes are atomic (write to a temp file, then rename). The temp file deliberately does not end in `.json`, because the nylon daemon globs `*.json` in that directory. Files whose content did not change are not rewritten, so the watcher sees no churn.
 
@@ -121,7 +121,7 @@ make image-nylon-lb
 make push-nylon-lb
 ```
 
-`make image-nylon-lb` builds a local, native-platform image with a plain `docker build`; only `make push-nylon-lb` builds multi-arch, via `docker buildx build --push`. The runtime image is built from `scratch` and exposes port 9633. A debug variant based on `ubuntu:24.04` is available with `make image-nylon-lb-debug`.
+`make image-nylon-lb` builds a local, native-platform image with a plain `docker build`; only `make push-nylon-lb` builds multi-arch, via `docker buildx build --push`. The `runtime` stage is last, so it is the default `docker build` target; it is built from `scratch` and exposes port 9633. A `debug` stage based on `ubuntu:24.04` is available with `make image-nylon-lb-debug` (`--target debug`).
 
 ### Install with the shipped manifests
 
@@ -138,7 +138,7 @@ Before you enable `externalTrafficPolicy: Local`, add `--node-name=$(NODE_NAME)`
 
 ### Allocator-only replica
 
-An allocator-only replica needs neither root nor `NET_ADMIN`:
+An allocator-only replica needs neither root, `NET_ADMIN`, nor the prefixes directory: with `--speaker=false` the process never creates or writes `--prefixes-dir` and never opens the netlink binder.
 
 ```bash
 nylon-lb --pool=shared=192.0.2.0/24 --allocator=true --speaker=false --bind-interface=

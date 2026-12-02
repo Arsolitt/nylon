@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"unsafe"
 
@@ -887,6 +888,11 @@ func handleGRO(bufs [][]byte, offset int, tcpTable *tcpGROTable, udpTable *udpGR
 	return errors.Join(errTCP, errUDP)
 }
 
+// errGSOSplitOverflow is returned when a GSO segment does not fit its
+// destination buffer. The frame is dropped instead of panicking in a checksum
+// or payload slice.
+var errGSOSplitOverflow = errors.New("gso segment overflows destination buffer")
+
 // gsoSplit splits packets from in into outBuffs, writing the size of each
 // element into sizes. It returns the number of buffers populated, and/or an
 // error.
@@ -921,6 +927,10 @@ func gsoSplit(in []byte, hdr virtioNetHdr, outBuffs [][]byte, sizes []int, outOf
 		}
 		segmentDataLen := nextSegmentEnd - nextSegmentDataAt
 		totalLen := int(hdr.hdrLen) + segmentDataLen
+		if totalLen > len(outBuffs[i])-outOffset {
+			return i, fmt.Errorf("%w: segment %d needs %d bytes, buffer holds %d",
+				errGSOSplitOverflow, i, totalLen, len(outBuffs[i])-outOffset)
+		}
 		sizes[i] = totalLen
 		out := outBuffs[i][outOffset:]
 

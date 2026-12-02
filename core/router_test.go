@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/encodeous/nylon/state"
+	"github.com/gaissmai/bart"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -227,8 +228,12 @@ func TestRouterNet2S_SolveStarvation(t *testing.T) {
 	HandleAckRetract(rs, h, "B", nodeToPrefix("A"))
 	ComputeRoutes(rs, h)
 	a = h.GetActions()
-	// check that we are indeed starved
-	a.AssertNotContains(t, BroadcastUpdateRoute(state.PubRoute{}))
+	// check that we are indeed starved: no route update may be broadcast
+	for _, action := range a {
+		if action.Type == eventBroadcastRouteUpdate {
+			t.Fatalf("expected no route broadcast while starved, got %v", action.Args)
+		}
+	}
 	SolveStarvation(rs, h)
 	a = h.GetActions()
 	a.AssertContains(t, BroadcastRequestSeqno(state.Source{NodeId: "A", Prefix: nodeToPrefix("A")}, uint16(1), uint8(64)))
@@ -1760,4 +1765,184 @@ func TestRouter_UnfeasibleUpdateWithoutRouteRequestsSeqno(t *testing.T) {
 	h.NeighUpdate(rs, "C", "C", cPrefix, 0, 8)
 	a = h.GetActions()
 	a.AssertNotContains(t, RequestSeqno("C", state.Source{NodeId: "C", Prefix: cPrefix}, 1, 64))
+}
+
+func TestRequestSeqnoAdvancesPendingSeqno(t *testing.T) {
+	tunables := ConfigureConstants()
+	n := &Nylon{
+		RouterTunables: *tunables,
+		RouterState: &state.RouterState{
+			RouterTunables: tunables,
+			Id:             "A",
+			Neighbours:     MakeNeighbours("B"),
+		},
+	}
+	n.router.IO = make(map[state.NodeId]*IOPending)
+	src := state.Source{NodeId: "S", Prefix: nodeToPrefix("S")}
+
+	n.RequestSeqno("B", src, 6, 64)
+	nio := n.GetNeighIO("B")
+	if got := nio.SeqnoReq[src].V1; got != 6 {
+		t.Fatalf("pending seqno after requesting 6 = %d, want 6", got)
+	}
+
+	// A fresher request must replace the pending seqno. The numeric
+	// comparison used to keep 6 while the dedup cache recorded 8, so the
+	// gateway sent a stale request and then dropped the retry.
+	n.RequestSeqno("B", src, 8, 64)
+	if got := nio.SeqnoReq[src].V1; got != 8 {
+		t.Fatalf("pending seqno after requesting 8 = %d, want 8", got)
+	}
+	item := nio.SeqnoDedup.Get(src)
+	if item == nil || item.Value() != 8 {
+		t.Fatalf("dedup cache after requesting 8 = %v, want 8", item)
+	}
+
+	// Seqnos are modular: a request just past the wrap is fresher than one
+	// just below it, and the cache must keep the modular maximum.
+	srcWrap := state.Source{NodeId: "S", Prefix: nodeToPrefix("T")}
+	n.RequestSeqno("B", srcWrap, 65534, 64)
+	n.RequestSeqno("B", srcWrap, 1, 64)
+	if got := nio.SeqnoReq[srcWrap].V1; got != 1 {
+		t.Fatalf("pending seqno after wraparound request = %d, want 1", got)
+	}
+	item = nio.SeqnoDedup.Get(srcWrap)
+	if item == nil || item.Value() != 1 {
+		t.Fatalf("dedup cache after wraparound request = %v, want 1", item)
+	}
+}
+
+func TestComputeRoutesPrunesSwitchBookkeepingForDepartedPrefixes(t *testing.T) {
+	tunables := ConfigureConstants()
+
+	t.Run("neighbour prefix", func(t *testing.T) {
+		h := &RouterHarness{}
+		p := nodeToPrefix("S")
+		rs := &state.RouterState{
+			RouterTunables: tunables,
+			Id:             "A",
+			SelfSeqno:      make(map[netip.Prefix]uint16),
+			Routes:         make(map[netip.Prefix]state.SelRoute),
+			Sources:        make(map[state.Source]state.FD),
+			Neighbours:     MakeNeighbours("B", "C"),
+			Advertised:     make(map[netip.Prefix]state.Advertisement),
+		}
+		ab := AddLink(rs, NewMockEndpoint("B", 10))
+		ac := AddLink(rs, NewMockEndpoint("C", 5))
+
+		h.NeighUpdate(rs, "B", "S", p, 0, 0)
+		ComputeRoutes(rs, h)
+		h.GetActions()
+		h.NeighUpdate(rs, "C", "S", p, 0, 0)
+		ComputeRoutes(rs, h)
+		h.GetActions()
+
+		if got := rs.Routes[p].Nh; got != "C" {
+			t.Fatalf("selected next hop = %q, want C", got)
+		}
+		if got := rs.RouteSwitchCounts[p]; got != 1 {
+			t.Fatalf("switch count = %d, want 1", got)
+		}
+		if _, ok := rs.RouteSwitchStats[p]; !ok {
+			t.Fatal("switch stats were not recorded for the switched prefix")
+		}
+
+		// Both links die: the first pass retracts and blackholes, the second
+		// releases the held route.
+		RemoveLink(rs, ab)
+		RemoveLink(rs, ac)
+		ComputeRoutes(rs, h)
+		ComputeRoutes(rs, h)
+		h.GetActions()
+		h.GetTableActions()
+
+		if _, ok := rs.Routes[p]; ok {
+			t.Fatalf("departed prefix %v still routed", p)
+		}
+		if _, ok := rs.RouteSwitchCounts[p]; ok {
+			t.Fatal("switch count for a departed prefix was not pruned")
+		}
+		if _, ok := rs.RouteSwitchStats[p]; ok {
+			t.Fatal("switch stats for a departed prefix were not pruned")
+		}
+	})
+
+	t.Run("self and passive prefix without RouteSelectedAt", func(t *testing.T) {
+		h := &RouterHarness{}
+		selfP := nodeToPrefix("A")
+		passiveP := netip.MustParsePrefix("10.0.9.9/32")
+		rs := &state.RouterState{
+			RouterTunables: tunables,
+			Id:             "A",
+			SelfSeqno:      make(map[netip.Prefix]uint16),
+			Routes: map[netip.Prefix]state.SelRoute{
+				selfP: {
+					PubRoute: state.PubRoute{Source: state.Source{NodeId: "A", Prefix: selfP}, FD: state.FD{Metric: 0}},
+					Nh:       "A",
+					ExpireAt: maxTime,
+				},
+				passiveP: {
+					PubRoute: state.PubRoute{Source: state.Source{NodeId: "phone", Prefix: passiveP}, FD: state.FD{Metric: state.INFM / 2}},
+					Nh:       "phone",
+					ExpireAt: maxTime,
+				},
+			},
+			Sources:    make(map[state.Source]state.FD),
+			Neighbours: MakeNeighbours("B"),
+			Advertised: make(map[netip.Prefix]state.Advertisement),
+			// Seed the history that the old cleanup kept forever: neither
+			// prefix ever had a RouteSelectedAt entry.
+			RouteSwitchCounts: map[netip.Prefix]uint64{selfP: 4, passiveP: 2},
+			RouteSwitchStats:  map[netip.Prefix]state.RouteSwitchStats{selfP: {}, passiveP: {}},
+		}
+
+		ComputeRoutes(rs, h)
+		ComputeRoutes(rs, h)
+		h.GetActions()
+		h.GetTableActions()
+
+		for _, p := range []netip.Prefix{selfP, passiveP} {
+			if _, ok := rs.Routes[p]; ok {
+				t.Fatalf("departed prefix %v still routed", p)
+			}
+			if _, ok := rs.RouteSwitchCounts[p]; ok {
+				t.Fatalf("switch count for departed prefix %v was not pruned", p)
+			}
+			if _, ok := rs.RouteSwitchStats[p]; ok {
+				t.Fatalf("switch stats for departed prefix %v were not pruned", p)
+			}
+		}
+	})
+}
+
+func TestTableInsertRouteUnknownNextHopBlackholes(t *testing.T) {
+	tunables := ConfigureConstants()
+	n := &Nylon{RouterTunables: *tunables}
+	n.router.Tables.Store(&ForwardingTables{
+		Forward: new(bart.Table[RouteTableEntry]),
+		Exit:    new(bart.Table[RouteTableEntry]),
+	})
+	prefix := netip.MustParsePrefix("10.0.9.0/24")
+
+	// A passive client removed from the config can still be a next hop in a
+	// route being installed; the missing node must not panic the lookup.
+	n.TableInsertRoute(prefix, state.SelRoute{
+		PubRoute: state.PubRoute{Source: state.Source{NodeId: "phone", Prefix: prefix}, FD: state.FD{Metric: 5}},
+		Nh:       "departed",
+	})
+
+	tables := n.router.Tables.Load()
+	entry, ok := tables.Forward.Lookup(prefix.Addr())
+	if !ok {
+		t.Fatalf("route for %v was not installed", prefix)
+	}
+	if !entry.Blackhole {
+		t.Fatalf("route for %v is not a blackhole: %+v", prefix, entry)
+	}
+	if entry.Nh != "departed" {
+		t.Fatalf("blackhole next hop = %q, want departed", entry.Nh)
+	}
+	if _, ok := tables.Exit.Lookup(prefix.Addr()); ok {
+		t.Fatal("a route whose next hop is not this node must not be installed in the exit table")
+	}
 }

@@ -3,8 +3,10 @@ Description=Nylon Service
 After=network-online.target
 
 [Service]
+# The daemon needs root for TUN, and it executes config pre_up/post_up hooks
+# as root, so keep this directory root-owned and writable only by root.
+WorkingDirectory=/etc/nylon
 ExecStart=/usr/bin/nylon run
-WorkingDirectory=/home/encodeous
 # Environment=NYLON_LOG_LEVEL=info
 
 [Install]

@@ -71,6 +71,13 @@ type Controller struct {
 	// svcSynced closes over the service informer's HasSynced; Run blocks on it.
 	svcSynced cache.InformerSynced
 
+	// svcIndexer is the service informer's indexer, carrying the
+	// ingressIPIndexName index that maps an ingress IP to the Services
+	// holding it. The keep path consults it instead of scanning the
+	// whole cache on every reconcile; client-go maintains the index
+	// atomically with the cache under the informer's own lock.
+	svcIndexer cache.Indexer
+
 	// stateTrigger wakes RunStateMetrics after a Service event; capacity 1 so
 	// a burst of events coalesces into at most one pending refresh.
 	stateTrigger chan struct{}
@@ -113,13 +120,21 @@ func NewController(opts ControllerOptions) *Controller {
 		svcSynced:    svcInformer.Informer().HasSynced,
 		stateTrigger: make(chan struct{}, 1),
 	}
+	if err := svcInformer.Informer().AddIndexers(ingressIPIndexers(c.lbClass)); err != nil {
+		// Registration happens before the factory starts, so this only
+		// fires if the informer was stopped already; the keep path then
+		// logs the failed lookup and stops deduplicating.
+		logger.Error("registering service ingress-IP index", "error", err)
+	}
+	c.svcIndexer = svcInformer.Informer().GetIndexer()
 	_, err := svcInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: c.enqueue,
-		UpdateFunc: func(_, newObj interface{}) {
+		UpdateFunc: func(oldObj, newObj interface{}) {
 			// Resyncs re-deliver unchanged objects; that is fine — the
 			// reconcile keep-branch makes those no-ops. Filtering on
 			// ResourceVersion movement would drop real updates from
 			// API surfaces that do not bump it (the fake clientset).
+			c.noteTypeChangeRelease(oldObj, newObj)
 			c.enqueue(newObj)
 		},
 		DeleteFunc: c.enqueueDeleted,
@@ -130,6 +145,43 @@ func NewController(opts ControllerOptions) *Controller {
 		logger.Error("registering service event handlers", "error", err)
 	}
 	return c
+}
+
+// noteTypeChangeRelease accounts for a Service leaving LoadBalancer type: the
+// apiserver clears status.loadBalancer before persisting the update, so the
+// reconcile that follows only sees the emptied status and cannot report what
+// the old status held. The update event's oldObj still carries the addresses
+// this controller allocated, so report them as released here; otherwise the
+// event stream and nylon_lb_releases_total silently lose the transition.
+// When the new status still carries an in-pool entry, the non-LoadBalancer
+// reconcile releases it itself and reporting it here as well would count the
+// same release twice.
+func (c *Controller) noteTypeChangeRelease(oldObj, newObj interface{}) {
+	oldSvc, ok := oldObj.(*corev1.Service)
+	if !ok || !ownsService(oldSvc, c.lbClass) {
+		return
+	}
+	newSvc, ok := newObj.(*corev1.Service)
+	if !ok || newSvc.Spec.Type == corev1.ServiceTypeLoadBalancer {
+		return
+	}
+	if len(inPoolIngress(newSvc.Status.LoadBalancer.Ingress, c.pools)) != 0 {
+		return
+	}
+	released := ingressIPStrings(inPoolIngress(oldSvc.Status.LoadBalancer.Ingress, c.pools))
+	if len(released) == 0 {
+		return
+	}
+	key, err := cache.MetaNamespaceKeyFunc(newSvc)
+	if err != nil {
+		key = newSvc.Namespace + "/" + newSvc.Name
+	}
+	c.logger.Info("released load balancer ingress on service type change", "key", key, "ips", released)
+	c.event(newSvc, corev1.EventTypeNormal, reasonReleased,
+		"released load balancer ingress "+joinIPs(released))
+	if c.metrics != nil {
+		c.metrics.Releases.Add(1)
+	}
 }
 
 // enqueue converts an informer object into its namespace/name key and queues
@@ -364,10 +416,16 @@ func (c *Controller) reconcile(key string) error {
 	// Idempotent fast path: exactly one usable IPv4 inside the selected pool
 	// is the state the allocator leaves Services in, so resyncs stop here
 	// without churn. Re-pointing the annotation at another pool fails this
-	// check and forces reassignment below.
-	if ip, ok := keepIngressIP(svc.Status.LoadBalancer.Ingress, selected); ok {
-		c.logger.Debug("keeping existing load balancer allocation", "key", key, "ip", ip.String())
-		return nil
+	// check and forces reassignment below. A duplicated address keeps this
+	// Service only when it is the deterministic winner — the lowest
+	// namespace/name holder — so exactly one owner remains and every other
+	// holder runs through assignIngress and its taken set.
+	if ip, ok := keepIngressIP(svc.Status.LoadBalancer.Ingress, selected, c.pools); ok {
+		if !c.lowerKeyPeerHoldsIngress(svc, ip) {
+			c.logger.Debug("keeping existing load balancer allocation", "key", key, "ip", ip.String())
+			return nil
+		}
+		c.logger.Warn("duplicate load balancer ingress address; reassigning", "key", key, "ip", ip.String())
 	}
 
 	// The derive→allocate→update section must be serialized across workers
@@ -381,8 +439,9 @@ func (c *Controller) reconcile(key string) error {
 // releaseIngress clears this controller's own in-pool ingress entries from
 // svc so the addresses return to their pools; foreign entries are not ours
 // to clear and stay untouched. It is a no-op when nothing of ours is left.
-// Status conflicts requeue rate-limited; the next pass re-fetches and wins
-// the race.
+// A status conflict is returned to the caller: the worker requeues it
+// rate-limited, so repeated conflicts back off instead of hot-looping, and
+// the next pass re-fetches and wins the race.
 func (c *Controller) releaseIngress(ctx context.Context, key, ns string, svc *corev1.Service) error {
 	mine := inPoolIngress(svc.Status.LoadBalancer.Ingress, c.pools)
 	if len(mine) == 0 {
@@ -399,10 +458,9 @@ func (c *Controller) releaseIngress(ctx context.Context, key, ns string, svc *co
 	updated.Status.LoadBalancer.Ingress = kept
 	_, err := c.client.CoreV1().Services(ns).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	if err != nil {
-		if apierrors.IsConflict(err) {
-			c.queue.AddRateLimited(key)
-			return nil
-		}
+		// Hand every failure to the worker, which owns the single
+		// AddRateLimited call; returning nil here used to reset the
+		// failure count on conflicts.
 		return err
 	}
 	c.logger.Info("released load balancer ingress", "key", key, "ips", released)
@@ -451,16 +509,18 @@ func (c *Controller) assignIngress(ctx context.Context, key, ns, name string, se
 		return nil
 	}
 
-	// A requested spec.loadBalancerIP wins when it is free and inside the
+	// A requested spec.loadBalancerIP wins when it is free and usable in the
 	// selected pool; any other request warns and falls through to a pool
-	// allocation.
+	// allocation. PoolSet.Reserved covers the network/broadcast addresses
+	// and --exclude of every containing pool, so overlapping pools cannot
+	// hand out an address another pool reserves.
 	candidate, requested := netip.Addr{}, svc.Spec.LoadBalancerIP
 	if requested != "" {
 		ip, perr := netip.ParseAddr(requested)
 		switch {
-		case perr != nil || !ip.Is4() || !selected.Contains(ip):
+		case perr != nil || !ip.Is4() || !selected.Contains(ip) || c.pools.Reserved(ip):
 			c.event(svc, corev1.EventTypeWarning, reasonBadLoadBalancerIP,
-				"requested LoadBalancerIP "+requested+" is outside the selected pool; allocating a pool address instead")
+				"requested LoadBalancerIP "+requested+" is not a usable address in the selected pool; allocating a pool address instead")
 		default:
 			if _, busy := taken[ip]; busy {
 				c.event(svc, corev1.EventTypeWarning, reasonBadLoadBalancerIP,
@@ -474,7 +534,7 @@ func (c *Controller) assignIngress(ctx context.Context, key, ns, name string, se
 	ip := candidate
 	if !ip.IsValid() {
 		var ok bool
-		ip, ok = selected.Allocate(taken)
+		ip, ok = selected.Allocate(taken, c.pools.Reserved)
 		if !ok {
 			c.event(svc, corev1.EventTypeWarning, reasonAllocationFailed,
 				"load balancer pool "+selected.name+" is exhausted; no address available")
@@ -488,12 +548,9 @@ func (c *Controller) assignIngress(ctx context.Context, key, ns, name string, se
 	}
 	_, err = c.client.CoreV1().Services(ns).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	if err != nil {
-		if apierrors.IsConflict(err) {
-			// Another writer touched the status between list and update;
-			// requeue so the next pass re-fetches and converges.
-			c.queue.AddRateLimited(key)
-			return nil
-		}
+		// Another writer touched the status between list and update; the
+		// worker requeues rate-limited so the next pass re-fetches and
+		// converges with backoff rather than at the base delay.
 		return err
 	}
 	if c.metrics != nil {
@@ -530,16 +587,79 @@ func ownsService(svc *corev1.Service, lbClass string) bool {
 	return svc.Spec.LoadBalancerClass != nil && *svc.Spec.LoadBalancerClass == lbClass
 }
 
+// ingressIPIndexName is the service informer index mapping an ingress IPv4
+// address string to the Services holding it in status.loadBalancer.ingress.
+const ingressIPIndexName = "nylon.io/ingress-ip"
+
+// ingressIPIndexers builds the informer index the keep path consults: every
+// Service this controller owns is indexed under each IPv4 address in its
+// status ingress, so a duplicate lookup touches only the Services holding
+// that address instead of the whole cache. Ownership uses the same
+// ownsService predicate reconcile applies, so the index holds exactly the
+// Services the duplicate check used to scan for.
+func ingressIPIndexers(lbClass string) cache.Indexers {
+	return cache.Indexers{
+		ingressIPIndexName: func(obj any) ([]string, error) {
+			svc, ok := obj.(*corev1.Service)
+			if !ok || !ownsService(svc, lbClass) {
+				return nil, nil
+			}
+			var keys []string
+			for _, ing := range svc.Status.LoadBalancer.Ingress {
+				ip, err := netip.ParseAddr(ing.IP)
+				if err != nil || !ip.Is4() {
+					continue
+				}
+				keys = append(keys, ip.String())
+			}
+			return keys, nil
+		},
+	}
+}
+
+// lowerKeyPeerHoldsIngress reports whether another Service this controller
+// owns holds ip in its status under a smaller namespace/name key. The keep
+// path treats that peer as the deterministic winner of a duplicated address;
+// every higher-key holder reassigns, so the collision converges on exactly
+// one owner. It reads the informer's ingress-IP index, not the live API: the
+// keep path runs on every resync, and the index keeps that lookup
+// proportional to the holders of ip instead of scanning the whole cache.
+func (c *Controller) lowerKeyPeerHoldsIngress(svc *corev1.Service, ip netip.Addr) bool {
+	peers, err := c.svcIndexer.ByIndex(ingressIPIndexName, ip.String())
+	if err != nil {
+		// The index cannot fail once registered; treat an unexpected
+		// error as "no duplicate" so the keep path does not churn.
+		c.logger.Warn("looking up duplicate ingress holders", "error", err)
+		return false
+	}
+	for _, obj := range peers {
+		other, ok := obj.(*corev1.Service)
+		if !ok || !ownsService(other, c.lbClass) {
+			continue
+		}
+		if other.Namespace == svc.Namespace && other.Name == svc.Name {
+			continue
+		}
+		if other.Namespace < svc.Namespace ||
+			(other.Namespace == svc.Namespace && other.Name < svc.Name) {
+			return true
+		}
+	}
+	return false
+}
+
 // keepIngressIP reports whether ingress is exactly one entry holding a
-// non-empty IPv4 address inside the selected pool, returning that address.
-// This is the settled state reconciliation aims for; selecting a different
-// pool deliberately fails the check and forces reassignment.
-func keepIngressIP(ingress []corev1.LoadBalancerIngress, pool *Pool) (netip.Addr, bool) {
+// non-empty IPv4 address inside the selected pool and not reserved by any
+// configured pool (network, broadcast, or an --exclude of any containing
+// pool), returning that address. This is the settled state reconciliation
+// aims for; selecting a different pool deliberately fails the check and
+// forces reassignment.
+func keepIngressIP(ingress []corev1.LoadBalancerIngress, pool *Pool, pools *PoolSet) (netip.Addr, bool) {
 	if len(ingress) != 1 || ingress[0].IP == "" {
 		return netip.Addr{}, false
 	}
 	ip, err := netip.ParseAddr(ingress[0].IP)
-	if err != nil || !ip.Is4() || !pool.Contains(ip) {
+	if err != nil || !ip.Is4() || !pool.Contains(ip) || pools.Reserved(ip) {
 		return netip.Addr{}, false
 	}
 	return ip, true
@@ -547,17 +667,18 @@ func keepIngressIP(ingress []corev1.LoadBalancerIngress, pool *Pool) (netip.Addr
 
 // takeServiceIPs adds addresses claimed by s to taken: its status ingress
 // IPs always, and its requested spec.loadBalancerIP only when withRequested
-// is set (the reconciled Service's own request is a candidate, not a
-// claim). Each address counts only when it is an IPv4 address inside any
-// configured pool, which makes the taken set global across pools and keeps
-// overlapping pools from double-assigning.
+// is set and s is still a LoadBalancer Service (Kubernetes does not clear
+// the field on a type change, so a ClusterIP Service's stale request must
+// not reserve an address forever). Each address counts only when it is an
+// IPv4 address inside any configured pool, which makes the taken set global
+// across pools and keeps overlapping pools from double-assigning.
 func takeServiceIPs(taken map[netip.Addr]struct{}, pools *PoolSet, s *corev1.Service, withRequested bool) {
 	for _, ing := range s.Status.LoadBalancer.Ingress {
 		if ip, err := netip.ParseAddr(ing.IP); err == nil && ip.Is4() && pools.Contains(ip) {
 			taken[ip] = struct{}{}
 		}
 	}
-	if withRequested {
+	if withRequested && s.Spec.Type == corev1.ServiceTypeLoadBalancer {
 		if req := s.Spec.LoadBalancerIP; req != "" {
 			if ip, err := netip.ParseAddr(req); err == nil && ip.Is4() && pools.Contains(ip) {
 				taken[ip] = struct{}{}

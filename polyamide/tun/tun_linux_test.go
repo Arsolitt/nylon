@@ -278,3 +278,52 @@ func TestNativeTunReadDefersVirtioFrameThatExceedsRemainingBatch(t *testing.T) {
 		}
 	}
 }
+
+// TestReadPacketRejectsOffsetBeyondBuffer pins that a read offset larger than
+// the destination buffer is reported as an error instead of panicking while
+// slicing bufs[0][offset:]. The read must not be attempted for an offset that
+// cannot be satisfied.
+func TestReadPacketRejectsOffsetBeyondBuffer(t *testing.T) {
+	for _, vnetHdr := range []bool{false, true} {
+		t.Run(fmt.Sprintf("vnetHdr=%v", vnetHdr), func(t *testing.T) {
+			tun := &NativeTun{vnetHdr: vnetHdr}
+			bufs := [][]byte{make([]byte, 8)}
+			sizes := []int{0}
+			readCalled := false
+			count, readLen, err := tun.readPacket(make([]byte, 64), bufs, sizes, len(bufs[0])+1, func([]byte) (int, error) {
+				readCalled = true
+				return 0, nil
+			})
+			if err == nil {
+				t.Fatal("readPacket accepted an offset beyond the buffer")
+			}
+			if !strings.Contains(err.Error(), "offset") {
+				t.Fatalf("error does not describe the offset: %v", err)
+			}
+			if readCalled {
+				t.Fatal("readPacket called read before rejecting the offset")
+			}
+			if count != 0 || readLen != 0 {
+				t.Fatalf("readPacket returned (%d, %d) on error, want (0, 0)", count, readLen)
+			}
+		})
+	}
+}
+
+// TestHandleVirtioReadRejectsOffsetBeyondBuffer covers the deferred-frame path,
+// which calls handleVirtioRead directly instead of going through readPacket.
+func TestHandleVirtioReadRejectsOffsetBeyondBuffer(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("handleVirtioRead panicked on an oversized offset: %v", r)
+		}
+	}()
+	bufs := [][]byte{make([]byte, 4)}
+	_, err := handleVirtioRead(make([]byte, virtioNetHdrLen), bufs, []int{0}, len(bufs[0])+1)
+	if err == nil {
+		t.Fatal("handleVirtioRead accepted an offset beyond the buffer")
+	}
+	if !strings.Contains(err.Error(), "offset") {
+		t.Fatalf("error does not describe the offset: %v", err)
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/encodeous/nylon/perf"
 	"github.com/encodeous/nylon/polyamide/conn"
+	"github.com/encodeous/nylon/polyamide/tun"
 )
 
 // maxTunWriteBatch is the largest frame vector a single TUN write call carries.
@@ -25,6 +26,8 @@ func init() {
 
 // tunWriteFrame is one bounce frame copied into a right-sized buffer, so a
 // queued frame costs its own length instead of a full 64 KiB message buffer.
+// The buffer has no spare capacity: the GRO headroom is added per bounded write
+// batch, where it is needed, rather than per queued frame.
 type tunWriteFrame struct {
 	buf    []byte // [padding][transport header][packet], exactly what the TUN write consumes
 	offset int    // first packet byte inside buf
@@ -133,6 +136,8 @@ func (device *Device) RoutineTUNWriter(q int, wq *tunWriteQueue) {
 	device.Log.Verbosef("Routine: TUN writer %d - started", q)
 
 	elems := make([]tunWriteFrame, 0, maxTunWriteBatch)
+	prepared := make([]tunWriteFrame, 0, maxTunWriteBatch)
+	pooled := make([]*[MaxMessageSize]byte, 0, maxTunWriteBatch)
 	bufs := make([][]byte, 0, maxTunWriteBatch)
 	for {
 		select {
@@ -141,7 +146,9 @@ func (device *Device) RoutineTUNWriter(q int, wq *tunWriteQueue) {
 			// A producer hands over about one frame at a time, so take every
 			// batch that is already queued: one write call then carries a full
 			// flow run, which is what lets the offload path coalesce frames
-			// into GSO packets instead of one syscall per frame.
+			// into GSO packets instead of one syscall per frame. Since whole
+			// groups are appended, the drained vector can exceed the batch
+			// size, so it is split below instead of being written in one call.
 		drain:
 			for len(elems) < maxTunWriteBatch {
 				select {
@@ -151,14 +158,58 @@ func (device *Device) RoutineTUNWriter(q int, wq *tunWriteQueue) {
 					break drain
 				}
 			}
-			bufs = device.writeBounceBatch(q, elems, bufs)
-			wq.queued.Add(-int64(len(elems)))
+			for start := 0; start < len(elems); {
+				end := min(start+maxTunWriteBatch, len(elems))
+				chunk := elems[start:end]
+				prepared, pooled = device.prepareGROBatch(chunk, prepared, pooled)
+				bufs = device.writeBounceBatch(q, prepared, bufs)
+				wq.queued.Add(-int64(len(chunk)))
+				clear(chunk)
+				clear(prepared)
+				prepared = prepared[:0]
+				for _, mb := range pooled {
+					device.PutMessageBuffer(mb)
+				}
+				clear(pooled)
+				pooled = pooled[:0]
+				start = end
+			}
 			clear(elems)
 			elems = elems[:0]
 		case <-wq.stop:
 			return
 		}
 	}
+}
+
+// tunGROCapable reports whether the TUN device coalesces the frames of one
+// write call into GSO packets. It is an optional capability of the device, not
+// part of the Device interface, so devices that cannot coalesce are written
+// frame by frame instead.
+func (device *Device) tunGROCapable() bool {
+	g, ok := device.tun.device.(tun.GRODevice)
+	return ok && g.GROCapable()
+}
+
+// prepareGROBatch copies batch into message-sized buffers and returns them with
+// the scratch slices for the next call. Userspace GRO only coalesces into a
+// frame with spare capacity, and a queued frame is right-sized, so the headroom
+// is added here, where the vector is bounded to one write. The caller returns
+// the pooled buffers once the write has consumed them. A TUN that cannot
+// coalesce is handed the right-sized frames directly, without a copy.
+func (device *Device) prepareGROBatch(batch []tunWriteFrame, dst []tunWriteFrame, pooled []*[MaxMessageSize]byte) ([]tunWriteFrame, []*[MaxMessageSize]byte) {
+	dst = dst[:0]
+	pooled = pooled[:0]
+	if !device.tunGROCapable() {
+		return append(dst, batch...), pooled
+	}
+	for _, frame := range batch {
+		mb := device.GetMessageBuffer()
+		copy(mb[:len(frame.buf)], frame.buf)
+		dst = append(dst, tunWriteFrame{buf: mb[:len(frame.buf)], offset: frame.offset})
+		pooled = append(pooled, mb)
+	}
+	return dst, pooled
 }
 
 // writeBounceBatch writes batch to the TUN, coalescing consecutive frames that

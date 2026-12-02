@@ -1,11 +1,14 @@
 package core
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,4 +244,139 @@ func TestCheckPrefixDynamicRanges(t *testing.T) {
 	assert.False(t, n.checkPrefix(netip.MustParsePrefix("10.99.0.0/16")))
 	// prefixes outside the range are still rejected
 	assert.False(t, n.checkPrefix(netip.MustParsePrefix("10.99.1.0/24")))
+}
+
+const dynamicPrefixVIPFile = `{"version":1,"prefixes":[{"type":"static","prefix":"10.99.0.1/32","metric":5}]}`
+
+// retryCountingHandler counts the debug lines emitted while the dynamic prefix
+// rescan waits for dispatch capacity.
+type retryCountingHandler struct {
+	slog.Handler
+	retries *atomic.Int32
+}
+
+func (h *retryCountingHandler) Handle(ctx context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, "retrying dynamic prefix rescan") {
+		h.retries.Add(1)
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func (h *retryCountingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &retryCountingHandler{Handler: h.Handler.WithAttrs(attrs), retries: h.retries}
+}
+
+func (h *retryCountingHandler) WithGroup(name string) slog.Handler {
+	return &retryCountingHandler{Handler: h.Handler.WithGroup(name), retries: h.retries}
+}
+
+// newWatchedNylon builds a Nylon wired for the watcher: cancelled through
+// t.Cleanup and never attached to a real main loop.
+func newWatchedNylon(t *testing.T, dir string, dispatchCap int) *Nylon {
+	t.Helper()
+	n := testNylonWithPrefixes()
+	n.DynamicPrefixesDir = dir
+	pristine, err := n.Clone()
+	if err != nil {
+		t.Fatalf("clone central config: %v", err)
+	}
+	n.centralCfgPristine = pristine
+	ctx, cancel := context.WithCancelCause(context.Background())
+	n.Context = ctx
+	n.Cancel = cancel
+	n.DispatchChannel = make(chan func() error, dispatchCap)
+	t.Cleanup(func() { cancel(nil) })
+	return n
+}
+
+// startDynamicPrefixWatcher runs the watcher in the background and blocks the
+// test cleanup until the watcher has observed cancellation and exited.
+func startDynamicPrefixWatcher(t *testing.T, n *Nylon, dir string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n.watchDynamicPrefixes(dir)
+	}()
+	t.Cleanup(func() {
+		n.Cancel(nil)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("dynamic prefix watcher did not exit after cancellation")
+		}
+	})
+}
+
+func receiveDynamicPrefixDispatch(t *testing.T, n *Nylon, timeout time.Duration) func() error {
+	t.Helper()
+	select {
+	case fun := <-n.DispatchChannel:
+		return fun
+	case <-time.After(timeout):
+		t.Fatalf("no dynamic prefix rescan dispatched within %s", timeout)
+		return nil
+	}
+}
+
+func readNodePrefixes(n *Nylon) []netip.Prefix {
+	node := n.TryGetNode(n.Id)
+	if node == nil {
+		return nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(node.Prefixes))
+	for _, p := range node.Prefixes {
+		prefixes = append(prefixes, p.GetPrefix())
+	}
+	return prefixes
+}
+
+func TestWatchDynamicPrefixesRescansFilesCreatedBeforeAdd(t *testing.T) {
+	dir := t.TempDir()
+	// The file exists before the watch is registered, so inotify delivers no
+	// event for it; only the post-Add rescan can announce it.
+	if err := os.WriteFile(filepath.Join(dir, "10-vip.json"), []byte(dynamicPrefixVIPFile), 0o644); err != nil {
+		t.Fatalf("write dynamic prefix file: %v", err)
+	}
+
+	n := newWatchedNylon(t, dir, 8)
+	startDynamicPrefixWatcher(t, n, dir)
+
+	rescan := receiveDynamicPrefixDispatch(t, n, 5*time.Second)
+	if err := rescan(); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	assert.Contains(t, readNodePrefixes(n), netip.MustParsePrefix("10.99.0.1/32"))
+}
+
+func TestWatchDynamicPrefixesRetriesWhenDispatchChannelFull(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "10-vip.json"), []byte(dynamicPrefixVIPFile), 0o644); err != nil {
+		t.Fatalf("write dynamic prefix file: %v", err)
+	}
+
+	n := newWatchedNylon(t, dir, 1)
+	var retries atomic.Int32
+	n.Log = slog.New(&retryCountingHandler{
+		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+		retries: &retries,
+	})
+	// Occupy the only slot so the watcher cannot dispatch its rescan yet.
+	n.DispatchChannel <- func() error { return nil }
+	startDynamicPrefixWatcher(t, n, dir)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for retries.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("watcher did not retry while the dispatch channel was full")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	<-n.DispatchChannel // release the blocker
+	rescan := receiveDynamicPrefixDispatch(t, n, 5*time.Second)
+	if err := rescan(); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	assert.Contains(t, readNodePrefixes(n), netip.MustParsePrefix("10.99.0.1/32"))
 }

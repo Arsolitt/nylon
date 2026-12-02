@@ -9,10 +9,10 @@ Everything in nylon's development workflow routes through one file: the `Makefil
 
 ## Prerequisites
 
-- **Go 1.26.3** — the toolchain is pinned to this exact version in `mise.toml`, `go.mod`, the root `Dockerfile`, and `cmd/nylon-lb/Dockerfile.dev`, and every CI job resolves it through `actions/setup-go` with `go-version-file: go.mod`, so every environment builds with the same compiler.
+- **Go 1.27.4** — `go.mod` and `mise.toml` are the source of truth for the exact toolchain version; the root `Dockerfile` and `cmd/nylon-lb/Dockerfile.dev` build with the matching `golang:1.27.4` image, and every CI job resolves it through `actions/setup-go` with `go-version-file: go.mod`, so every environment builds with the same compiler.
 - **Docker** — required for the e2e suite, which runs real containers through [testcontainers](https://go.testcontainers.org/). The unit and integration suites do not need it.
 
-The Makefile exports `CGO_ENABLED=0` for all builds, so you get fully static binaries without touching your shell environment.
+The Makefile exports `CGO_ENABLED=0` for all builds, so you get fully static binaries without touching your shell environment. The race-enabled `make test` and `make test-integration` recipes override it with `CGO_ENABLED=1`, because Go's race detector requires cgo; container builds remain cgo-free.
 
 For the configs that `nylon-genesis` generates, see the [genesis guide](/guides/genesis).
 
@@ -43,7 +43,7 @@ All test-only code sits behind build tags. The `interop/awgref` package (`awg_re
 
 | Tag | Gates |
 | --- | --- |
-| `router_test` | The core routing test suite: the 30 Babel scenario tests in `core/router_test.go` (including the `RouteSwitchHold`/deadband cases) plus their `core/router_harness.go` scaffolding — the only two files carrying this tag. The `sys_route`, `nylon_tc`, `nylon_scheduler`, `future`, `observability`, `ipc_handler`, `nylon_apply`, `system_apply`, `dynamic_prefixes`, `router_log`, and `nylon_wireguard` tests are untagged, as are all `polyamide/...` tests, and run under any `go test`. |
+| `router_test` | The core routing test suite: 48 Babel scenario tests across `core/router_test.go` (including the `RouteSwitchHold`/deadband cases), `core/router_loss_metric_test.go`, `core/router_stickiness_test.go`, `core/router_switch_floor_test.go`, and `core/router_switch_record_test.go`, plus their `core/router_harness.go` scaffolding — the only six files carrying this tag. The `sys_route`, `nylon_tc`, `nylon_scheduler`, `future`, `observability`, `ipc_handler`, `nylon_apply`, `system_apply`, `dynamic_prefixes`, `router_log`, and `nylon_wireguard` tests are untagged, as are all `polyamide/...` tests, and run under any `go test`. |
 | `integration` | The `./integration/...` suite: an in-process `VirtualHarness` built on `ChannelTUN` with configurable latency/jitter/loss links, checked for leaks with `goleak.VerifyNone`. |
 | `e2e` | The `./e2e/...` suite: full multi-node scenarios in Docker via testcontainers. |
 | `awg_ref_interop` | The `interop/awgref` interoperability suite, which validates nylon's [obfuscation](/guides/obfuscation) extensions against the reference AmneziaWG implementation. Not wired into any make target or CI job — run it manually with `go test -tags awg_ref_interop ./interop/awgref/ -v -count=1`. |
@@ -108,7 +108,7 @@ CI is `.github/workflows/ci.yml`, triggered on every push and PR to `main` (igno
 
 ## Container Images
 
-The `nylon-lb` load balancer ships as a container image, built from `cmd/nylon-lb/Dockerfile.dev` — a `golang:1.26.3` builder, a `scratch` `runtime` stage with `EXPOSE 9633`, and an `ubuntu:24.04` `debug` stage with `curl`, `iproute2`, and `tcpdump`. (The plain `cmd/nylon-lb/Dockerfile` is GoReleaser-only: its build context is prebuilt release binaries, not the source tree.)
+The `nylon-lb` load balancer ships as a container image, built from `cmd/nylon-lb/Dockerfile.dev` — a `golang:1.27.4` builder, a `scratch` `runtime` stage with `EXPOSE 9633` (the last stage, so it is the default target), and an `ubuntu:24.04` `debug` stage with `curl`, `iproute2`, and `tcpdump` (build it with `--target debug`, which `make image-nylon-lb-debug` does). (The plain `cmd/nylon-lb/Dockerfile` is GoReleaser-only: its build context is prebuilt release binaries, not the source tree.)
 
 ```bash
 # runtime variant
@@ -133,7 +133,7 @@ The targets take these variables:
 
 For what the balancer actually does at runtime, see the [nylon-lb guide](/guides/nylon-lb).
 
-The root `Dockerfile` (for the nylon daemon itself) has two relevant stages: the `runtime` stage is `FROM scratch` with `ENTRYPOINT nylon run` and `WORKDIR /app/config`, while the `debug` stage adds `-v -w --dbg-trace-tc` to the entrypoint for verbose, traced runs — handy when you are [troubleshooting](/guides/troubleshooting) a live mesh.
+The root `Dockerfile` (for the nylon daemon itself) has two relevant stages: the `runtime` stage is named and last, so it is the default target of a plain `docker build .` — `FROM scratch` with `ENTRYPOINT nylon run` and `WORKDIR /app/config` — while the `debug` stage (`--target debug`) adds `-v -w --dbg-trace-tc` to the entrypoint for verbose, traced runs — handy when you are [troubleshooting](/guides/troubleshooting) a live mesh.
 
 ## Release Process
 

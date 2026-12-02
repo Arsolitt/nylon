@@ -105,6 +105,30 @@ func (peer *Peer) SendKeepalive() {
 	peer.notifyStaged()
 }
 
+// handshakeObfBuffers renders the configured handshake obfuscation chains into
+// fresh buffers. Published chains are immutable, so this does not need the IPC
+// lock.
+func (device *Device) handshakeObfBuffers() [][]byte {
+	var bufs [][]byte
+	for i := range device.ipackets {
+		ipacket := device.ipackets[i].Load()
+		if ipacket == nil {
+			continue
+		}
+		n := ipacket.ObfuscatedLen(0)
+		if n < 0 || n > maxObfChainLen {
+			// newObfChain rejects such chains; never allocate an oversized
+			// buffer at handshake time if an invalid chain reaches here.
+			device.Log.Errorf("I%d obf chain has invalid fixed length %d, skipping", i+1, n)
+			continue
+		}
+		buf := make([]byte, n)
+		ipacket.Obfuscate(buf, nil)
+		bufs = append(bufs, buf)
+	}
+	return bufs
+}
+
 func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	if !isRetry {
 		peer.timers.handshakeAttempts.Store(0)
@@ -133,16 +157,7 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 		return err
 	}
 
-	var sendBuffer [][]byte
-
-	for _, ipacket := range peer.device.ipackets {
-		if ipacket != nil {
-			buf := make([]byte, ipacket.ObfuscatedLen(0))
-			ipacket.Obfuscate(buf, nil)
-			sendBuffer = append(sendBuffer, buf)
-		}
-	}
-
+	sendBuffer := peer.device.handshakeObfBuffers()
 	sendBuffer = append(sendBuffer, peer.device.JunkPackets()...)
 
 	padding := int(peer.device.paddings.init.Load())
@@ -524,8 +539,20 @@ top:
 					return
 				}
 				if !handoff(peer.queue.outbound.c, elemsContainer, stop) {
-					// The peer is stopping: the encryption worker owns the
-					// unlock and nothing will consume the container.
+					// The peer is stopping and no sender will consume the
+					// container, but the encryption worker still owns it and
+					// releases the lock when done. Recycle only after that
+					// unlock, otherwise the elements and their buffers are
+					// stranded with the container.
+					go func() {
+						elemsContainer.Lock()
+						for _, elem := range elemsContainer.elems {
+							peer.device.PutMessageBuffer(elem.buffer)
+							peer.device.PutOutboundElement(elem)
+						}
+						elemsContainer.Unlock()
+						peer.device.PutOutboundElementsContainer(elemsContainer)
+					}()
 					return
 				}
 			} else {

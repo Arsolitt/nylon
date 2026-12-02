@@ -147,7 +147,7 @@ func (v *VirtualHarness) NewNode(id state.NodeId, virtPrefix string) {
 			PubKey: privKey.Pubkey(),
 			Prefixes: []state.PrefixHealthWrapper{
 				{
-					&state.StaticPrefixHealth{
+					PrefixHealth: &state.StaticPrefixHealth{
 						Prefix: netip.MustParsePrefix(virtPrefix),
 						Metric: 0,
 					},

@@ -424,15 +424,9 @@ func routeSwitchHeld(s *state.RouterState, prefix netip.Prefix, cur state.SelRou
 	return ok && now.Sub(since) < s.RouteSwitchHold
 }
 
-func isHeldRoute(s *state.RouterState, route state.SelRoute) bool {
+func isHeldRoute(s *state.RouterState, route state.SelRoute, connectedNeighs int) bool {
 	if route.Nh == s.Id {
 		return false // we do not hold routes to ourselves
-	}
-	connectedNeighs := 0
-	for _, neigh := range s.Neighbours {
-		if ep := neigh.BestEndpoint(); ep != nil && ep.Metric() != state.INF {
-			connectedNeighs++
-		}
 	}
 	neigh := s.GetNeighbour(route.Nh)
 	hasLink := neigh != nil && neigh.BestEndpoint() != nil
@@ -493,8 +487,15 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 
 	// In order to avoid routing loops, we pick the second option. Here, we will re-introduce held routes
 
+	connectedNeighs := 0
+	for _, neigh := range s.Neighbours {
+		if ep := neigh.BestEndpoint(); ep != nil && ep.Metric() != state.INF {
+			connectedNeighs++
+		}
+	}
+
 	for prefix, route := range s.Routes {
-		if isHeldRoute(s, route) {
+		if isHeldRoute(s, route, connectedNeighs) {
 			route.Metric = state.INF
 			newTable[prefix] = route
 		}
@@ -739,10 +740,16 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 			r.TableInsertRoute(prefix, newRoute)
 			r.RouterEvent(log.EventRouteUpdated, "updated", "prefix", prefix, "old", oldRoute, "new", newRoute)
 		}
+		// The delta is computed in int64: on linux/386 int(INF) is -1, which
+		// would hide an INF -> 0 recovery from the threshold.
+		metricDelta := int64(newRoute.Metric) - int64(oldRoute.Metric)
+		if metricDelta < 0 {
+			metricDelta = -metricDelta
+		}
 		if !exists ||
 			oldRoute.NodeId != newRoute.NodeId ||
 			oldRoute.Seqno != newRoute.Seqno ||
-			abs(int(newRoute.Metric)-int(oldRoute.Metric)) > int(s.LargeChangeThreshold) && newRoute.Metric != state.INF {
+			metricDelta > int64(s.LargeChangeThreshold) && newRoute.Metric != state.INF {
 			// criteria met, send update
 			updateFeasibility(s, newRoute.PubRoute)
 			r.RouterEvent(log.EventMajorRouteChange, "major change", "prefix", prefix, "old", oldRoute, "new", newRoute)
@@ -810,6 +817,18 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 			delete(s.RouteLostAt, prefix)
 		}
 	}
+	// Self- and passive-hold routes never get a RouteSelectedAt entry, so the
+	// switch bookkeeping must be pruned by iterating its own maps.
+	for prefix := range s.RouteSwitchCounts {
+		if _, ok := newTable[prefix]; !ok {
+			delete(s.RouteSwitchCounts, prefix)
+		}
+	}
+	for prefix := range s.RouteSwitchStats {
+		if _, ok := newTable[prefix]; !ok {
+			delete(s.RouteSwitchStats, prefix)
+		}
+	}
 
 	s.Routes = newTable // update the route table
 }
@@ -829,8 +848,10 @@ func SolveStarvation(router *state.RouterState, r Router) {
 	isFeasible := make(map[state.Source]bool)
 
 	for _, neigh := range router.Neighbours {
-		if neigh.BestEndpoint() == nil {
-			continue // no endpoint to this neighbour
+		// A neighbour with no endpoint, a stale handshake, or an infinite
+		// endpoint metric cannot carry a feasible route or a seqno request.
+		if neigh.BestEndpoint() == nil || neighLinkCost(router, neigh) == state.INF {
+			continue
 		}
 		for _, route := range neigh.Routes {
 			curFeasible, present := isFeasible[route.Source]

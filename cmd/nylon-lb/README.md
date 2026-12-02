@@ -5,8 +5,8 @@
 nylon-lb allocates an IPv4 address from a configured pool for every Service of
 `type=LoadBalancer` and writes it to `status.loadBalancer.ingress`. It also
 announces the allocated /32 into the nylon mesh: it binds the address on the
-loopback interface and writes a dynamic-prefix file (`lb-<namespace>-<name>.json`)
-into the node's `prefixes.d` directory, which the nylon daemon watches and
+loopback interface and writes a dynamic-prefix file (`lb-<base64url(ns/name)>.json`,
+opaque and injective) into the node's `prefixes.d` directory, which the nylon daemon watches and
 propagates — the same reference pattern as `nylon-vip.service` +
 `prefixes.d/00-vip.json`. Cilium in kube-proxy-replacement mode consumes
 `status.loadBalancer.ingress` for the data plane; nylon-lb owns no datapath.
@@ -78,8 +78,10 @@ nylon-lb logs through the shared nylon logging pipeline. Every record carries
 
 client-go internals (informer reflections, leader-election transitions) log
 through klog; a klog bridge routes that chatter into the same slog pipeline,
-so a single `--log-level` controls everything. `--version` prints the
-version/commit stamped at link time (see `Makefile` `-ldflags`).
+so a single `--log-level` controls everything. `--version` prints exactly
+`Version: <version> (commit <commit>)` — the same `buildinfo.String()` format
+as the other nylon CLIs; the commit comes from link-time `-ldflags` (see the
+`Makefile`), falling back to the `vcs.revision` build setting when it is unset.
 
 ## Metrics and health endpoints
 
@@ -131,8 +133,9 @@ The speaker must run in the node's network namespace: the DaemonSet sets
 `lo`, and `dnsPolicy: ClusterFirstWithHostNet` keeps cluster DNS working for it.
 
 Bare binary / systemd (run as root on each node — the loopback binding needs
-`NET_ADMIN`; pass `--bind-interface=` and a non-root user if you only need the
-allocator):
+`NET_ADMIN`; for an allocator-only replica pass `--speaker=false
+--bind-interface=` — it needs neither root, `NET_ADMIN`, nor the prefixes
+directory):
 
 ```ini
 [Service]

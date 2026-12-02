@@ -45,7 +45,7 @@ func TestBundleUnbundle(t *testing.T) {
 		Clients: []ClientCfg{
 			{NodeCfg{
 				Id:     "blah",
-				PubKey: NyPublicKey{},
+				PubKey: GenerateKey().Pubkey(),
 				Prefixes: []PrefixHealthWrapper{
 					{
 						&StaticPrefixHealth{
@@ -75,6 +75,77 @@ func TestBundleUnbundle(t *testing.T) {
 	assert.EqualValues(t, cfg, *finalCfg)
 }
 
+func TestBundleRejectsExpansionConflict(t *testing.T) {
+	root := GenerateKey()
+	cfg := CentralCfg{
+		Routers: []RouterCfg{
+			{NodeCfg: NodeCfg{
+				Id:        "router",
+				PubKey:    GenerateKey().Pubkey(),
+				Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+			}},
+		},
+		Clients: []ClientCfg{
+			{NodeCfg: NodeCfg{
+				Id:        "client",
+				PubKey:    GenerateKey().Pubkey(),
+				Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+			}},
+		},
+		Graph: []string{"router, client"},
+	}
+	txt, err := yaml.Marshal(cfg)
+	assert.NoError(t, err)
+
+	// The unexpanded config has no prefixes, so only expansion creates the
+	// router/client duplicate that the daemon validator rejects.
+	_, err = BundleConfig(string(txt), root)
+	assert.ErrorContains(t, err, "has duplicate prefix")
+	assert.ErrorContains(t, err, "provided by client client")
+
+	plain, err := SignBundle(txt, root)
+	assert.NoError(t, err)
+	pub := root.Pubkey()
+	sealed, err := SealBundle(plain, pub[:])
+	assert.NoError(t, err)
+	_, err = UnbundleConfig(base64.StdEncoding.EncodeToString(sealed), pub)
+	assert.ErrorContains(t, err, "has duplicate prefix")
+	assert.ErrorContains(t, err, "provided by client client")
+}
+
+func TestBundleRoundTripsUnexpanded(t *testing.T) {
+	root := GenerateKey()
+	cfg := CentralCfg{
+		Routers: []RouterCfg{
+			{NodeCfg: NodeCfg{
+				Id:        "router",
+				PubKey:    GenerateKey().Pubkey(),
+				Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+			}},
+		},
+		Clients: []ClientCfg{
+			{NodeCfg: NodeCfg{
+				Id:        "client",
+				PubKey:    GenerateKey().Pubkey(),
+				Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+			}},
+		},
+		Graph: []string{"router, client"},
+	}
+	txt, err := yaml.Marshal(cfg)
+	assert.NoError(t, err)
+
+	bundle, err := BundleConfig(string(txt), root)
+	assert.NoError(t, err)
+	finalCfg, err := UnbundleConfig(bundle, root.Pubkey())
+	assert.NoError(t, err)
+
+	finalCfg.Timestamp = 0
+	out, err := yaml.Marshal(finalCfg)
+	assert.NoError(t, err)
+	assert.Equal(t, string(txt), string(out))
+}
+
 func TestBundleTamper(t *testing.T) {
 	root := GenerateKey()
 	cfg := CentralCfg{
@@ -83,7 +154,7 @@ func TestBundleTamper(t *testing.T) {
 		Clients: []ClientCfg{
 			{NodeCfg{
 				Id:     "blah",
-				PubKey: NyPublicKey{},
+				PubKey: GenerateKey().Pubkey(),
 				Prefixes: []PrefixHealthWrapper{
 					{
 						&StaticPrefixHealth{

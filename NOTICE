@@ -22,7 +22,6 @@ github.com/Arsolitt/amnezigo v0.3.0 — LICENSE
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc — LICENSE
 github.com/digineo/go-logwrap v0.0.0-20181106161722-a178c58ea3f0 — LICENSE
 github.com/digineo/go-ping v1.2.0 — LICENSE
-github.com/dustin/go-broadcast v0.0.0-20211018055107-71439988bd91 — LICENSE
 github.com/emicklei/go-restful/v3 v3.11.0 — LICENSE
 github.com/encodeous/metric v0.0.0-20251111175231-f339c2f7c4bd — LICENSE
 github.com/encodeous/tint v1.2.0 — LICENSE

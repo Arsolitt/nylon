@@ -26,10 +26,3 @@ func SeqnoGt(a, b uint16) bool {
 func SeqnoGe(a, b uint16) bool {
 	return !SeqnoLt(a, b)
 }
-
-func abs(a int) int {
-	if a < 0 {
-		return -a
-	}
-	return a
-}

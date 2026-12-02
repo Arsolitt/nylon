@@ -31,6 +31,12 @@ type obfChain struct {
 	obfs []obf
 }
 
+// maxObfChainLen bounds the fixed (zero-payload) length of one I-packet
+// chain. Handshake I-packets are rendered into a single datagram built in a
+// MaxMessageSize buffer, so a larger chain cannot be sent and would allocate
+// that many bytes on every handshake; genesis emits under 1.2 KB.
+const maxObfChainLen = MaxMessageSize
+
 func newObfChain(spec string) (*obfChain, error) {
 	var (
 		obfs []obf
@@ -78,6 +84,15 @@ func newObfChain(spec string) (*obfChain, error) {
 			continue
 		}
 
+		// Bound each component before summing: ObfuscatedLen accumulates in
+		// an int, so an unbounded component (e.g. <r MaxInt>) could wrap the
+		// chain total below the limit and then panic in Obfuscate.
+		if n := o.ObfuscatedLen(0); n < 0 || n > maxObfChainLen {
+			errs = append(errs, fmt.Errorf("<%s>: fixed length %d is outside the allowed 0-%d bytes", key, n, maxObfChainLen))
+			remaining = remaining[end+1:]
+			continue
+		}
+
 		obfs = append(obfs, o)
 		remaining = remaining[end+1:]
 	}
@@ -89,10 +104,21 @@ func newObfChain(spec string) (*obfChain, error) {
 		return nil, nil
 	}
 
-	return &obfChain{
+	chain := &obfChain{
 		Spec: spec,
 		obfs: obfs,
-	}, nil
+	}
+	// Dynamic (zero-payload) length is the minimum size of every obfuscated
+	// buffer; a negative value would panic downstream make/slice calls and an
+	// oversized one would allocate far beyond what a handshake can carry.
+	fixedLen := chain.ObfuscatedLen(0)
+	if fixedLen < 0 {
+		return nil, fmt.Errorf("obf chain %q has a negative length", spec)
+	}
+	if fixedLen > maxObfChainLen {
+		return nil, fmt.Errorf("obf chain %q fixed length %d exceeds the %d-byte message limit", spec, fixedLen, maxObfChainLen)
+	}
+	return chain, nil
 }
 
 func (c *obfChain) Obfuscate(dst, src []byte) {

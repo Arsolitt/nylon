@@ -1,6 +1,7 @@
 package state
 
 import (
+	"math"
 	"net/netip"
 	"strings"
 	"testing"
@@ -87,7 +88,7 @@ func TestNodeConfigValidator_TunlessMode(t *testing.T) {
 	base.UseSystemRouting = false
 	central := CentralCfg{
 		Routers: []RouterCfg{{
-			NodeCfg: NodeCfg{Id: base.Id},
+			NodeCfg: NodeCfg{Id: base.Id, PubKey: base.Key.Pubkey()},
 		}},
 	}
 	assert.NoError(t, NodeConfigValidator(&central, &base))
@@ -108,7 +109,7 @@ func TestCentralConfigValidator_OverlappingPrefix(t *testing.T) {
 			{
 				NodeCfg: NodeCfg{
 					Id:     "node1",
-					PubKey: NyPublicKey{},
+					PubKey: GenerateKey().Pubkey(),
 					Prefixes: []PrefixHealthWrapper{
 						{
 							&StaticPrefixHealth{
@@ -139,7 +140,7 @@ func TestCentralConfigValidator_OverlappingPrefix(t *testing.T) {
 func TestCentralConfigValidator_Endpoint(t *testing.T) {
 	cfg := &CentralCfg{
 		Routers: []RouterCfg{{
-			NodeCfg: NodeCfg{Id: "node1"},
+			NodeCfg: NodeCfg{Id: "node1", PubKey: GenerateKey().Pubkey()},
 			Endpoints: []string{
 				"example.com",
 				"example.com:57175",
@@ -159,7 +160,8 @@ func TestCentralConfigValidator_PassiveClientNonStaticPrefix(t *testing.T) {
 		Clients: []ClientCfg{
 			{
 				NodeCfg: NodeCfg{
-					Id: "client1",
+					Id:     "client1",
+					PubKey: GenerateKey().Pubkey(),
 					Prefixes: []PrefixHealthWrapper{
 						{
 							PrefixHealth: &PingPrefixHealth{
@@ -190,7 +192,7 @@ func TestCentralConfigValidator_DuplicatePrefix(t *testing.T) {
 			{
 				NodeCfg: NodeCfg{
 					Id:     "node1",
-					PubKey: NyPublicKey{},
+					PubKey: GenerateKey().Pubkey(),
 					Prefixes: []PrefixHealthWrapper{
 						{
 							&StaticPrefixHealth{
@@ -263,7 +265,7 @@ func TestCentralConfigValidator_AnycastPrefix(t *testing.T) {
 			{
 				NodeCfg: NodeCfg{
 					Id:     "node1",
-					PubKey: NyPublicKey{},
+					PubKey: GenerateKey().Pubkey(),
 					Prefixes: []PrefixHealthWrapper{
 						{
 							&StaticPrefixHealth{
@@ -277,7 +279,7 @@ func TestCentralConfigValidator_AnycastPrefix(t *testing.T) {
 			{
 				NodeCfg: NodeCfg{
 					Id:     "node2",
-					PubKey: NyPublicKey{},
+					PubKey: GenerateKey().Pubkey(),
 					Prefixes: []PrefixHealthWrapper{
 						{
 							&StaticPrefixHealth{
@@ -291,4 +293,224 @@ func TestCentralConfigValidator_AnycastPrefix(t *testing.T) {
 		},
 	}
 	assert.NoError(t, CentralConfigValidator(cfg))
+}
+
+func TestNodeConfigValidator_RejectsNonFiniteTunables(t *testing.T) {
+	values := map[string]float64{
+		"nan":  math.NaN(),
+		"+inf": math.Inf(1),
+		"-inf": math.Inf(-1),
+	}
+	fields := map[string]func(*TunablesOverrides, float64){
+		"loss_metric_gain":        func(o *TunablesOverrides, v float64) { o.LossMetricGain = &v },
+		"loss_metric_cap":         func(o *TunablesOverrides, v float64) { o.LossMetricCap = &v },
+		"loss_demotion_threshold": func(o *TunablesOverrides, v float64) { o.LossDemotionThreshold = &v },
+		"link_switch_deadband":    func(o *TunablesOverrides, v float64) { o.LinkSwitchDeadband = &v },
+	}
+	for field, set := range fields {
+		for valueName, value := range values {
+			t.Run(field+" "+valueName, func(t *testing.T) {
+				o := &TunablesOverrides{}
+				set(o, value)
+				err := NodeConfigValidator(nil, &LocalCfg{
+					Id:       "valid-node",
+					Port:     5,
+					Key:      [32]byte{1},
+					Tunables: o,
+				})
+				assert.ErrorContains(t, err, field)
+			})
+		}
+	}
+}
+
+func TestNodeConfigValidator_InterfaceName(t *testing.T) {
+	validate := func(name string) error {
+		return NodeConfigValidator(nil, &LocalCfg{
+			Id:            "valid-node",
+			Port:          5,
+			Key:           [32]byte{1},
+			InterfaceName: name,
+		})
+	}
+	assert.NoError(t, validate("nylon0"))
+	assert.NoError(t, validate("abcdefghijklmno"))
+	assert.Error(t, validate("abcdefghijklmnop"))
+	assert.Error(t, validate("nylon/0"))
+	assert.Error(t, validate("nylon:0"))
+	assert.Error(t, validate("nylon 0"))
+	assert.Error(t, validate("nylon\t0"))
+}
+
+func TestNodeConfigValidator_MTU(t *testing.T) {
+	key := GenerateKey()
+	central := &CentralCfg{
+		Obf: &ObfProfile{S4: 10},
+		Routers: []RouterCfg{{
+			NodeCfg: NodeCfg{Id: "router", PubKey: key.Pubkey()},
+		}},
+	}
+	largeS4 := &CentralCfg{
+		Obf: &ObfProfile{S4: 65506},
+		Routers: []RouterCfg{{
+			NodeCfg: NodeCfg{Id: "router", PubKey: key.Pubkey()},
+		}},
+	}
+	mtu := func(v uint16) *uint16 { return &v }
+	tests := []struct {
+		name    string
+		mtu     *uint16
+		central *CentralCfg
+		wantErr bool
+	}{
+		{name: "unset"},
+		{name: "unset with s4", central: central},
+		{name: "unset with s4 above the default-mtu budget", central: largeS4, wantErr: true},
+		{name: "zero", mtu: mtu(0), wantErr: true},
+		{name: "below minimum", mtu: mtu(575), wantErr: true},
+		{name: "minimum", mtu: mtu(576)},
+		{name: "maximum without obf", mtu: mtu(65516)},
+		{name: "above maximum without obf", mtu: mtu(65517), wantErr: true},
+		{name: "maximum with s4", mtu: mtu(65506), central: central},
+		{name: "above maximum with s4", mtu: mtu(65507), central: central, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &LocalCfg{Id: "router", Port: 5, Key: key, MTU: tt.mtu}
+			err := NodeConfigValidator(tt.central, cfg)
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "mtu must be between 576")
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestNodeConfigValidator_CentralKeyAndRole(t *testing.T) {
+	key := GenerateKey()
+	other := GenerateKey()
+
+	matching := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{Id: "node1", PubKey: key.Pubkey()},
+	}}}
+	assert.NoError(t, NodeConfigValidator(matching, &LocalCfg{Id: "node1", Port: 5, Key: key}))
+
+	wrongKey := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{Id: "node1", PubKey: other.Pubkey()},
+	}}}
+	err := NodeConfigValidator(wrongKey, &LocalCfg{Id: "node1", Port: 5, Key: key})
+	assert.ErrorContains(t, err, "node1")
+	assert.ErrorContains(t, err, "public key")
+
+	clientOnly := &CentralCfg{Clients: []ClientCfg{{
+		NodeCfg: NodeCfg{Id: "node1", PubKey: key.Pubkey()},
+	}}}
+	err = NodeConfigValidator(clientOnly, &LocalCfg{Id: "node1", Port: 5, Key: key})
+	assert.ErrorContains(t, err, "must be configured as a router")
+}
+
+func TestCentralConfigValidator_PublicKeys(t *testing.T) {
+	key := GenerateKey().Pubkey()
+
+	err := CentralConfigValidator(&CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{Id: "router1"},
+	}}})
+	assert.ErrorContains(t, err, "router router1")
+	assert.ErrorContains(t, err, "empty public key")
+
+	err = CentralConfigValidator(&CentralCfg{Clients: []ClientCfg{{
+		NodeCfg: NodeCfg{Id: "client1"},
+	}}})
+	assert.ErrorContains(t, err, "client client1")
+	assert.ErrorContains(t, err, "empty public key")
+
+	err = CentralConfigValidator(&CentralCfg{
+		Routers: []RouterCfg{{NodeCfg: NodeCfg{Id: "router1", PubKey: key}}},
+		Clients: []ClientCfg{{NodeCfg: NodeCfg{Id: "client1", PubKey: key}}},
+	})
+	assert.ErrorContains(t, err, "duplicate public key")
+}
+
+func TestCentralConfigValidator_InvalidAddresses(t *testing.T) {
+	key := GenerateKey().Pubkey()
+	cfg := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{
+			Id:        "router1",
+			PubKey:    key,
+			Addresses: []netip.Addr{{}},
+		},
+	}}}
+
+	assert.NotPanics(t, func() { ExpandCentralConfig(cfg) })
+	assert.Empty(t, cfg.Routers[0].Prefixes)
+
+	err := CentralConfigValidator(cfg)
+	assert.ErrorContains(t, err, "router1")
+	assert.ErrorContains(t, err, "index 0")
+	assert.ErrorContains(t, err, "invalid address")
+}
+
+func TestCentralConfigValidator_NilPrefixHealth(t *testing.T) {
+	key := GenerateKey().Pubkey()
+	cfg := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{
+			Id:       "router1",
+			PubKey:   key,
+			Prefixes: []PrefixHealthWrapper{{}},
+		},
+	}}}
+
+	var err error
+	assert.NotPanics(t, func() { err = CentralConfigValidator(cfg) })
+	assert.ErrorContains(t, err, "router1")
+	assert.ErrorContains(t, err, "index 0")
+	assert.ErrorContains(t, err, "nil prefix health")
+}
+
+func TestCentralConfigValidator_RejectsNegativeObfSpec(t *testing.T) {
+	cfg := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{
+			Id:     "router1",
+			PubKey: GenerateKey().Pubkey(),
+			Obf:    &ObfPeerParams{I1: "<b 0xc0ff><r -8>"},
+		},
+	}}}
+	err := CentralConfigValidator(cfg)
+	assert.ErrorContains(t, err, "router1")
+	assert.ErrorContains(t, err, "i1")
+	assert.ErrorContains(t, err, "negative")
+}
+
+// TestCentralConfigValidator_RejectsInjectedObfSpec pins the UAPI injection
+// boundary: an I-spec containing a control byte would terminate the line-based
+// IpcSet stream and let the remainder run as device directives.
+func TestCentralConfigValidator_RejectsInjectedObfSpec(t *testing.T) {
+	cfg := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{
+			Id:     "router1",
+			PubKey: GenerateKey().Pubkey(),
+			Obf:    &ObfPeerParams{I1: "<r 8>\nprivate_key=00"},
+		},
+	}}}
+	err := CentralConfigValidator(cfg)
+	assert.ErrorContains(t, err, "router1")
+	assert.ErrorContains(t, err, "i1")
+	assert.ErrorContains(t, err, "printable ASCII")
+}
+
+// TestCentralConfigValidator_RejectsOversizedObfSpec pins the fixed-length
+// budget that keeps handshakeObfBuffers from allocating gigabytes.
+func TestCentralConfigValidator_RejectsOversizedObfSpec(t *testing.T) {
+	cfg := &CentralCfg{Routers: []RouterCfg{{
+		NodeCfg: NodeCfg{
+			Id:     "router1",
+			PubKey: GenerateKey().Pubkey(),
+			Obf:    &ObfPeerParams{I1: "<r 2000000000>"},
+		},
+	}}}
+	err := CentralConfigValidator(cfg)
+	assert.ErrorContains(t, err, "router1")
+	assert.ErrorContains(t, err, "i1")
+	assert.ErrorContains(t, err, "device message limit")
 }

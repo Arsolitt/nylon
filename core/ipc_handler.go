@@ -545,6 +545,9 @@ func handleIPCReload(n *Nylon, req *protocol.ReloadRequest) *protocol.IpcRespons
 	case ApplyRestartRequired:
 		protoResult = protocol.ReloadResult_RESTART_REQUIRED
 	}
+	if result == ApplyRejected {
+		n.Log.With("module", log.ScopeIPC).Warn("config reload rejected", "reason", msg, "error", err)
+	}
 	return &protocol.IpcResponse{
 		Ok: result != ApplyRejected,
 		Response: &protocol.IpcResponse_Reload{Reload: &protocol.ReloadResponse{
@@ -561,18 +564,31 @@ func handleTrace(n *Nylon, rw *bufio.ReadWriter) error {
 		}
 		return device.ErrIPCStatusHandled
 	}
-	// Send initial OK
+	// Register before acknowledging: events emitted in the window between the
+	// OK response and registration would otherwise be lost, because the client
+	// starts producing them as soon as it observes the ack. Registration also
+	// fails once the trace has closed (shutdown); report that rather than
+	// acknowledging a stream that will never carry events.
+	// Socket writes stay on this handler goroutine. The queue plus buffered
+	// channel keep a client that stops reading from blocking Submit callers.
+	ch := make(chan interface{}, traceQueueSize)
+	if !n.Trace.register(ch) {
+		if err := writeResponse(rw, errResponse("tracing unavailable: trace closed")); err != nil {
+			return err
+		}
+		return device.ErrIPCStatusHandled
+	}
+	defer n.Trace.Unregister(ch)
+	// Send initial OK once the subscription is live.
 	if err := writeResponse(rw, &protocol.IpcResponse{Ok: true}); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
 		_, _ = rw.ReadByte() // wait for EOF / disconnect
 		cancel()
 	}()
-	ch := make(chan interface{})
-	n.Trace.Register(ch)
-	defer n.Trace.Unregister(ch)
 	for {
 		select {
 		case <-ctx.Done():

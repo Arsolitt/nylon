@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -47,6 +48,10 @@ type Harness struct {
 	RootDir    string
 	Subnet     string
 	Gateway    string
+
+	traceWG   sync.WaitGroup
+	traceErrs []error
+	closing   atomic.Bool
 }
 
 // NewHarness creates a test harness with a unique subnet
@@ -122,29 +127,100 @@ type NodeSpec struct {
 	CPUs              float64 // container CPU limit in CPUs; 0 = unlimited
 }
 
-func (h *Harness) StartNodes(specs ...NodeSpec) {
+type nodeStartOutcome struct {
+	name string
+	cont testcontainers.Container
+	err  error
+}
+
+// startNodesParallel starts every spec concurrently and returns one outcome per
+// spec. It never reports through testing.T; callers report failures on the test
+// goroutine.
+func startNodesParallel(specs []NodeSpec, start func(NodeSpec) (testcontainers.Container, error)) []nodeStartOutcome {
+	outcomes := make(chan nodeStartOutcome, len(specs))
 	var wg sync.WaitGroup
 	wg.Add(len(specs))
 	for _, spec := range specs {
 		go func(s NodeSpec) {
 			defer wg.Done()
-			h.StartNodeSpec(s)
+			cont, err := start(s)
+			outcomes <- nodeStartOutcome{name: s.Name, cont: cont, err: err}
 		}(spec)
 	}
 	wg.Wait()
+	close(outcomes)
+
+	results := make([]nodeStartOutcome, 0, len(specs))
+	for outcome := range outcomes {
+		results = append(results, outcome)
+	}
+	return results
+}
+
+func (h *Harness) StartNodes(specs ...NodeSpec) {
+	outcomes := startNodesParallel(specs, func(spec NodeSpec) (testcontainers.Container, error) {
+		return h.startNode(spec.Name, spec.IP, spec.CentralConfigPath, spec.NodeConfigPath, spec.CPUs, spec.ExtraArgs...)
+	})
+
+	var failures []error
+	for _, outcome := range outcomes {
+		if outcome.err != nil {
+			failures = append(failures, fmt.Errorf("node %s: %w", outcome.name, outcome.err))
+		}
+	}
+	if len(failures) == 0 {
+		return
+	}
+
+	// A failed batch must not leave its successfully started containers behind.
+	h.mu.Lock()
+	for _, outcome := range outcomes {
+		if outcome.cont == nil {
+			continue
+		}
+		delete(h.Nodes, outcome.name)
+		if err := outcome.cont.Terminate(h.ctx); err != nil {
+			h.t.Logf("failed to terminate node %s after a startup failure: %v", outcome.name, err)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, err := range failures {
+		h.t.Logf("node startup failed: %v", err)
+	}
+	h.t.Fatalf("%d of %d nodes failed to start", len(failures), len(specs))
+}
+
+func (h *Harness) terminateFailedStart(cont testcontainers.Container) {
+	if cont == nil {
+		return
+	}
+	if err := cont.Terminate(h.ctx); err != nil {
+		h.t.Logf("failed to terminate partially started container: %v", err)
+	}
 }
 
 // StartNodeSpec starts a node from a full NodeSpec, including resource limits
 // that the positional StartNode entry point cannot carry.
 func (h *Harness) StartNodeSpec(spec NodeSpec) testcontainers.Container {
-	return h.startNode(spec.Name, spec.IP, spec.CentralConfigPath, spec.NodeConfigPath, spec.CPUs, spec.ExtraArgs...)
+	cont, err := h.startNode(spec.Name, spec.IP, spec.CentralConfigPath, spec.NodeConfigPath, spec.CPUs, spec.ExtraArgs...)
+	if err != nil {
+		h.terminateFailedStart(cont)
+		h.t.Fatalf("failed to start node %s: %v", spec.Name, err)
+	}
+	return cont
 }
 
 func (h *Harness) StartNode(name string, ip string, centralConfigPath, nodeConfigPath string, extraArgs ...string) testcontainers.Container {
-	return h.startNode(name, ip, centralConfigPath, nodeConfigPath, 0, extraArgs...)
+	cont, err := h.startNode(name, ip, centralConfigPath, nodeConfigPath, 0, extraArgs...)
+	if err != nil {
+		h.terminateFailedStart(cont)
+		h.t.Fatalf("failed to start node %s: %v", name, err)
+	}
+	return cont
 }
 
-func (h *Harness) startNode(name string, ip string, centralConfigPath, nodeConfigPath string, cpus float64, extraArgs ...string) testcontainers.Container {
+func (h *Harness) startNode(name string, ip string, centralConfigPath, nodeConfigPath string, cpus float64, extraArgs ...string) (testcontainers.Container, error) {
 	h.t.Logf("Starting node %s at %s", name, ip)
 	req := testcontainers.ContainerRequest{
 		Image:    ImageName,
@@ -197,19 +273,23 @@ func (h *Harness) startNode(name string, ip string, centralConfigPath, nodeConfi
 		Started:          true,
 	})
 	if err != nil {
-		h.t.Fatalf("failed to start container %s: %v", name, err)
+		return cont, fmt.Errorf("failed to start container %s: %w", name, err)
 	}
 	h.mu.Lock()
 	h.Nodes[name] = cont
 	h.mu.Unlock()
-	return cont
+	return cont, nil
 }
 
+// WaitForLog waits for a daemon log line. The daemon writes slog output to
+// os.Stderr, so daemon lines arrive as SourceStderr.
 func (h *Harness) WaitForLog(nodeName string, pattern string) {
-	h.waitFor(nodeName, SourceStdout, pattern, false)
+	h.waitFor(nodeName, SourceStderr, pattern, false)
 }
+
+// WaitForMatch waits for a daemon log line matching a regular expression.
 func (h *Harness) WaitForMatch(nodeName string, pattern string) {
-	h.waitFor(nodeName, SourceStdout, pattern, true)
+	h.waitFor(nodeName, SourceStderr, pattern, true)
 }
 func (h *Harness) WaitForStatus(t *testing.T, nodeName string, check func(*protocol.StatusResponse) bool) {
 	t.Helper()
@@ -258,6 +338,11 @@ func (h *Harness) ReadStatus(nodeName string) (*protocol.StatusResponse, error) 
 
 func HasSelectedRoute(status *protocol.StatusResponse, prefix, nh, router string) bool {
 	for _, route := range status.GetRoutes().GetSelected() {
+		// A retracted route stays in Selected with an INF metric; it is not a
+		// usable route even though its prefix, next hop, and router match.
+		if route.GetPubRoute().GetFd().GetMetric() == state.INF {
+			continue
+		}
 		source := route.GetPubRoute().GetSource()
 		if source.GetPrefix() == prefix && route.GetNh() == nh && source.GetNodeId() == router {
 			return true
@@ -324,45 +409,67 @@ func (h *Harness) StartTrace(nodeName string) {
 	}
 
 	h.t.Logf("Started trace for %s", nodeName)
+	time.Sleep(time.Second)
 
+	// Keep the fallible setup on the test goroutine; a failure here cannot be
+	// reported safely from the streaming goroutine.
+	execOptions := client.ExecCreateOptions{
+		Cmd:          []string{"nylon", "trace", "-i", "nylon0"},
+		AttachStdout: true,
+		AttachStderr: true,
+		TTY:          false,
+	}
+
+	docker := cont.(*testcontainers.DockerContainer)
+	// this is very sketchy, but testcontainers doesn't provide any API
+	v := reflect.ValueOf(docker)
+	y := GetUnexportedField(v.Elem().FieldByName("provider")).(*testcontainers.DockerProvider)
+	cli := y.Client()
+
+	execIDResp, err := cli.ExecCreate(h.ctx, cont.GetContainerID(), execOptions)
+	if err != nil {
+		h.t.Fatalf("Failed to start trace for %s: %v", nodeName, err)
+	}
+
+	resp, err := cli.ExecAttach(h.ctx, execIDResp.ID, client.ExecAttachOptions{})
+	if err != nil {
+		h.t.Fatalf("Failed to start trace for %s: %v", nodeName, err)
+	}
+
+	h.traceWG.Add(1)
 	go func() {
-		time.Sleep(time.Second)
-		execOptions := client.ExecCreateOptions{
-			Cmd:          []string{"nylon", "trace", "-i", "nylon0"},
-			AttachStdout: true,
-			AttachStderr: true,
-			TTY:          false,
-		}
-
-		docker := cont.(*testcontainers.DockerContainer)
-		// this is very sketchy, but testcontainers doesn't provide any API
-		v := reflect.ValueOf(docker)
-		y := GetUnexportedField(v.Elem().FieldByName("provider")).(*testcontainers.DockerProvider)
-		cli := y.Client()
-
-		execIDResp, err := cli.ExecCreate(h.ctx, cont.GetContainerID(), execOptions)
-		if err != nil {
-			h.t.Fatalf("Failed to start trace for %s: %v", nodeName, err)
-		}
-
-		resp, err := cli.ExecAttach(h.ctx, execIDResp.ID, client.ExecAttachOptions{})
-		if err != nil {
-			h.t.Fatalf("Failed to start trace for %s: %v", nodeName, err)
-		}
+		defer h.traceWG.Done()
 		defer resp.Close()
 
 		stdoutWriter := &managerWriter{node: nodeName, source: SourceTrace, manager: h.LogManager}
-		_, _ = stdcopy.StdCopy(stdoutWriter, stdoutWriter, resp.Reader)
+		if _, err := stdcopy.StdCopy(stdoutWriter, stdoutWriter, resp.Reader); err != nil && !h.closing.Load() {
+			h.mu.Lock()
+			h.traceErrs = append(h.traceErrs, fmt.Errorf("trace stream for %s failed: %w", nodeName, err))
+			h.mu.Unlock()
+		}
 	}()
 }
 func (h *Harness) Cleanup() {
+	h.closing.Store(true)
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	for name, c := range h.Nodes {
 		if err := c.Terminate(h.ctx); err != nil {
 			h.t.Logf("failed to terminate container %s: %v", name, err)
 		}
 	}
+	h.mu.Unlock()
+
+	// Container termination unblocks the trace streams; collect their errors
+	// here, on the test goroutine, before the test ends.
+	h.traceWG.Wait()
+	h.mu.Lock()
+	errs := h.traceErrs
+	h.traceErrs = nil
+	h.mu.Unlock()
+	for _, err := range errs {
+		h.t.Errorf("background harness error: %v", err)
+	}
+
 	if err := h.Network.Remove(context.Background()); err != nil {
 		h.t.Logf("failed to remove network: %v", err)
 	}
@@ -451,8 +558,15 @@ func (h *Harness) PrintLogs(nodeName string) {
 		h.t.Logf("failed to get logs for %s: %v", nodeName, err)
 		return
 	}
+	defer func() {
+		if err := r.Close(); err != nil {
+			h.t.Logf("failed to close log stream for %s: %v", nodeName, err)
+		}
+	}()
 	buf := new(bytes.Buffer)
-	io.Copy(buf, r)
+	if _, err := io.Copy(buf, r); err != nil {
+		h.t.Logf("failed to read logs for %s: %v", nodeName, err)
+	}
 	h.t.Logf("Logs for %s:\n%s", nodeName, buf.String())
 }
 

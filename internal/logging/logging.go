@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/encodeous/tint"
+	"github.com/moby/term"
 	slogmulti "github.com/samber/slog-multi"
 )
 
@@ -44,6 +45,7 @@ func New(cfg Config) (*slog.Logger, func(), error) {
 		handlers = append(handlers, tint.NewHandler(os.Stderr, &tint.Options{
 			Level:        cfg.Level,
 			AddSource:    cfg.Level <= slog.LevelDebug,
+			NoColor:      !isTerminal(os.Stderr),
 			CustomPrefix: cfg.Component,
 			ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
 				if attr.Key == "time" {
@@ -77,6 +79,19 @@ func New(cfg Config) (*slog.Logger, func(), error) {
 
 	logger := slog.New(slogmulti.Fanout(handlers...)).With(attrs...)
 	return logger, closer, nil
+}
+
+// isTerminal reports whether w is a terminal. A nil or closed file has no
+// usable descriptor and is not a terminal.
+func isTerminal(w *os.File) bool {
+	if w == nil {
+		return false
+	}
+	fd := w.Fd()
+	if fd == ^uintptr(0) {
+		return false
+	}
+	return term.IsTerminal(fd)
 }
 
 // ParseLevel parses "debug"|"info"|"warn"|"error" case-insensitively.

@@ -3,10 +3,15 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,23 +36,20 @@ func TestObservabilityHealth(t *testing.T) {
 }
 
 func TestObservabilityDiscovery(t *testing.T) {
-	n := &Nylon{ConfigState: state.ConfigState{
-		LocalCfg: state.LocalCfg{ObservabilityAddr: "0.0.0.0:9090"},
-		CentralCfg: state.CentralCfg{
-			Routers: []state.RouterCfg{{
-				NodeCfg: state.NodeCfg{
-					Id:        "alice",
-					Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("fd00::1")},
-				},
-			}},
-			Clients: []state.ClientCfg{{
-				NodeCfg: state.NodeCfg{
-					Id:        "phone",
-					Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
-				},
-			}},
-		},
-	}}
+	n := newObservabilityHarness(t, state.CentralCfg{
+		Routers: []state.RouterCfg{{
+			NodeCfg: state.NodeCfg{
+				Id:        "alice",
+				Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("fd00::1")},
+			},
+		}},
+		Clients: []state.ClientCfg{{
+			NodeCfg: state.NodeCfg{
+				Id:        "phone",
+				Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+			},
+		}},
+	})
 	rec := httptest.NewRecorder()
 	n.handleDiscovery(rec, httptest.NewRequest(http.MethodGet, "/discovery", nil))
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -55,6 +57,195 @@ func TestObservabilityDiscovery(t *testing.T) {
 		{"targets":["10.0.0.1:9090","[fd00::1]:9090"],"labels":{"nylon_node":"alice","nylon_node_type":"router"}},
 		{"targets":["10.0.0.2:9090"],"labels":{"nylon_node":"phone","nylon_node_type":"passive"}}
 	]`, rec.Body.String())
+}
+
+// TestObservabilityDiscoveryApplyRace scrapes /discovery while the dispatch
+// loop applies two different central configs. Every response must match one
+// complete config, never a mix; the race detector must stay quiet.
+func TestObservabilityDiscoveryApplyRace(t *testing.T) {
+	cfgA := state.CentralCfg{
+		Routers: []state.RouterCfg{
+			discoveryTestRouter("alice", "10.0.0.1"),
+			discoveryTestRouter("bob", "10.0.0.3"),
+		},
+		Clients: []state.ClientCfg{{
+			NodeCfg: state.NodeCfg{Id: "phone", PubKey: testPubKey("phone"), Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
+		}},
+	}
+	cfgB := state.CentralCfg{
+		Routers: []state.RouterCfg{
+			discoveryTestRouter("alice", "10.0.0.1"),
+			discoveryTestRouter("carol", "10.0.0.4"),
+		},
+		Clients: []state.ClientCfg{{
+			NodeCfg: state.NodeCfg{Id: "tablet", PubKey: testPubKey("tablet"), Addresses: []netip.Addr{netip.MustParseAddr("10.0.0.5")}},
+		}},
+	}
+	group := func(node, nodeType, target string) discoveryGroup {
+		return discoveryGroup{
+			Targets: []string{target},
+			Labels:  map[string]string{"nylon_node": node, "nylon_node_type": nodeType},
+		}
+	}
+	expectedA := discoveryJSON(t, []discoveryGroup{
+		group("alice", "router", "10.0.0.1:9090"),
+		group("bob", "router", "10.0.0.3:9090"),
+		group("phone", "passive", "10.0.0.2:9090"),
+	})
+	expectedB := discoveryJSON(t, []discoveryGroup{
+		group("alice", "router", "10.0.0.1:9090"),
+		group("carol", "router", "10.0.0.4:9090"),
+		group("tablet", "passive", "10.0.0.5:9090"),
+	})
+
+	n := newObservabilityHarness(t, cfgA)
+
+	var (
+		mu   sync.Mutex
+		seen = make(map[string]int)
+	)
+	stop := make(chan struct{})
+	var scrapers sync.WaitGroup
+	var stopOnce sync.Once
+	stopScrapers := func() {
+		stopOnce.Do(func() { close(stop) })
+		scrapers.Wait()
+	}
+	defer stopScrapers()
+	for range 4 {
+		scrapers.Add(1)
+		go func() {
+			defer scrapers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				rec := httptest.NewRecorder()
+				n.handleDiscovery(rec, httptest.NewRequest(http.MethodGet, "/discovery", nil))
+				body := strings.TrimSpace(rec.Body.String())
+				if rec.Code != http.StatusOK {
+					body = fmt.Sprintf("status %d: %s", rec.Code, body)
+				}
+				mu.Lock()
+				seen[body]++
+				mu.Unlock()
+			}
+		}()
+	}
+
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for i := 0; time.Now().Before(deadline); i++ {
+		cfg := &cfgA
+		if i%2 == 1 {
+			cfg = &cfgB
+		}
+		applied := make(chan error, 1)
+		select {
+		case n.DispatchChannel <- func() error {
+			_, err := n.ApplyCentralConfig(cfg)
+			applied <- err
+			return nil
+		}:
+		case <-n.Context.Done():
+			t.Fatal("dispatch loop stopped before the race test finished")
+		}
+		require.NoError(t, <-applied)
+	}
+	stopScrapers()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotEmpty(t, seen)
+	for body, count := range seen {
+		require.Truef(t, body == expectedA || body == expectedB,
+			"incoherent /discovery response observed %d times: %s", count, body)
+	}
+}
+
+func TestObservabilityServerDeadlines(t *testing.T) {
+	server := observabilityHTTPServer(http.NewServeMux())
+	require.Equal(t, 30*time.Second, server.WriteTimeout)
+	require.Equal(t, 60*time.Second, server.IdleTimeout)
+	require.Equal(t, 5*time.Second, server.ReadHeaderTimeout)
+}
+
+// newObservabilityHarness builds a Nylon whose dispatch channel is drained by
+// a single goroutine, mirroring the daemon main loop that owns shared state.
+func newObservabilityHarness(t *testing.T, cfg state.CentralCfg) *Nylon {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	n := &Nylon{
+		RouterTunables: state.DefaultRouterTunables(),
+		ConfigState: state.ConfigState{
+			CentralCfg: cfg,
+			LocalCfg: state.LocalCfg{
+				Id:                "alice",
+				ObservabilityAddr: "0.0.0.0:9090",
+			},
+		},
+		Context:         ctx,
+		Cancel:          cancel,
+		DispatchChannel: make(chan func() error, 128),
+		Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	n.RouterState = &state.RouterState{
+		RouterTunables: &n.RouterTunables,
+		Id:             "alice",
+		SelfSeqno:      make(map[netip.Prefix]uint16),
+		Routes:         make(map[netip.Prefix]state.SelRoute),
+		Sources:        make(map[state.Source]state.FD),
+		Advertised:     make(map[netip.Prefix]state.Advertisement),
+	}
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		for {
+			select {
+			case fun := <-n.DispatchChannel:
+				if fun == nil {
+					return
+				}
+				_ = fun()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		cancel(context.Canceled)
+		<-loopDone
+		for _, health := range n.prefixHealth {
+			health.monitor.Stop()
+		}
+	})
+	return n
+}
+
+// testPubKey derives a deterministic non-zero key per node id; central
+// validation rejects empty and duplicate public keys.
+func testPubKey(id string) state.NyPublicKey {
+	var key state.NyPrivateKey
+	copy(key[:], id)
+	return key.Pubkey()
+}
+
+func discoveryTestRouter(id state.NodeId, addr string) state.RouterCfg {
+	return state.RouterCfg{
+		NodeCfg: state.NodeCfg{
+			Id:        id,
+			PubKey:    testPubKey(string(id)),
+			Addresses: []netip.Addr{netip.MustParseAddr(addr)},
+		},
+	}
+}
+
+func discoveryJSON(t *testing.T, groups []discoveryGroup) string {
+	t.Helper()
+	data, err := json.Marshal(groups)
+	require.NoError(t, err)
+	return string(data)
 }
 
 func TestPrometheusMetrics(t *testing.T) {

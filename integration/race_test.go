@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/encodeous/nylon/core"
 	"github.com/encodeous/nylon/state"
 	"go.uber.org/goleak"
 )
@@ -33,6 +34,7 @@ func TestRapidToggleConfig(t *testing.T) {
 	vh.AddLink(b1, a1)
 
 	errs := vh.Start()
+	defer vh.Stop()
 
 	vn := vh.Net
 	vn.SelfHandler = func(node state.NodeId, src, dst netip.Addr, data []byte) bool {
@@ -76,7 +78,14 @@ func TestRapidToggleConfig(t *testing.T) {
 		}
 	}()
 
-	// Rapidly toggle config until test duration expires.
+	// Rapidly toggle config until test duration expires. Every apply result is
+	// observed on the test goroutine: a failed apply cancels the node and would
+	// otherwise leave this loop toggling a dead main loop until the deadline.
+	type applyOutcome struct {
+		result core.ApplyResult
+		err    error
+	}
+	applied := 0
 	deadline := time.After(5 * time.Second)
 	for i := 0; ; i++ {
 		cfg := extraCfg
@@ -84,18 +93,24 @@ func TestRapidToggleConfig(t *testing.T) {
 			cfg = baseCfg
 		}
 		cfg.Timestamp = baseCfg.Timestamp + int64(i) + 2
-		done := make(chan struct{})
-		ccfg, _ := cfg.Clone()
+		ccfg, err := cfg.Clone()
+		if err != nil {
+			t.Fatalf("clone central config: %v", err)
+		}
+		done := make(chan applyOutcome, 1)
 		a.Dispatch(func() error {
-			defer close(done)
-			_, err := a.ApplyCentralConfig(ccfg)
-			if err != nil {
-				return err
-			}
+			result, err := a.ApplyCentralConfig(ccfg)
+			done <- applyOutcome{result: result, err: err}
 			return nil
 		})
 		select {
-		case <-done:
+		case out := <-done:
+			if out.err != nil {
+				t.Fatalf("ApplyCentralConfig(iteration %d) failed: %v", i, out.err)
+			}
+			if out.result == core.ApplyApplied {
+				applied++
+			}
 			time.Sleep(10 * time.Millisecond)
 		case <-deadline:
 			goto end
@@ -105,5 +120,7 @@ func TestRapidToggleConfig(t *testing.T) {
 	}
 end:
 	close(stop)
-	vh.Stop()
+	if applied == 0 {
+		t.Fatal("no central config apply succeeded")
+	}
 }

@@ -2,7 +2,9 @@ package core
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 
 	"github.com/encodeous/nylon/polyamide/ipc"
 	"github.com/encodeous/nylon/protocol"
@@ -54,8 +56,14 @@ func SendIPCStream(itf string, req *protocol.IpcRequest, handler func(*protocol.
 	}
 	defer func() { _ = conn.Close() }()
 
-	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+	return sendIPCStream(bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn)), req, handler)
+}
 
+// sendIPCStream runs the request/response exchange over an established
+// connection. A clean end of stream (EOF before any partial line) is success;
+// a truncated line or any other read error is reported so callers do not
+// mistake a broken stream for a normal shutdown.
+func sendIPCStream(rw *bufio.ReadWriter, req *protocol.IpcRequest, handler func(*protocol.IpcResponse) error) error {
 	if _, err := rw.WriteString("get=nylon\n"); err != nil {
 		return err
 	}
@@ -77,7 +85,13 @@ func SendIPCStream(itf string, req *protocol.IpcRequest, handler func(*protocol.
 	for {
 		line, err := rw.ReadBytes('\n')
 		if err != nil {
-			return nil // stream ended
+			if errors.Is(err, io.EOF) {
+				if len(line) == 0 {
+					return nil
+				}
+				return fmt.Errorf("read stream: %w", io.ErrUnexpectedEOF)
+			}
+			return fmt.Errorf("read stream: %w", err)
 		}
 		resp := &protocol.IpcResponse{}
 		if err := pjUnmarshal.Unmarshal(line, resp); err != nil {

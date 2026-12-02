@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -252,6 +253,26 @@ func TestParseEndpoint(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "Empty host",
+			input:   ":57175",
+			wantErr: true,
+		},
+		{
+			name:    "Empty port",
+			input:   "example.com:",
+			wantErr: true,
+		},
+		{
+			name:    "Zero port",
+			input:   "example.com:0",
+			wantErr: true,
+		},
+		{
+			name:    "Bare numeric token",
+			input:   "57175",
+			wantErr: true,
+		},
+		{
 			name:    "Not a URL",
 			input:   "http://example.com/nylon",
 			wantErr: true,
@@ -270,6 +291,43 @@ func TestParseEndpoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFilteredPingBeforeFirstReply(t *testing.T) {
+	tunables := DefaultRouterTunables()
+	dep := NewEndpoint("127.0.0.1:0", false, nil, &tunables)
+	assert.Equal(t, time.Duration(0), dep.FilteredPing())
+}
+
+// TestFilteredPingConcurrentProbeUpdates exercises FilteredPing against the
+// probe goroutine's UpdatePing/Renew writes; it is meaningful under -race.
+func TestFilteredPingConcurrentProbeUpdates(t *testing.T) {
+	tunables := DefaultRouterTunables()
+	dep := NewEndpoint("127.0.0.1:0", false, nil, &tunables)
+	dep.Renew()
+	const endpointRaceIterations = 500
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := range endpointRaceIterations {
+			dep.UpdatePing(time.Duration(i+1) * time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range endpointRaceIterations {
+			dep.Renew()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range endpointRaceIterations {
+			_ = dep.FilteredPing()
+		}
+	}()
+	wg.Wait()
+	assert.Positive(t, dep.FilteredPing())
 }
 
 func newProbeTestEndpoint(minimumConfidence int) *NylonEndpoint {

@@ -53,6 +53,17 @@ func probeBufTTL(timeout time.Duration) time.Duration {
 	return timeout + time.Second
 }
 
+// finishProbeTimeout records a probe deadline only if the probe token is
+// still pending. A pong consumes the token with GetAndDelete; when the pong
+// wins the race this deadline must not count a second outcome for that probe.
+func finishProbeTimeout(n *Nylon, token uint64, ep *state.NylonEndpoint, complete func(protocol.EndpointProbeStatus, time.Duration)) {
+	if _, ok := n.PingBuf.GetAndDelete(token); !ok {
+		return
+	}
+	complete(protocol.EndpointProbeStatus_ENDPOINT_PROBE_TIMEOUT, 0)
+	n.Dispatch(func() error { ep.RecordProbe(false); return nil })
+}
+
 func (n *Nylon) sendEndpointProbe(node state.NodeId, ep *state.NylonEndpoint, timeout time.Duration) (Future[*protocol.EndpointProbeResult], error) {
 	address := ep.Address
 	resolved := ""
@@ -95,9 +106,9 @@ func (n *Nylon) sendEndpointProbe(node state.NodeId, ep *state.NylonEndpoint, ti
 	var timeoutTimer *time.Timer
 	if timeout > 0 {
 		timeoutTimer = time.AfterFunc(timeout, func() {
-			n.PingBuf.Delete(token)
-			completeEndpoint(protocol.EndpointProbeStatus_ENDPOINT_PROBE_TIMEOUT, 0, nil)
-			n.Dispatch(func() error { ep.RecordProbe(false); return nil })
+			finishProbeTimeout(n, token, ep, func(status protocol.EndpointProbeStatus, latency time.Duration) {
+				completeEndpoint(status, latency, nil)
+			})
 		})
 	}
 
