@@ -749,7 +749,7 @@ The socket is named after the daemon's real interface (`<iface>.sock` under `/va
 | `nylon status` | Neighbours and selected routes (`--routes` for route tables, `--full` for routing internals). |
 | `nylon probe <peer>` | Probe connectivity to one peer (`--timeout`, default `2s`; values above `10s` are silently capped). |
 | `nylon trace` | Live stream of the daemon's packet-routing decisions. Requires the daemon to have been started with `--dbg-trace-tc`; otherwise it fails with `Error: tracing not enabled; restart with --dbg-trace-tc`. |
-| `nylon reload` | Re-read the central config from disk without a restart; prints `Result: NOOP\|APPLIED\|RESTART_REQUIRED` (plus `Message:` when set), and on `REJECTED` exits 1 with an `Error:` line. The `--file` flag is accepted but ignored. |
+| `nylon reload` | Re-read the central config from disk without a restart; prints `Result: NOOP\|APPLIED\|RESTART_REQUIRED` (plus `Message:` when set), and on `REJECTED` exits 1 with an `Error:` line. It always reloads the daemon's startup `-c` path and cannot be pointed at another file. |
 | `nylon verify <central-config>` | Validate configs without starting the daemon (`--node <node-config>` also checks a node config); prints `Config is valid` or `Error: <reason>`. |
 
 `status`, `probe`, and `trace` accept `-i/--interface` (default `nylon`); `status` and `probe` also accept `--json` for machine-readable output; `reload` accepts `-i/--interface` and `--json` as well (with `--json` it prints the raw response as JSON). `trace` accepts no other flags.
@@ -886,11 +886,13 @@ No I-pattern content is verified when a packet is received: the live receive pat
 
 ### Validation Limits
 
-Nylon rejects invalid profiles at apply time rather than producing a broken mesh:
+Nylon validates obf profiles when it loads the config, before any device apply:
 
-- Header ranges (`h1`–`h4`) must not overlap each other; an overlapping set fails at apply with the error `headers must not overlap`.
-- Genesis-generated header ranges must stay clear of the vanilla WireGuard type ids 1–4. This clearance is enforced at generation time by [nylon-genesis](/guides/genesis); a hand-written `central.yaml` overlapping 1–4 is not rejected at apply.
+- Header ranges (`h1`–`h4`) must not overlap each other; an overlapping set is rejected at config validation (startup, `nylon verify`, and every config apply) with an `overlaps` error.
+- Genesis-generated header ranges must stay clear of the vanilla WireGuard type ids 1–4. This clearance is enforced at generation time by [nylon-genesis](/guides/genesis); a hand-written `central.yaml` overlapping 1–4 is not rejected by config validation.
 - AmneziaWG 3.x-only parameters (`header_protection_key`, `content_padding_addition`, `random_trailers`, `disable_cookies`, `rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, and `max_handshake_attempts`) are rejected only at the device UAPI boundary, where the parser fails them with `UAPI knob %q is AWG 3.x-only and unsupported by this AWG 2.0 build`. They are not `central.yaml` fields — the config decoder silently ignores unknown YAML keys, so a hand-written 3.x parameter under `obf:` is ignored, not rejected. No non-2.0 wire format can be activated.
+
+A device rejection is non-fatal. If applying the profile to the UAPI fails, nylon logs `failed to apply obf profile; continuing WireGuard sync` as a warning and keeps syncing WireGuard rather than aborting the daemon.
 
 ## Generating Profiles with nylon-genesis
 
@@ -1159,13 +1161,13 @@ Logs are structured and carry the component name `nylon-lb`, `node=<name>`, and 
 
 ### Announce files
 
-For every Service it should announce, the speaker writes one file named `lb-<namespace>-<service>.json` into `--prefixes-dir`:
+For every Service it should announce, the speaker writes one file into `--prefixes-dir`, named `lb-<base64url(ns/name)>.json` — the `ns/name` pair encoded with unpadded base64url. For `default/web` the file is `lb-ZGVmYXVsdC93ZWI.json`:
 
 ```json
 {"version":1,"prefixes":[{"type":"static","prefix":"192.0.2.10/32","metric":0}]}
 ```
 
-The file is compact JSON plus a trailing newline. The `lb-` prefix is the garbage-collection boundary: nylon-lb removes exactly the files it owns and never touches anything else in the directory, such as `00-vip.json`.
+The name is opaque: do not parse it, and do not expect `lb-<namespace>-<service>.json`. The encoding is injective — distinct Services never share a file (concatenating namespace and name with a hyphen would collide namespace `a`, name `b-c` with namespace `a-b`, name `c`) — and uses only `[A-Za-z0-9_-]`, so it cannot escape the directory. The file is compact JSON plus a trailing newline. The `lb-` prefix is the garbage-collection boundary: nylon-lb removes exactly the files it owns and never touches anything else in the directory, such as `00-vip.json`.
 
 Writes are atomic (write to a temp file, then rename). The temp file deliberately does not end in `.json`, because the nylon daemon globs `*.json` in that directory. Files whose content did not change are not rewritten, so the watcher sees no churn.
 
@@ -1224,7 +1226,7 @@ make image-nylon-lb
 make push-nylon-lb
 ```
 
-`make image-nylon-lb` builds a local, native-platform image with a plain `docker build`; only `make push-nylon-lb` builds multi-arch, via `docker buildx build --push`. The runtime image is built from `scratch` and exposes port 9633. A debug variant based on `ubuntu:24.04` is available with `make image-nylon-lb-debug`.
+`make image-nylon-lb` builds a local, native-platform image with a plain `docker build`; only `make push-nylon-lb` builds multi-arch, via `docker buildx build --push`. The `runtime` stage is last, so it is the default `docker build` target; it is built from `scratch` and exposes port 9633. A `debug` stage based on `ubuntu:24.04` is available with `make image-nylon-lb-debug` (`--target debug`).
 
 ### Install with the shipped manifests
 
@@ -1241,7 +1243,7 @@ Before you enable `externalTrafficPolicy: Local`, add `--node-name=$(NODE_NAME)`
 
 ### Allocator-only replica
 
-An allocator-only replica needs neither root nor `NET_ADMIN`:
+An allocator-only replica needs neither root, `NET_ADMIN`, nor the prefixes directory: with `--speaker=false` the process never creates or writes `--prefixes-dir` and never opens the netlink binder.
 
 ```bash
 nylon-lb --pool=shared=192.0.2.0/24 --allocator=true --speaker=false --bind-interface=
@@ -1305,10 +1307,10 @@ Everything in nylon's development workflow routes through one file: the `Makefil
 
 ## Prerequisites
 
-- **Go 1.26.3** — the toolchain is pinned to this exact version in `mise.toml`, `go.mod`, the root `Dockerfile`, and `cmd/nylon-lb/Dockerfile.dev`, and every CI job resolves it through `actions/setup-go` with `go-version-file: go.mod`, so every environment builds with the same compiler.
+- **Go 1.27.4** — `go.mod` and `mise.toml` are the source of truth for the exact toolchain version; the root `Dockerfile` and `cmd/nylon-lb/Dockerfile.dev` build with the matching `golang:1.27.4` image, and every CI job resolves it through `actions/setup-go` with `go-version-file: go.mod`, so every environment builds with the same compiler.
 - **Docker** — required for the e2e suite, which runs real containers through [testcontainers](https://go.testcontainers.org/). The unit and integration suites do not need it.
 
-The Makefile exports `CGO_ENABLED=0` for all builds, so you get fully static binaries without touching your shell environment.
+The Makefile exports `CGO_ENABLED=0` for all builds, so you get fully static binaries without touching your shell environment. The race-enabled `make test` and `make test-integration` recipes override it with `CGO_ENABLED=1`, because Go's race detector requires cgo; container builds remain cgo-free.
 
 For the configs that `nylon-genesis` generates, see the [genesis guide](/guides/genesis).
 
@@ -1339,7 +1341,7 @@ All test-only code sits behind build tags. The `interop/awgref` package (`awg_re
 
 | Tag | Gates |
 | --- | --- |
-| `router_test` | The core routing test suite: the 30 Babel scenario tests in `core/router_test.go` (including the `RouteSwitchHold`/deadband cases) plus their `core/router_harness.go` scaffolding — the only two files carrying this tag. The `sys_route`, `nylon_tc`, `nylon_scheduler`, `future`, `observability`, `ipc_handler`, `nylon_apply`, `system_apply`, `dynamic_prefixes`, `router_log`, and `nylon_wireguard` tests are untagged, as are all `polyamide/...` tests, and run under any `go test`. |
+| `router_test` | The core routing test suite: 48 Babel scenario tests across `core/router_test.go` (including the `RouteSwitchHold`/deadband cases), `core/router_loss_metric_test.go`, `core/router_stickiness_test.go`, `core/router_switch_floor_test.go`, and `core/router_switch_record_test.go`, plus their `core/router_harness.go` scaffolding — the only six files carrying this tag. The `sys_route`, `nylon_tc`, `nylon_scheduler`, `future`, `observability`, `ipc_handler`, `nylon_apply`, `system_apply`, `dynamic_prefixes`, `router_log`, and `nylon_wireguard` tests are untagged, as are all `polyamide/...` tests, and run under any `go test`. |
 | `integration` | The `./integration/...` suite: an in-process `VirtualHarness` built on `ChannelTUN` with configurable latency/jitter/loss links, checked for leaks with `goleak.VerifyNone`. |
 | `e2e` | The `./e2e/...` suite: full multi-node scenarios in Docker via testcontainers. |
 | `awg_ref_interop` | The `interop/awgref` interoperability suite, which validates nylon's [obfuscation](/guides/obfuscation) extensions against the reference AmneziaWG implementation. Not wired into any make target or CI job — run it manually with `go test -tags awg_ref_interop ./interop/awgref/ -v -count=1`. |
@@ -1404,7 +1406,7 @@ CI is `.github/workflows/ci.yml`, triggered on every push and PR to `main` (igno
 
 ## Container Images
 
-The `nylon-lb` load balancer ships as a container image, built from `cmd/nylon-lb/Dockerfile.dev` — a `golang:1.26.3` builder, a `scratch` `runtime` stage with `EXPOSE 9633`, and an `ubuntu:24.04` `debug` stage with `curl`, `iproute2`, and `tcpdump`. (The plain `cmd/nylon-lb/Dockerfile` is GoReleaser-only: its build context is prebuilt release binaries, not the source tree.)
+The `nylon-lb` load balancer ships as a container image, built from `cmd/nylon-lb/Dockerfile.dev` — a `golang:1.27.4` builder, a `scratch` `runtime` stage with `EXPOSE 9633` (the last stage, so it is the default target), and an `ubuntu:24.04` `debug` stage with `curl`, `iproute2`, and `tcpdump` (build it with `--target debug`, which `make image-nylon-lb-debug` does). (The plain `cmd/nylon-lb/Dockerfile` is GoReleaser-only: its build context is prebuilt release binaries, not the source tree.)
 
 ```bash
 # runtime variant
@@ -1429,7 +1431,7 @@ The targets take these variables:
 
 For what the balancer actually does at runtime, see the [nylon-lb guide](/guides/nylon-lb).
 
-The root `Dockerfile` (for the nylon daemon itself) has two relevant stages: the `runtime` stage is `FROM scratch` with `ENTRYPOINT nylon run` and `WORKDIR /app/config`, while the `debug` stage adds `-v -w --dbg-trace-tc` to the entrypoint for verbose, traced runs — handy when you are [troubleshooting](/guides/troubleshooting) a live mesh.
+The root `Dockerfile` (for the nylon daemon itself) has two relevant stages: the `runtime` stage is named and last, so it is the default target of a plain `docker build .` — `FROM scratch` with `ENTRYPOINT nylon run` and `WORKDIR /app/config` — while the `debug` stage (`--target debug`) adds `-v -w --dbg-trace-tc` to the entrypoint for verbose, traced runs — handy when you are [troubleshooting](/guides/troubleshooting) a live mesh.
 
 ## Release Process
 
@@ -1551,7 +1553,7 @@ routers:
         delay: 10s               # interval between pings (default: 15s)
         max_failures: 3          # failures before withdrawal (default: 3)
         bind_if: en10            # optional: bind to a specific interface
-        # metric: 0              # optional: override RTT with a static metric (advertised unconditionally; suppresses failure retraction)
+        # metric: 0              # optional: static metric instead of RTT (failures still retract)
 
       # HTTP: advertised with request duration as metric, withdrawn on non-200 response
       - type: http
@@ -1568,7 +1570,7 @@ routers:
       - "nylon.example.org" # port defaults to 57175 (the nylon default port)
     # Optional per-node obfuscation params. They apply only to this node's
     # sender path (receivers ignore them) and are normally generated by
-    # `nylon genesis`.
+    # `nylon-genesis`.
     # obf:
     #   protocol: quic # informational template name (quic|dns|dtls|stun|sip|rtp|random)
     #   i1: <b 0xc0ff><r 8><t><r 40> # CPS spec; i2-i5 are optional, empty ones are omitted
@@ -1628,7 +1630,7 @@ dynamic_prefix_ranges:
 # Mesh-wide AmneziaWG 2.0 profile. Central placement keeps the S and H
 # parameters identical on every node by construction, which the wire format
 # requires. Omit the whole block for vanilla WireGuard-compatible behavior.
-# The values below are examples; generate a profile with `nylon genesis`.
+# The values below are examples; generate a profile with `nylon-genesis`.
 obf:
   jc: 5
   jmin: 250 # must not exceed jmax
@@ -1668,15 +1670,15 @@ graph:
 timestamp: 1740832962209309000
 ```
 
-A `metric` override behaves differently per check type. On a `ping` entry the value is advertised unconditionally from startup and suppresses failure retraction, so the prefix stays announced even when the probe target is down; leave it unset if you want health-driven withdrawal. On an `http` entry the override replaces only the healthy request-duration metric, and failures still retract. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the full behavior.
+A `metric` override replaces only the healthy-path metric. On a `ping` entry the prefix still starts retracted and still retracts after `max_failures` consecutive failures; while probes succeed, the fixed value is advertised instead of the measured RTT. On an `http` entry the override replaces only the healthy request-duration metric, and failures still retract. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the full behavior.
 
-The `obf` profile and the per-node `i1`-`i5` specs are normally produced by `nylon genesis`, which picks viable header ranges automatically. See [Obfuscation](/guides/obfuscation) for the wire-format background and [Genesis](/guides/genesis) for the generation workflow.
+The `obf` profile and the per-node `i1`-`i5` specs are normally produced by `nylon-genesis`, which picks viable header ranges automatically. See [Obfuscation](/guides/obfuscation) for the wire-format background and [Genesis](/guides/genesis) for the generation workflow.
 
 ---
 
 ## Obfuscation Fields
 
-Two independent `obf` blocks exist. The mesh-wide profile sits at the top level of `central.yaml`; per-node params sit under each `routers[]` entry (and are also accepted under `clients[]`, although `nylon genesis` emits them for routers only).
+Two independent `obf` blocks exist. The mesh-wide profile sits at the top level of `central.yaml`; per-node params sit under each `routers[]` entry (and are also accepted under `clients[]`, although `nylon-genesis` emits them for routers only).
 
 ### central.yaml `obf` (mesh-wide profile)
 
@@ -1685,10 +1687,10 @@ Two independent `obf` blocks exist. The mesh-wide profile sits at the top level 
 | `jc`    | uint32                          | `0`                 | —                                                                                                                  |
 | `jmin`  | uint32                          | `0`                 | must not exceed `jmax`                                                                                             |
 | `jmax`  | uint32                          | `0`                 | —                                                                                                                  |
-| `s1`-`s4` | uint32                        | `0`                 | —                                                                                                                  |
-| `h1`-`h4` | map with `min`/`max` (uint32) | `min: 0`, `max: 0`  | `min` must not exceed `max` within a range; ranges must not overlap (the device rejects overlaps at UAPI apply time with `headers must not overlap`) |
+| `s1`-`s4` | uint32                        | `0`                 | ≤ 65535                                                                                                                  |
+| `h1`-`h4` | map with `min`/`max` (uint32) | `min: 0`, `max: 0`  | `min` must not exceed `max` within a range; configured ranges must not overlap (rejected at config validation with an `overlaps` error, before apply) |
 
-Each `h1`-`h4` range maps to the AmneziaWG UAPI `min-max` form. Omitting the entire `obf` block keeps vanilla WireGuard-compatible header values (`h1` through `h4` pinned to `1-1`, `2-2`, `3-3`, and `4-4`). Ranges that `nylon genesis` generates avoid WireGuard message type ids 1-4.
+Each `h1`-`h4` range maps to the AmneziaWG UAPI `min-max` form. Omitting the entire `obf` block keeps vanilla WireGuard-compatible header values (`h1` through `h4` pinned to `1-1`, `2-2`, `3-3`, and `4-4`). Ranges that `nylon-genesis` generates avoid WireGuard message type ids 1-4. The range constraints above run at config validation (startup, `nylon verify`, and every config apply), before the device is touched; if the device still rejects the profile at apply time, the failure is logged as a warning and WireGuard sync continues.
 
 ### routers[].obf (per-node, sender-local)
 
@@ -1855,12 +1857,12 @@ Dynamic `ping` and `http` prefixes reuse the full prefix-health monitor machiner
 
 Details worth knowing:
 
-- Both monitors start retracted (infinite metric) and join the mesh after the first successful probe — unless a `ping` entry sets `metric`: its override is advertised immediately from startup and never retracts. An `http` entry with `metric` still starts retracted; the override replaces only the healthy-path metric.
+- Both monitors start retracted (infinite metric) and join the mesh after the first successful probe. A `metric` override (ping or http) replaces only the healthy-path metric and never suppresses withdrawal: a failing probe retracts the prefix as usual.
 - An `http` check fails on a transport error or any non-200 status code.
 - A failed probe round logs a warning and retracts the prefix through the normal Babel retraction path; a later successful round re-announces it.
 
 :::caution
-The `metric` override behaves differently per check type. On a `ping` entry, nylon advertises the fixed value unconditionally and ignores the live RTT-derived metric — including failure retraction, so the prefix stays announced even when the probe target is down. On an `http` entry, the override replaces only the healthy request-duration metric; a failed probe still retracts the prefix even with `metric` set. Leave `metric` unset on `ping` entries if you want health-driven withdrawal; an `http` entry retracts on failure either way.
+The `metric` override replaces only the healthy-path metric. On a `ping` entry, nylon advertises the fixed value instead of the live RTT while probes succeed, but the prefix still starts retracted and still retracts after `max_failures` consecutive failures — `metric` never suppresses withdrawal. On an `http` entry, the override replaces only the healthy request-duration metric; a failed probe still retracts the prefix even with `metric` set.
 :::
 
 ## Security model
@@ -1878,13 +1880,15 @@ Files follow a one-writer-per-file convention. Give each writer its own file nam
 
 ### nylon-lb
 
-The `nylon-lb` LoadBalancer agent is the reference writer. For each `type=LoadBalancer` Service it writes `lb-<namespace>-<name>.json` with a static `/32` entry:
+The `nylon-lb` LoadBalancer agent is the reference writer. For each `type=LoadBalancer` Service it writes `lb-<base64url(ns/name)>.json` — unpadded base64url of the `namespace/name` pair, e.g. `lb-ZGVmYXVsdC93ZWI.json` for `default/web` — with a static `/32` entry:
 
-**prefixes.d/lb-default-my-service.json**
+**prefixes.d/lb-ZGVmYXVsdC93ZWI.json**
 
 ```json
 {"version":1,"prefixes":[{"type":"static","prefix":"10.60.0.100/32","metric":0}]}
 ```
+
+The name is opaque and injective: distinct Services never collide, so do not parse it or expect `lb-<namespace>-<name>.json`.
 
 It writes atomically (temp file, `0644`, rename), skips rewrites when the content is unchanged, and garbage-collects only files matching `lb-*.json` — it never touches files owned by other writers, such as `00-vip.json` or `10-podcidr.json`. Note that its pool must sit inside every receiver's `dynamic_prefix_ranges`, or the announcements are dropped. See the [nylon-lb guide](/guides/nylon-lb) for deployment.
 
@@ -1984,7 +1988,7 @@ A curated list of traps that bite operators and config authors — surprising de
 
 - **Hooks are not shell commands.** `pre_up`, `post_up`, `pre_down`, and `post_down` entries are split on single spaces and executed directly — no shell, no quoting, no pipes or globs. Failures are logged and do not abort startup or shutdown.
 
-- **Reload does not mean "re-read my file".** Automatic config reload exists only when `central.yaml` has a `dist` block (repos are polled every 10 seconds); a manually edited local `central.yaml` is not re-read until `nylon reload` or a restart. `nylon reload --file` is accepted but completely ignored — the daemon always reloads its startup `-c` path — and a `REJECTED` apply exits 1 with an `Error:` line rather than printing `Result: REJECTED`. See [Troubleshooting](/guides/troubleshooting).
+- **Reload does not mean "re-read my file".** Automatic config reload exists only when `central.yaml` has a `dist` block (repos are polled every 10 seconds); a manually edited local `central.yaml` is not re-read until `nylon reload` or a restart. `nylon reload` always reloads the daemon's startup `-c` path — the path is not selectable — and a `REJECTED` apply exits 1 with an `Error:` line rather than printing `Result: REJECTED`. See [Troubleshooting](/guides/troubleshooting).
 
 - **Endpoint resolution falls back silently.** If the `_nylon._udp` SRV lookup for an endpoint hostname fails — or the SRV target has no A/AAAA record — nylon silently uses the hostname's own addresses, with no log line at default levels (resolution failures only log `failed to resolve endpoint` at Debug). A wrong or stale SRV record therefore changes the effective endpoint invisibly; note that the 15-second re-resolution sweep only covers graph neighbours' endpoints.
 
@@ -1992,7 +1996,7 @@ A curated list of traps that bite operators and config authors — surprising de
 
 - **An omitted `obf` block means vanilla-pinned header ranges.** With no `obf` in `central.yaml`, nylon synthesizes `h1=1-1`, `h2=2-2`, `h3=3-3`, `h4=4-4` to stay byte-compatible with vanilla WireGuard — it does not use the upstream AmneziaWG all-unset default (message type 0, itself incompatible with vanilla). The profile must be identical across the mesh: nodes carrying different `s`/`h` values fail to classify each other's packets and drop them silently, and hand-written S/H deviations — including an H range that overlaps `1..4` — pass config validation and silently change wire behavior. Profile changes apply live and cost one rekey window: every config apply re-runs the device IPC with the new profile, so in-flight handshakes can fail until all nodes converge on the new layout — treat a profile change as a maintenance action. See [Traffic Obfuscation](/guides/obfuscation).
 
-- **Config validation is shallower than the device.** Range checks only enforce `min <= max` (and `jmin <= jmax`); overlapping header ranges are rejected by the device at apply time with `headers must not overlap`, surfaced as `failed to apply obf profile: ...` or `failed to configure wg device: ...` during daemon init or config sync. The deep invariants — padded-size collision classification and H-range viability — run only in `nylon-genesis`, so a hand-written profile with colliding sizes or an I length equal to a padded size can misclassify packets with no error anywhere.
+- **Config validation is shallower than the device.** Config validation enforces `min <= max` per range (and `jmin <= jmax`), rejects overlapping configured H ranges with an `overlaps` error, and validates I-pattern lengths, all at config load before apply. The device can still reject a profile at apply time; that failure is logged as a warning (`failed to apply obf profile; continuing WireGuard sync`) and does not abort the daemon. The deep invariants — padded-size collision classification and H-range viability — run only in `nylon-genesis`, so a hand-written profile with colliding sizes or an I length equal to a padded size can misclassify packets with no error anywhere.
 
 - **AWG 3.x-only knobs fail loudly in one place and silently in another.** The device UAPI rejects `header_protection_key`, `content_padding_addition`, `random_trailers`, `disable_cookies`, `rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, and `max_handshake_attempts` with `AWG 3.x-only` — but writing the same keys inside `central.yaml`'s `obf` block parses with no error and does nothing.
 

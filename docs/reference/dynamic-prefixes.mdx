@@ -114,12 +114,12 @@ Dynamic `ping` and `http` prefixes reuse the full prefix-health monitor machiner
 
 Details worth knowing:
 
-- Both monitors start retracted (infinite metric) and join the mesh after the first successful probe — unless a `ping` entry sets `metric`: its override is advertised immediately from startup and never retracts. An `http` entry with `metric` still starts retracted; the override replaces only the healthy-path metric.
+- Both monitors start retracted (infinite metric) and join the mesh after the first successful probe. A `metric` override (ping or http) replaces only the healthy-path metric and never suppresses withdrawal: a failing probe retracts the prefix as usual.
 - An `http` check fails on a transport error or any non-200 status code.
 - A failed probe round logs a warning and retracts the prefix through the normal Babel retraction path; a later successful round re-announces it.
 
 ::::caution
-The `metric` override behaves differently per check type. On a `ping` entry, nylon advertises the fixed value unconditionally and ignores the live RTT-derived metric — including failure retraction, so the prefix stays announced even when the probe target is down. On an `http` entry, the override replaces only the healthy request-duration metric; a failed probe still retracts the prefix even with `metric` set. Leave `metric` unset on `ping` entries if you want health-driven withdrawal; an `http` entry retracts on failure either way.
+The `metric` override replaces only the healthy-path metric. On a `ping` entry, nylon advertises the fixed value instead of the live RTT while probes succeed, but the prefix still starts retracted and still retracts after `max_failures` consecutive failures — `metric` never suppresses withdrawal. On an `http` entry, the override replaces only the healthy request-duration metric; a failed probe still retracts the prefix even with `metric` set.
 ::::
 
 ## Security model
@@ -137,11 +137,13 @@ Files follow a one-writer-per-file convention. Give each writer its own file nam
 
 ### nylon-lb
 
-The `nylon-lb` LoadBalancer agent is the reference writer. For each `type=LoadBalancer` Service it writes `lb-<namespace>-<name>.json` with a static `/32` entry:
+The `nylon-lb` LoadBalancer agent is the reference writer. For each `type=LoadBalancer` Service it writes `lb-<base64url(ns/name)>.json` — unpadded base64url of the `namespace/name` pair, e.g. `lb-ZGVmYXVsdC93ZWI.json` for `default/web` — with a static `/32` entry:
 
-```json title="prefixes.d/lb-default-my-service.json"
+```json title="prefixes.d/lb-ZGVmYXVsdC93ZWI.json"
 {"version":1,"prefixes":[{"type":"static","prefix":"10.60.0.100/32","metric":0}]}
 ```
+
+The name is opaque and injective: distinct Services never collide, so do not parse it or expect `lb-<namespace>-<name>.json`.
 
 It writes atomically (temp file, `0644`, rename), skips rewrites when the content is unchanged, and garbage-collects only files matching `lb-*.json` — it never touches files owned by other writers, such as `00-vip.json` or `10-podcidr.json`. Note that its pool must sit inside every receiver's `dynamic_prefix_ranges`, or the announcements are dropped. See the [nylon-lb guide](/guides/nylon-lb) for deployment.
 

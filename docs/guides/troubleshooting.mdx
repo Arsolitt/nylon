@@ -70,7 +70,7 @@ The socket is named after the daemon's real interface (`<iface>.sock` under `/va
 | `nylon status` | Neighbours and selected routes (`--routes` for route tables, `--full` for routing internals). |
 | `nylon probe <peer>` | Probe connectivity to one peer (`--timeout`, default `2s`; values above `10s` are silently capped). |
 | `nylon trace` | Live stream of the daemon's packet-routing decisions. Requires the daemon to have been started with `--dbg-trace-tc`; otherwise it fails with `Error: tracing not enabled; restart with --dbg-trace-tc`. |
-| `nylon reload` | Re-read the central config from disk without a restart; prints `Result: NOOP|APPLIED|RESTART_REQUIRED` (plus `Message:` when set), and on `REJECTED` exits 1 with an `Error:` line. The `--file` flag is accepted but ignored. |
+| `nylon reload` | Re-read the central config from disk without a restart; prints `Result: NOOP|APPLIED|RESTART_REQUIRED` (plus `Message:` when set), and on `REJECTED` exits 1 with an `Error:` line. It always reloads the daemon's startup `-c` path and cannot be pointed at another file. |
 | `nylon verify <central-config>` | Validate configs without starting the daemon (`--node <node-config>` also checks a node config); prints `Config is valid` or `Error: <reason>`. |
 
 `status`, `probe`, `trace`, and `reload` accept `-i/--interface` (default `nylon`); `status`, `probe`, and `reload` also accept `--json` for machine-readable output. `trace` accepts no other flags.
