@@ -6,7 +6,6 @@ require (
 	github.com/Arsolitt/amnezigo v0.3.0
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260814
 	github.com/digineo/go-ping v1.2.0
-	github.com/dustin/go-broadcast v0.0.0-20211018055107-71439988bd91
 	github.com/encodeous/metric v0.0.0-20251111175231-f339c2f7c4bd
 	github.com/encodeous/tint v1.2.0
 	github.com/fsnotify/fsnotify v1.9.0
