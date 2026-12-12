@@ -250,10 +250,12 @@ amnezigo is consumed **as a library** by the genesis tooling:
 
 - `GetPreset(name)` (`presets.go:224`) — presets: `standard-1420`, `home-balanced`,
   `lan-conservative`, `low-overhead`, `mobile-aggressive`, `stealth-paranoid`, `test-minimal`.
-  `standard-1420` keeps its S/J/H values and MTU and gained `ContentPadding 2-8`,
-  `RandomTrailers: true` and `DisableCookies: true`; `lan-conservative`, `stealth-paranoid`,
-  `low-overhead` and `test-minimal` changed S values, so only `standard-1420`, `home-balanced` and
-  `mobile-aggressive` reproduce their previous 2.0 output.
+  `standard-1420` keeps its MTU, its `jc` and its `h1`–`h4` ranges, and gained `ContentPadding 2-8`,
+  `RandomTrailers: true` and `DisableCookies: true`; with trailers on its `s1`–`s4` are redrawn uniform
+  in `[12, s4]` of the preset, because nylon requires equal S there, and `jmin`/`jmax` are regenerated
+  against the new padded handshake sizes. `lan-conservative`, `stealth-paranoid`, `low-overhead` and
+  `test-minimal` changed S values, so only `standard-1420`, `home-balanced` and `mobile-aggressive`
+  reproduce their previous 2.0 output.
 - Protocol templates (`protocols.go:9–14`): `quic`, `dns`, `dtls`, `stun`, `sip`, `rtp` (+ `random`
   default) — drive per-peer CPS generation.
 - CPS builder and validators: `cps.go` (`buildAndValidateCPS`, `maxISize` formula),
@@ -261,7 +263,9 @@ amnezigo is consumed **as a library** by the genesis tooling:
   classes), `ValidateHeaderRange` (`:193`), `ValidateServerConfig` (`:208`, severity-coded
   findings: errors fail a `nylon-genesis` run, warnings print to stderr).
 - 3.x generators: `GenerateHeaderProtectionKey()` (`keys.go:70`, returns standard base64 of 32
-  bytes) and `GenerateUniformSPrefixes(minS)` (`generator.go:76`); the 3.x preset knobs surface as
+  bytes) and `GenerateUniformSPrefixes(minS)` (`generator.go:76`), whose draw is unbounded, so
+  `nylon-genesis` draws the uniform S itself, in `[12, min(s4, transport budget)]`, and checks every
+  generated profile against `mtu + s4 + 63 <= underlay MTU`; the 3.x preset knobs surface as
   `Preset.ContentPadding`, `Preset.RandomTrailers` and `Preset.DisableCookies`.
 - Genesis output = shared S/H/J profile, the 3.x knobs, per-peer I1–I5 CPS and a validation verdict;
   per-peer I1–I5 travel inside the member record (§3).

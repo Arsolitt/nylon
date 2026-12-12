@@ -124,6 +124,8 @@ obf:
 
 The requirement is measured, not cosmetic. The receiver classifies a packet by testing the message classes in order — initiation, response, cookie, transport — and reading the type word at that class's padding offset whenever the packet is at least that class's expected size. With trailers on, a packet larger than `s1` plus the initiation size has to survive three random-word range tests before it reaches its own class. With the `standard-1420` values (`s1=32 s2=28 s3=20 s4=16`) and trailers on, the classifier accepted 86.6% of 1500-byte transport packets — roughly 13% of bulk traffic silently dropped — while uniform `s1`–`s4=16` accepted 100% (200,000 random packets per case, measured 2026-12-12). Upstream's README gives the same advice: use the same values for `S1`–`S4` to reduce the risk of misdetecting the packet type.
 
+Uniform padding also fixes the size of every full-size packet — node MTU plus `s4` plus 63 bytes on an IPv4 underlay — so a larger uniform `s4` costs underlay headroom, which is why `nylon-genesis` keeps it at or below the preset's `s4`.
+
 ### I-Patterns Are Sender-Local
 
 The `i1`–`i5` patterns (and the informational `protocol` label) describe only what **this node sends**. You never configure another node's I values anywhere, and receivers do not validate your patterns against their own. This is why two nodes can use different I-patterns — for example, different templates per site — while staying fully interoperable, as long as their central `s`/`h` profiles match.
@@ -184,7 +186,7 @@ A device rejection on a config reload is non-fatal: nylon logs `failed to apply 
 Hand-writing a mesh-consistent profile is error-prone: one wrong `h` range on a single node blackholes that node's traffic. [nylon-genesis](/guides/genesis) is the recommended way to produce obfuscation config:
 
 - It generates the central `obf` profile and per-node I-patterns together, so the mesh-uniform values match by construction.
-- It emits an AWG 3.1 profile by default: a header-protection key, the preset's content-padding range, random trailers and cookie suppression, and uniform `s1`–`s4` whenever trailers are on.
+- It emits an AWG 3.1 profile by default: a header-protection key, the preset's content-padding range, random trailers and cookie suppression, and uniform `s1`–`s4` whenever trailers are on, at most the preset's `s4`.
 - It offers named protocol templates (for example `quic`) that fill in realistic `i1`–`i4` patterns like the ones shown above.
 - Empty I-specs are never emitted, and `i5` stays empty for the named templates.
 
