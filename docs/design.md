@@ -4,15 +4,20 @@ description: Design record for the nylon hard fork's features — polyamide-awg 
 ---
 
 Status: **design document** — the fork features have shipped: polyamide-awg obfuscation (§2), dynamic prefixes / `prefixes.d` (§4), nylon-lb (§6 — the shipped implementation differs; see its Implementation status note), and nylon-genesis; gossip membership (§3) and zones (§7) remain design-only.
-Date: 2026-08-22, round 2 2026-08-24 · Base: `c3f872d98aad9d474927c108c74a94de571f4bfc` (`v0.4.5-4-gc3f872d`) · Branch: `fork/design`
+Date: 2026-08-22, round 2 2026-08-24, round 3 2026-12-12 · Base: `c3f872d98aad9d474927c108c74a94de571f4bfc` (`v0.4.5-4-gc3f872d`) · Branch: `fork/design`; round 3 tracks `main` @ `9609706`
 
 Continuation of the earlier "Nylon + AmneziaWG self-healing underlay for k3s" design note (2026-08-16).
 Changes vs that note: dynamic prefix contract is `prefixes.d/*.json` (not `*.conf`); nylon-lb is fully
-designed (§6); the AWG wire-format target is locked to **2.0**; the polyamide↔amneziawg-go diff-audit
-has been executed and its outcome is recorded here (§2, Appendix A).
+designed (§6); the AWG wire-format target is **3.1**, with the four wire-format knobs open and the five
+timer knobs still rejected (§2); the polyamide↔amneziawg-go diff-audit has been executed and its
+outcome is recorded here (§2, Appendix A).
 
-Round 2 (this revision): org-wide zoned mesh (§7), control-plane VIP (§6.8), nylon-lb single-mode
+Round 2: org-wide zoned mesh (§7), control-plane VIP (§6.8), nylon-lb single-mode
 failover hardening (§6.7); PoC plan renumbered to §8 (adds stage 5), risk register to §9 (R6–R7).
+
+Round 3 (2026-12-12): the port moved to amneziawg-go `v3.1.20261116`; header protection, content
+padding addition, random trailers and cookie suppression are accepted at the UAPI boundary and carried
+through the central config (§2.1–§2.4); the timer ranges stay a later PR.
 
 ---
 
@@ -21,8 +26,8 @@ failover hardening (§6.7); PoC plan renumbered to §8 (adds stage 5), risk regi
 Replace the Cilium Geneve overlay for k3s with a self-healing WireGuard-based mesh underlay built on
 nylon. The mesh provides: any-to-any routed connectivity with Babel-style distance-vector convergence
 (RTT-aware metrics), per-node prefix announcement with health-gated withdrawal, and — as a fork —
-AmneziaWG 2.0 traffic obfuscation to make the underlay's handshakes indistinguishable from a chosen
-ordinary protocol.
+AmneziaWG 3.1 traffic obfuscation to make the underlay's handshakes indistinguishable from a chosen
+ordinary protocol. A profile without 3.x keys keeps the 2.0 wire format byte for byte.
 
 The mesh is org-wide and zoned: zones share one gossip domain with strict pod-CIDR isolation
 between them and shared service slices for cross-zone reachability (§7), and the k3s control plane
@@ -30,7 +35,7 @@ floats on a mesh-announced anycast VIP (§6.8).
 
 Three fork parts:
 
-1. **polyamide-awg** — port of the AmneziaWG 2.0 device layer into nylon's vendored `polyamide/device/`
+1. **polyamide-awg** — port of the AmneziaWG 3.1 device layer into nylon's vendored `polyamide/device/`
    tree (§2).
 2. **Gossip membership + dynamic prefixes** — decentralized membership replacing central-config
    distribution (§3), plus a local `prefixes.d/*.json` contract for runtime prefix announcement by
@@ -57,97 +62,125 @@ pinned upstream tags** — never a merge-forever branch. Concretely:
 
 ---
 
-## 2. polyamide-awg — AmneziaWG 2.0 port
+## 2. polyamide-awg — AmneziaWG 3.1 port
 
-### 2.1 Target: AWG 2.0 wire format only
+### 2.1 Target: AWG 3.1 wire format, 2.0 when the 3.x keys are absent
 
 - **In:** the full 2.0 parameter surface — `Jc/Jmin/Jmax` (junk packets), `S1–S4` (message paddings),
   `H1–H4` (message-header ranges), `I1–I5` (custom signature packets, CPS tag grammar
-  `<b 0x…>/<r n>/<rd n>/<rc n>/<t>`).
-- **Out:** everything AWG 3.x adds on top — header protection (`HeaderProtectionKey`/HPK),
-  `ContentPaddingAddition`, `random_trailers`, `disable_cookies`, and the timings overrides.
-  These knobs are rejected at nylon's UAPI boundary (§2.3) and never written by nylon's config
-  synthesis.
-- **AWG 3.0 — deferred, not rejected:** the 3.x knobs stay stubbed (§2.3) until amnezigo gains
-  3.x parameter support (separate task, user-driven). Upgrade when it happens: un-stub the
-  rejected UAPI knobs, then swap the genesis profile via the §2.4 version-skew mechanism —
-  a maintenance action (compat profile → 3.0 profile) converging within one rekey window. No 3.0
-  design is committed in this document.
-- amnezigo (`github.com/Arsolitt/amnezigo`, GPL-3.0) remains the **parameter oracle**, unchanged: nylon asks
+  `<b 0x…>/<r n>/<rd n>/<rc n>/<t>`) — plus the four AWG 3.x **wire-format** knobs: header
+  protection (`header_protection_key`, HPK), `content_padding_addition`, `random_trailers` and
+  `disable_cookies`.
+- **Out:** the five AWG 3.x **timer-range** knobs — `rekey_after_time`, `rekey_timeout`,
+  `reject_after_time`, `keepalive_timeout` and `max_handshake_attempts`. They stay rejected at
+  nylon's UAPI boundary (§2.3) with `UAPI knob %q is an unsupported AWG 3.x timer knob`, a separate
+  later PR. Timers are not wire format: each node's timers are its own, so skew between nodes breaks
+  nothing. Their plumbing (the `timings` struct and range-aware timer helpers) was deliberately
+  excluded from the port (§2.3); nylon's handshake-staleness logic assumes the WireGuard defaults —
+  `HandshakeStaleWarn` 135 s and `HandshakeStaleDemote` 150 s (`state/tunables.go`) against
+  `RekeyAfterTime` 120 s — so a rekey range drawn upward would warn about and demote healthy
+  neighbours; and no amnezigo preset sets them.
+- **2.0 is the absent-knob case, not a mode.** There is no `awg_version` config field: the absence of
+  a 3.x key is exactly the 2.0 wire format, and each key's presence switches that one knob on. With
+  the key zero the header-protection branches are inert (§2.2), so a 2.0 profile keeps the byte
+  layout it had in `v0.9.0`.
+- amnezigo (`github.com/Arsolitt/amnezigo`, `v1.0.0`, GPL-3.0) remains the **parameter oracle**: nylon asks
   it for valid parameter sets; it never interprets AWG internals itself.
 
-### 2.2 Source revision and HPK-unset ≡ 2.0 evidence
+### 2.2 Source revision and the 2.0-by-default evidence
 
-Port source: **amneziawg-go `1b86b2ae0e493e7ea93f8c1a0f0cb6735b1551f1`** (tag `v3.1.20260814`,
-2026-08-13). Module `github.com/amnezia-vpn/amneziawg-go/v3`; `device/` LICENSE is the inherited
+Port source: **amneziawg-go `08fe3d33bbb116be09a6183d02609311b8b0c9e8`** (tag `v3.1.20261116`,
+2026-11-16). Module `github.com/amnezia-vpn/amneziawg-go/v3`; `device/` LICENSE is the inherited
 wireguard-go MIT (WireGuard LLC).
 
-At this revision the 3.x header-protection paths are cleanly **gated by the zero value of the HPK**,
-so the 2.0 behavior is the default when the key is never set:
+At this revision the 3.x header-protection paths are still **gated by the zero value of the HPK**, so
+the 2.0 behavior is the default when the key is never set:
 
 - `device/noise-protocol.go:647–656` — `HeaderProtectionCipher` returns `(nil, nil)` when
   `device.headerProtection.key.IsZero()`; only a non-zero key constructs the chacha20 header cipher.
-- `device/send.go:165–171` (handshake initiation; same pattern at `:222` response, `:250+` cookie,
-  `:638` transport field) — `cip, err := …HeaderProtectionCipher(…)`; the XOR is applied only under
+- `device/send.go:165–171` (handshake initiation; same pattern at `:222` response, `:270` cookie,
+  `:645` transport field) — `cip, err := …HeaderProtectionCipher(…)`; the XOR is applied only under
   `if cip != nil`.
-- `device/receive.go:144–166` — with HPK unset, `typeHash` stays zeroed (`:150–152`), so
-  `applyHash` is the identity and classification reduces to the pure S/H machinery:
-  `device.DeterminePacketTypeAndPadding` (`device/receive.go:604–658`) matches each message class by
-  exact `padding(S) + MessageSize` and `H` range containment.
-- `device/uapi.go:852–859` — the `S%d must be more then %d to use headerProtection` constraint is
+- `device/receive.go:150–157` — with HPK unset, `typeHash` stays zeroed, so `applyHash` is the
+  identity and classification reduces to the pure S/H machinery:
+  `device.DeterminePacketTypeAndPadding` (`device/receive.go:605–665`) matches each message class by
+  exact `padding(S) + MessageSize`, widened to `size > expectedSize` when random trailers are on.
+- `device/uapi.go:857–865` — the `S%d must be at least %d to use header protection` constraint is
   enforced only `if !d.headerProtectionKey.IsZero()` (`HeaderCipherNonceSize = 12`,
-  `device/noise-types.go:23`).
-- README.md:66 — *"If there is no value specified (for any param), AWG treats it as 0"*; the
-  `Header protection [AWG 3+]` README section documents HPK as the sole opt-in knob.
+  `HeaderCipherKeySize = 32`, `device/noise-types.go:22–23`).
+- README.md:66 — *"If there is no value specified (for any param), AWG treats it as 0"*.
 
-**Decision (fallback rule applied):** port HEAD `1b86b2a` and **stub HPK off at the UAPI boundary**
-(one small patch in `uapi.go`, rejecting `header_protection_key` — see §2.3) instead of surgically
-excising the gated branches from `send.go`/`receive.go`. Rationale: the branches are inert when the
-key is zero; excision would touch exactly the hunks that must stay verbatim for future re-applies.
-Recorded fallback if PoC stage 2 (§8) finds HEAD's 2.0 encoding incompatible with reference AWG 2.0
-peers: rebase the port onto **`v0.2.19`** = `1cc94272ca8e9e223a5fe76382f5880f09d3c12d`, the newest
-tag whose `device/` contains no HPK references (and the last to carry `magic-header.go`).
+**Decision:** carry the 3.x branches verbatim and **open the four wire-format knobs at the UAPI
+boundary** (§2.3) instead of excising them. Rationale: the branches are inert while the key is zero,
+and excision would touch exactly the hunks that must stay verbatim for future re-applies. The port
+base moved to `v3.1.20261116` because upstream changed these paths after the original port: the
+content-padding clamp moved from MTU space to the peer's `udpWindow`, the `disable_cookies` check
+moved from the sender to the receive-side under-load gate, and `v3.1.20261116` added correctness
+fixes (queued packet offsets shifted when S4 changes, `elem.packet == nil` skipped by the sender,
+junk ranges staged with a `jmin <= jmax` check).
 
 ### 2.3 Port plan (audit outcome)
 
-Per-file verdicts for porting amneziawg-go `device/` into `polyamide/device/`. "AWG Δ" and "nylon Δ"
-are line counts vs the common wireguard-go base `ecfc5a8d` (raw `git diff --no-index --stat` tables
-in Appendix A).
+Per-file verdicts for porting amneziawg-go `device/` into `polyamide/device/`, re-synced against the
+`v3.1.20261116` tree (raw `git diff --no-index --stat` tables in Appendix A).
 
-| File(s) | AWG Δ | nylon Δ | Verdict | Notes |
-|---|---|---|---|---|
-| `obf.go, obf_bytes.go, obf_data.go, obf_datasize.go, obf_datastring.go, obf_rand.go, obf_randchars.go, obf_randdigits.go, obf_timestamp.go` | +548 (new) | — | **port-verbatim** | 2.0 CPS engine; stdlib-only imports; no module-path churn |
-| `noise-types.go` | +108 | 0 | **port-verbatim** | `UintRange` (H ranges), `HeaderCipherKey` types (compile, stay unused while HPK is never set) |
-| `constants.go` | +1 | 0 | port-verbatim | `DefaultUdpWindow = 500` |
-| `cookie.go` | 3 | 0 | port-verbatim | `CreateReply` takes `msgType` (H3-selected cookie type) |
-| `noise-protocol.go` | 138 | 6 | **port-adapted** | AWG: `JunkPackets()` `:632–645`, `HeaderProtectionCipher` `:647–656`, header-type selection `:199/:375`; nylon Δ is module-path trivia |
-| `device.go` | 68 | 55 | **port-adapted** | both edit `Device` struct (nylon `:63..`, AWG params `:89–115`) and `NewDevice` (`:282..` vs `:285..`): merge param structs into nylon's struct |
-| `peer.go` | 15 | 168 | **port-adapted** | AWG: `Peer` struct fields, `NewPeer` `+2`; nylon reworked `NewPeer` `:97..` and `Stop` `:264..` for traffic control — hunks adjacent, merge by hand |
-| `send.go` | 239 | 241 | **port-adapted** (heaviest) | overlap: `SendHandshakeInitiation/Response` (nylon `:115../:205..`, AWG `:98../:152..` — I-packets `:139–147`, junk `:147`, S-padding+trailer `:149–176`), `RoutineSequentialSender` (nylon `:511..`, AWG `:507..`); AWG-only: `calculatePaddingSize` rewrite `:431..`, `randomTrailer` `:554/:565`, transport header pick `:606` |
-| `receive.go` | 162 | 126 | **port-adapted** | overlap: `RoutineHandshake` (nylon `:339..`, AWG `:276../:347../:383..`), `RoutineSequentialReceiver` (nylon `:461..`, AWG `:462../:503../:534..`); AWG-only: classification block `:132..`→`:139–166`, `DeterminePacketTypeAndPadding` `:598–658` |
-| `timers.go` | 151 | 13 | port-adapted, hunk-level | AWG Δ is mostly 3.x timings plumbing (`timings` struct, `:231..`) — **exclude** those hunks; keep AWG handshake/keepalive hooks required by 2.0 (region `:169..`); nylon Δ at `:191` sits inside it |
-| `uapi.go` | 439 | 67 | **port-adapted + stub-off patch** | overlap: `IpcGetOperation` (nylon `:104..`, AWG `:70..` + print-only-when-set `:143–155`), `handleDeviceLine` (nylon `:202..`, AWG knob parsing `:235..`→`+343–549`); AWG-only tail `ipcSetDevice` `:791–877` |
-| `sticky_linux.go`, `sticky_default.go`, `tun.go`, `pools.go`, `logger.go`, `mobilequirks.go`, `keypair.go`, tests | ≤4 each (module-path) | 34/—/16/16/4/6/2 | keep polyamide versions | no AWG content beyond import-path renames |
-| `status.go`, `traffic_control.go`, `traffic_manip.go`, `traffic_manip_test.go` | — | +519 (new) | keep polyamide versions | nylon-local: status, traffic shaping/manipulation |
+| File(s) | Verdict | Notes |
+| --- | --- | --- |
+| `obf.go`, `obf_bytes.go`, `obf_data.go`, `obf_datasize.go`, `obf_datastring.go`, `obf_rand.go`, `obf_randchars.go`, `obf_randdigits.go`, `obf_timestamp.go` | **port-verbatim**, except `obf.go` | CPS engine, stdlib-only imports; the `obf_*` builders are byte-identical to upstream; `obf.go` keeps nylon's `maxObfChainLen` per-component bound and shares upstream's `parseObfLen` negative-length guard |
+| `noise-types.go` | port-verbatim | `UintRange` (H and content-padding ranges), `HeaderCipherKey` (`HeaderCipherKeySize = 32`, `HeaderCipherNonceSize = 12`) — now consumed by the config path |
+| `constants.go` | port-verbatim | `DefaultUdpWindow = 500` |
+| `cookie.go` | port-verbatim | `CreateReply` takes `msgType` (H3-selected cookie type) |
+| `noise-protocol.go` | port-adapted | `JunkPackets()`, `HeaderProtectionCipher`, header-type selection; nylon Δ is module-path trivia |
+| `device.go` | port-adapted | both edit the `Device` struct and `NewDevice`: merge AWG params into nylon's struct; `ipackets` as atomic pointers is already present |
+| `peer.go` | port-adapted | AWG `Peer` fields and `NewPeer`; nylon's `NewPeer`/`Stop` traffic-control rework sits adjacent — merge by hand |
+| `send.go` | **port-adapted** (heaviest) | re-synced: `randomPaddingAddition` is a `*Peer` method clamped by the peer's `udpWindow` (`send.go:600–620`) and `randomTrailer` likewise; `RoutineSequentialSender` shifts queued packet offsets when S4 changes and skips `elem.packet == nil` |
+| `receive.go` | port-adapted | classification block and `DeterminePacketTypeAndPadding` (`receive.go:573..`, trailer-aware); the under-load cookie path is gated by `!disableCookies && device.IsUnderLoad()` (`receive.go:364–365`), and `SendHandshakeCookie` no longer carries the sender-side early return |
+| `timers.go` | port-adapted, hunk-level | the 3.x `timings` struct and range-aware timer helpers stay **excluded** (timer ranges are the later PR); audited against `v3.1.20261116`: nylon's `isPending` timer clears the flag under `modifyingLock` before `Unlock`, so the upstream lock-order invariant already holds |
+| `uapi.go` | **port-adapted + 3.x knob surface** | `IpcGetOperation` prints `header_protection_key` and `content_padding_addition` only when set, and always prints `random_trailers`/`disable_cookies`; `handleDeviceLine` parses the four 3.x wire-format knobs and rejects the five timers; `ipcSetDevice` stages junk ranges with a `jmin <= jmax` check and applies HPK at the end of the set operation behind the `S1..S4 >= 12` floor |
+| `sticky_linux.go`, `sticky_default.go`, `tun.go`, `pools.go`, `logger.go`, `mobilequirks.go`, `keypair.go`, tests | keep polyamide versions | no AWG content beyond import-path renames |
+| `status.go`, `traffic_control.go`, `traffic_manip.go`, `traffic_manip_test.go` | keep polyamide versions | nylon-local: status, traffic shaping/manipulation |
 
-**Stub-off patch (mandatory, small):** in `uapi.go` `handleDeviceLine`, reject the 3.x knobs —
-`header_protection_key`, `content_padding_addition`, `random_trailers`, `disable_cookies`,
-`rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`,
-`max_handshake_attempts` — with a clear error, so no external UAPI writer can activate a non-2.0
-wire format. nylon's own synthesis writes only `jc/jmin/jmax/s1–s4/h1–h4/i1–i5`.
+**3.x knob surface (deliberate, small):** in `uapi.go` `handleDeviceLine`, `header_protection_key` is
+parsed with `HeaderCipherKey.FromHex` (exactly 64 hex characters; 64 zeros clear it) and
+`content_padding_addition` as a `min-max`/`N` range; `random_trailers` and `disable_cookies` take
+`strconv.ParseBool`. The five timer knobs are rejected in the same switch with `UAPI knob %q is an
+unsupported AWG 3.x timer knob`. nylon's own synthesis writes `jc/jmin/jmax/s1–s4/h1–h4/i1–i5` plus
+the four 3.x lines on every apply, because the UAPI setter merges omitted keys into the current
+device state: a reload that switches 3.1 → 2.0 clears HPK with 64 zeros, content padding with `0-0`
+and both booleans with `false` (`core/nylon_wireguard.go`, `obfDeviceIPC`).
 
-**UAPI surface exposed by nylon after the port (2.0 set):** `jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4
-i1 i2 i3 i4 i5` plus the standard WireGuard knobs. Full knob inventory of amneziawg-go HEAD in
-Appendix A.3.
+**UAPI surface exposed by nylon:** `jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5
+header_protection_key content_padding_addition random_trailers disable_cookies` plus the standard
+WireGuard knobs. Full knob inventory of the port source in Appendix A.3.
 
 ### 2.4 Wire compatibility and version skew
 
 Mechanics (from the ported code, not documentation claims):
 
 - **S/H must agree between handshake endpoints.** The sender picks the 4-byte message type from its
-  H range (`noise-protocol.go:199/:375`, `send.go:250/:606`) and pads by its S value; the receiver
-  classifies with its own S/H (`receive.go:604–658`). Mismatch = packets classified as
-  `MessageUnknownType` and dropped.
+  H range and pads by its S value; the receiver classifies with its own S/H
+  (`DeterminePacketTypeAndPadding`). Mismatch = packets classified as `MessageUnknownType` and
+  dropped.
+- **The header-protection key must agree too.** With HPK set, both sides XOR the head of a handshake
+  packet with a chacha20 keystream salted by the crypto padding, so a node without the key (or with
+  a different one) reads a garbage type word and drops the packet. HPK additionally requires every
+  `S1–S4` to cover the 12-byte nonce, which nylon's config validation enforces.
+- **Random trailers must be enabled on both sides.** The sender appends a random number of bytes to
+  each packet (handshake trailers after the message; transport trailers as zeroes inside the
+  encrypted payload), and the receiver only accepts `size > expectedSize` when its own
+  `random_trailers` is on. Content padding addition is applied by the sender and clamped to the
+  peer's UDP window; upstream recommends setting it on both sides, and nylon's single central
+  profile does.
+- **Uniform `S1–S4` is mandatory with random trailers.** The classifier tests the message classes in
+  order — initiation, response, cookie, transport — and reads the type word at that class's padding
+  offset whenever `size == expectedSize || randomTrailers && size > expectedSize`. A packet larger
+  than `S1 + 148` has to survive three random-word range tests before it reaches its own class.
+  Measured on polyamide's own `DeterminePacketTypeAndPadding` (200,000 random packets per case,
+  2026-12-12): the `standard-1420` knobs (`s1=32 s2=28 s3=20 s4=16`) with trailers on classify 86.6%
+  of 1500-byte and 86.6% of 200-byte transport packets correctly — about 13% of bulk traffic is
+  dropped — while uniform `s1..s4=16` classifies 100%. Nylon's config validation therefore rejects
+  `random_trailers: true` with unequal S, one step stricter than amnezigo, which only warns
+  (`TRL001`).
 - **I/J are sender-local.** Junk and signature packets carry no state; the receiver ignores them
   (README: no need to specify on both sides).
 - **"Obfuscation off" is not vanilla WireGuard.** With every param unset, `PickOne()` over a zero
@@ -155,23 +188,26 @@ Mechanics (from the ported code, not documentation claims):
   byte-incompatible with vanilla WG. Interop with plain-WireGuard peers requires a
   **vanilla-compat profile**: `H1=1, H2=2, H3=3, H4=4` (single-value ranges), `S1–S4=0`, `Jc=0`,
   no I-packets.
-- **Rolling upgrade** therefore works like this: during a version-skew window the mesh genesis uses
-  the vanilla-compat profile (old plain-polyamide nodes interop with polyamide-awg nodes); once all
-  nodes run polyamide-awg, the profile is switched to the obfuscated one. The switch itself changes
-  S/H live (atomic loads per message), so in-flight handshakes can fail for one rekey window —
-  schedule it as a maintenance action, converging within a keepalive/rekey cycle. Mixed-profile
-  meshes (some pairs compat, some obfuscated) are not representable with device-level S/H; full-mesh
-  uniformity is assumed (§3 genesis distributes one shared S/H/J profile).
+- **Two-step rollout.** (1) Upgrade every node's binary with the unchanged 2.0 profile: the new
+  binary keeps the 2.0 wire format because the four 3.x keys are absent, and old plain-polyamide
+  nodes keep interoperating. (2) Switch the profile to 3.1. The switch changes S/H/HPK live (atomic
+  loads per message), so in-flight handshakes can fail for one rekey window — schedule it as a
+  maintenance action, converging within a keepalive/rekey cycle. Do not skip step 1: nodes at or
+  below `v0.9.0` silently ignore unknown `obf:` keys, so a 3.1 profile shipped to a mixed fleet
+  leaves 2.0 and 3.1 nodes unable to talk to each other. Mixed-profile meshes (some pairs on one
+  profile, some on another) are not representable with device-level S/H; full-mesh uniformity is
+  assumed (§3 genesis distributes one shared profile).
 - **Release acceptance criterion:** pcap-verified interop matrix {vanilla polyamide ↔ polyamide-awg
-  with compat profile; polyamide-awg ↔ polyamide-awg with obf profile; polyamide-awg ↔ reference
-  AWG 2.0 peer} — exercised in PoC stages 1–2 (§8). Reference peer lineage: the `1b86b2a` tree
-  (published as `amneziaawg-go/v3 v3.1.20260814`, MIT); release `v0.2.19` predates the
+  with compat profile; polyamide-awg ↔ polyamide-awg with a 3.1 profile; polyamide-awg ↔ reference
+  AWG 3.1 peer} — exercised in PoC stages 1–2 (§8) and, after this round, in the in-process harness.
+  Reference peer lineage: the `v3.1.20261116` tree (MIT); release `v0.2.19` predates the
   ranged-type/padding wire format and does **not** interoperate (lab leg 3, §8 outcome).
   Compatibility is regression-guarded automatically: (a) golden classification vectors in
-  `polyamide/device/obf_golden_test.go` (46 upstream-derived expectations, always-on), and (b) an
+  `polyamide/device/obf_golden_test.go` (76 vectors across 7 profiles — the 46 unchanged 2.0 vectors
+  plus 30 AWG 3.1 vectors with HPK, content padding and uniform-S trailers, always-on), and (b) an
   in-process harness `interop/awgref/` (`go test -tags awg_ref_interop ./interop/awgref/`) that
-  handshakes and exchanges data against stock amneziaawg-go pinned in go.mod — retarget the module
-  version + knob lines for the AWG 3.0 round.
+  handshakes and exchanges data against stock amneziawg-go pinned in go.mod — one leg carries the
+  2.0 knob lines, a second leg carries the four 3.1 knobs in both directions.
 
 ### 2.5 Mandatory small patches
 
@@ -208,14 +244,21 @@ Mechanics (from the ported code, not documentation claims):
 
 amnezigo is consumed **as a library** by the genesis tooling:
 
-- `GetPreset(name)` (`presets.go:184`) — presets: `standard-1420`, `home-balanced`,
+- `GetPreset(name)` (`presets.go:224`) — presets: `standard-1420`, `home-balanced`,
   `lan-conservative`, `low-overhead`, `mobile-aggressive`, `stealth-paranoid`, `test-minimal`.
+  `standard-1420` keeps its S/J/H values and MTU and gained `ContentPadding 2-8`,
+  `RandomTrailers: true` and `DisableCookies: true`; four presets changed S values, so only
+  `standard-1420` reproduces its previous output.
 - Protocol templates (`protocols.go:9–14`): `quic`, `dns`, `dtls`, `stun`, `sip`, `rtp` (+ `random`
   default) — drive per-peer CPS generation.
 - CPS builder and validators: `cps.go` (`buildAndValidateCPS`, `maxISize` formula),
-  `validation.go` — `ValidatePacketSizes` (`:77`; S-pair, I-vs-padded and junk-range collision
-  classes), `ValidateHeaderRange` (`:192`), `ValidateServerConfig` (`:207`, severity-coded
-  findings). Genesis output = shared S/H/J profile + per-peer I1–I5 CPS + validation verdict;
+  `validation.go` — `ValidatePacketSizes` (`:78`; S-pair, I-vs-padded and junk-range collision
+  classes), `ValidateHeaderRange` (`:193`), `ValidateServerConfig` (`:208`, severity-coded
+  findings: errors fail a `nylon-genesis` run, warnings print to stderr).
+- 3.x generators: `GenerateHeaderProtectionKey()` (`keys.go:70`, returns standard base64 of 32
+  bytes) and `GenerateUniformSPrefixes(minS)` (`generator.go:76`); the 3.x preset knobs surface as
+  `Preset.ContentPadding`, `Preset.RandomTrailers` and `Preset.DisableCookies`.
+- Genesis output = shared S/H/J profile, the 3.x knobs, per-peer I1–I5 CPS and a validation verdict;
   per-peer I1–I5 travel inside the member record (§3).
 
 ### 2.7 License posture
@@ -658,14 +701,14 @@ their only control. Stated explicitly: L4/L7 policy exists only where Cilium run
    survival across link failure/recovery.
 2. **polyamide-awg** — pcap: handshake indistinguishable from the mimicked protocol (target from
    `Obf.Protocol` template); interop matrix of §2.4 (compat profile vs vanilla; obf profile
-   node-to-node; reference AWG 2.0 peer); re-benchmark throughput (R1 perf gate).
+   node-to-node; reference AWG 3.1 peer); re-benchmark throughput (R1 perf gate).
    **Stage-2 outcome (2026-08-24, fork/awg @ 63c4349, test stand legs 1–3 + iperf3):** leg1
    vanilla(c3f872d)↔compat — plain WG types 1/2/4 on the wire (pcap: 2×init, 1×resp, 68×transport
    at offset 0), 5/5 ping; leg2 obf↔obf (quic profile) — 0 vanilla type words in 45 payloads,
-   5/5 ping; leg3 obf↔amneziawg-go handshake+data OK against `1b86b2a` (keepalives both ways,
-   4/4 injected ICMP arrive on nylon tun) — but **not** against `v0.2.19`: its wire format predates
-   the ranged-type/padding machinery (verdict row §2.3: reference is the 1b86b2a lineage, not
-   v0.2.19); note a bare AWG peer can never complete nylon-protocol pings (nylon wraps all data in
+   5/5 ping; leg3 obf↔amneziawg-go handshake+data OK against that round's reference tree (keepalives
+   both ways, 4/4 injected ICMP arrive on nylon tun) — but **not** against `v0.2.19`: its wire format
+   predates the ranged-type/padding machinery (verdict row §2.3: the reference is the ranged-type
+   lineage, not v0.2.19); note a bare AWG peer can never complete nylon-protocol pings (nylon wraps all data in
    poly bundles) — raw-ICMP injection is the correct probe. iperf3 A/B same nodes/link: vanilla
    433/429 Mbit/s fwd, 224/222 rev; obf 418/415 fwd, 226/223 rev (≤4% cost).
 3. **k3s + Cilium native + `prefixes.d` JSON** — break the direct link between two nodes: verify
@@ -730,14 +773,13 @@ their only control. Stated explicitly: L4/L7 policy exists only where Cilium run
 ### A.1 Revisions
 
 | Repo | Commit | Notes |
-|---|---|---|
-| nylon (this fork) | `c3f872d98aad9d474927c108c74a94de571f4bfc` | `v0.4.5-4-gc3f872d`, branch `fork/design` |
+| --- | --- | --- |
+| nylon (this fork) | `c3f872d98aad9d474927c108c74a94de571f4bfc` | `v0.4.5-4-gc3f872d`, branch `fork/design`; round 3 tracks `main` @ `9609706` |
 | polyamide base (wireguard-go) | `ecfc5a8d54462e18e13c72173e2623d16d8e25a0` | vendored via merges `9a360bb`/`2a93dbf`; module `github.com/encodeous/nylon/polyamide` |
-| amneziawg-go (port source) | `1b86b2ae0e493e7ea93f8c1a0f0cb6735b1551f1` | tag `v3.1.20260814`, 2026-08-13; module `github.com/amnezia-vpn/amneziawg-go/v3`; device/ MIT |
-| amneziawg-go fallback | `1cc94272ca8e9e223a5fe76382f5880f09d3c12d` | tag `v0.2.19` — newest tag with zero HPK references in `device/` (last with `magic-header.go`) |
-| amnezigo | `github.com/Arsolitt/amnezigo` @ `v0.3.0` (GPL-3.0) | oracle; `cps.go`, `presets.go`, `protocols.go`, `validation.go` |
+| amneziawg-go (port source) | `08fe3d33bbb116be09a6183d02609311b8b0c9e8` | tag `v3.1.20261116`, 2026-11-16; module `github.com/amnezia-vpn/amneziawg-go/v3`; device/ MIT |
+| amnezigo | `github.com/Arsolitt/amnezigo` @ `v1.0.0` (GPL-3.0) | oracle; `cps.go`, `generator.go`, `keys.go`, `presets.go`, `protocols.go`, `validation.go` |
 
-### A.2 HPK gating (amneziawg-go `1b86b2a`, quotes verbatim)
+### A.2 HPK gating (amneziawg-go `v3.1.20261116`, quotes verbatim)
 
 `device/noise-protocol.go:647–656`:
 
@@ -754,7 +796,7 @@ func (device *Device) HeaderProtectionCipher(salt []byte) (*chacha20.Cipher, err
 }
 ```
 
-`device/send.go:165–171` (handshake initiation; same gate at `:222`, `:275`, `:638`):
+`device/send.go:165–171` (handshake initiation; same gate at `:222`, `:270`, `:645`):
 
 ```go
 	cip, err := peer.device.HeaderProtectionCipher(crypt[:HeaderCipherNonceSize])
@@ -779,168 +821,183 @@ func (device *Device) HeaderProtectionCipher(salt []byte) (*chacha20.Cipher, err
 		msgSize, msgType, padding := device.DeterminePacketTypeAndPadding(packet, typeHash)
 ```
 
-`device/uapi.go:852–859`:
+`device/uapi.go:857–865`:
 
 ```go
 	if !d.headerProtectionKey.IsZero() {
 		paddings := []uint32{d.paddings.init, d.paddings.response, d.paddings.cookie, d.paddings.transport}
 		for i, padding := range paddings {
 			if padding < HeaderCipherNonceSize {
-				return fmt.Errorf("S%d must be more then %d to use headerProtection", i, HeaderCipherNonceSize)
+				return fmt.Errorf("S%d must be at least %d to use header protection, got %d", i+1, HeaderCipherNonceSize, padding)
 			}
 		}
 	}
 ```
 
 `README.md:66`: `> If there is no value specified (for any param), AWG treats it as 0`
-(`HeaderCipherNonceSize = 12`, `device/noise-types.go:23`).
+(`HeaderCipherNonceSize = 12`, `HeaderCipherKeySize = 32`, `device/noise-types.go:22–23`).
 
-### A.3 Knob classification (amneziawg-go HEAD UAPI inventory)
+### A.3 Knob classification (amneziawg-go `v3.1.20261116` UAPI inventory)
 
 - **2.0 set (ported, exposed):** `jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5`
-- **3.x-only set (stubbed off in the fork):** `header_protection_key`
-  `content_padding_addition` `random_trailers` `disable_cookies` `rekey_after_time`
-  `rekey_timeout` `reject_after_time` `keepalive_timeout` `max_handshake_attempts`
+- **3.x wire-format set (ported, exposed):** `header_protection_key`
+  `content_padding_addition` `random_trailers` `disable_cookies`
+- **3.x timer set (rejected in `handleDeviceLine`):** `rekey_after_time` `rekey_timeout`
+  `reject_after_time` `keepalive_timeout` `max_handshake_attempts`
 
 ### A.4 `git diff --no-index --stat` — wireguard-go → amneziawg-go (`device/`)
 
-Base `ecfc5a8d` (polyamide's exact base) vs port source `1b86b2a`; 29 files, +1706/−241:
+Base `ecfc5a8d` (polyamide's exact base) vs port source `v3.1.20261116`; 30 files, +1792/−243:
 
 ```text
  device/bind_test.go              |   2 +-
  device/constants.go              |   1 +
  device/cookie.go                 |   3 +-
  device/cookie_test.go            |   2 +-
- device/device.go                 |  68 +++-
- device/device_test.go            | 151 +++++--
+ device/device.go                 |  68 ++++-
+ device/device_test.go            | 197 +++++++++++--
  device/keypair.go                |   2 +-
- device/noise-protocol.go         | 138 ++-----
- device/noise-types.go            | 108 +++++
+ device/noise-protocol.go         | 138 ++-------
+ device/noise-types.go            | 108 +++++++
  device/noise_test.go             |   4 +-
- device/obf.go                    | 143 +++++++
+ device/obf.go                    | 155 ++++++++++
  device/obf_bytes.go              |  47 +++
  device/obf_data.go               |  25 ++
- device/obf_datasize.go           |  38 ++
+ device/obf_datasize.go           |  36 +++
  device/obf_datastring.go         |  29 ++
- device/obf_rand.go               |  39 ++
- device/obf_randchars.go          |  48 +++
- device/obf_randdigits.go         |  48 +++
+ device/obf_rand.go               |  38 +++
+ device/obf_randchars.go          |  47 +++
+ device/obf_randdigits.go         |  47 +++
  device/obf_timestamp.go          |  31 ++
  device/peer.go                   |  15 +-
+ device/pools_test.go             |   2 +-
  device/queueconstants_android.go |   2 +-
  device/queueconstants_default.go |   2 +-
- device/receive.go                | 162 +++++-
- device/send.go                   | 239 +++++++++--
+ device/receive.go                | 165 +++++++++--
+ device/send.go                   | 250 ++++++++++++++--
  device/sticky_default.go         |   4 +-
  device/sticky_linux.go           |   4 +-
- device/timers.go                 | 151 +++++--
+ device/timers.go                 | 151 ++++++++--
  device/tun.go                    |   2 +-
- device/uapi.go                   | 439 ++++++++++++++++++++-
- 29 files changed, 1706 insertions(+), 241 deletions(-)
+ device/uapi.go                   | 458 +++++++++++++++++++++++++++++-
+ 30 files changed, 1792 insertions(+), 243 deletions(-)
 ```
 
 ### A.5 `git diff --no-index --stat` — polyamide ↔ amneziawg-go (`device/`)
 
-Fork collision surface; 30 files, +795/−2446 against amneziawg-go
-`1b86b2ae0e493e7ea93f8c1a0f0cb6735b1551f1` (tag `v3.1.20260814`, the §2.2 port source). The first
-path is `polyamide/device`, so `−` = lines only polyamide has and `+` = lines only upstream has;
-`→ /dev/null` = file present in polyamide but absent upstream — all nylon-only now that the tree
-carries the port:
+Fork collision surface; 36 files, +786/−3769 against amneziawg-go `v3.1.20261116` (the §2.2 port
+source). The first path is `polyamide/device`, so `−` = lines only polyamide has and `+` = lines only
+upstream has; `→ /dev/null` = file present in polyamide but absent upstream — all nylon-only now that
+the tree carries the port:
 
 ```text
- device/bind_test.go              |   2 +-
- device/datapath_perf_test.go     | 748 --------------------- (nylon-only)
- device/device.go                 | 119 +---
- device/device_test.go            | 151 ++++-
- device/endpoint_test.go          |   4 -
- device/keypair.go                |   2 +-
- device/logger.go                 |   4 +-
- device/mobilequirks.go           |   6 +-
- device/noise-protocol.go         |   6 +-
- device/noise_test.go             |   4 +-
- device/obf_golden_test.go        | 137 ----                  (nylon-only)
- device/obf_test.go               | 158 -----                 (nylon-only)
- device/peer.go                   | 206 ++----
- device/pools.go                  |  16 -
- device/queueconstants_android.go |   3 +-
- device/queueconstants_default.go |   3 +-
- device/queueconstants_ios.go     |   1 -
- device/queueconstants_windows.go |   1 -
- device/receive.go                | 158 +++--
- device/send.go                   | 337 ++++------
- device/status.go                 |  47 --                    (nylon-only)
- device/sticky_default.go         |   4 +-
- device/sticky_linux.go           |  34 +-
- device/timers.go                 | 150 ++++-
- device/traffic_control.go        | 210 ------                (nylon-only)
- device/traffic_manip.go          | 219 ------                (nylon-only)
- device/traffic_manip_test.go     |  41 --                    (nylon-only)
- device/tun.go                    |  16 +-
- device/tunwrite.go               | 175 -----                 (nylon-only)
- device/uapi.go                   | 279 ++++++--
+ device/bind_test.go                  |   2 +-
+ device/datapath_perf_test.go         | 748 ------------------------- (nylon-only)
+ device/device.go                     | 119 ++--
+ device/device_test.go                | 197 ++++++-
+ device/endpoint_test.go              |   4 -
+ device/keypair.go                    |   2 +-
+ device/logger.go                     |   4 +-
+ device/mobilequirks.go               |   6 +-
+ device/noise-protocol.go             |   6 +-
+ device/noise_test.go                 |   4 +-
+ device/obf.go                        |  30 +-
+ device/obf_golden_test.go            | 195 ------- (nylon-only)
+ device/obf_test.go                   | 320 ----------- (nylon-only)
+ device/peer.go                       | 206 ++-----
+ device/pools.go                      |  16 -
+ device/pools_test.go                 |   4 +-
+ device/queueconstants_android.go     |   5 +-
+ device/queueconstants_default.go     |  15 +-
+ device/queueconstants_ios.go         |   1 -
+ device/queueconstants_windows.go    |   7 +-
+ device/receive.go                    | 158 +++---
+ device/send.go                       | 383 +++++--------
+ device/send_test.go                  | 163 ------ (nylon-only)
+ device/status.go                     |  47 -- (nylon-only)
+ device/sticky_default.go             |   4 +-
+ device/sticky_linux.go               |  34 +-
+ device/timers.go                     | 150 +++++-
+ device/traffic_control.go            | 231 -------- (nylon-only)
+ device/traffic_control_test.go       |  80 --- (nylon-only)
+ device/traffic_manip.go              | 219 -------- (nylon-only)
+ device/traffic_manip_test.go         |  41 -- (nylon-only)
+ device/tun.go                        |  16 +-
+ device/tunwrite.go                   | 293 ---------- (nylon-only)
+ device/tunwrite_test.go              | 563 ------------------- (nylon-only)
+ device/uapi.go                       | 205 ++++---
+ device/uapi_test.go                  |  77 --- (nylon-only)
+ 36 files changed, 786 insertions(+), 3769 deletions(-)
 ```
 
-The ported `obf*` family no longer shows up here (polyamide and amneziawg-go agree on it byte for
-byte); the surviving rows are the nylon traffic-control/datapath modification set (`send.go`,
+The only surviving `obf.go` row is nylon's extra chain bound; the `obf_*` builders are byte-identical
+to upstream. The other rows are the nylon traffic-control/datapath modification set (`send.go`,
 `uapi.go`, `peer.go`, `receive.go`, `device.go`) plus small per-file drift (module-path renames and
-the like). Recompute: `git diff --no-index --stat polyamide/device <amneziawg-go v3.1.20260814>/device`.
+the like). Recompute:
+`git diff --no-index --stat polyamide/device <amneziawg-go v3.1.20261116>/device`.
 
 ### A.6 polyamide vs its base `ecfc5a8d` — full fork delta
 
-43 files, +466/−3582 against wireguard-go `ecfc5a8d54462e18e13c72173e2623d16d8e25a0`. The first
+48 files, +476/−5008 against wireguard-go `ecfc5a8d54462e18e13c72173e2623d16d8e25a0`. The first
 path is `polyamide/device`, so `−` = lines only polyamide has (nylon-local/ported code) and `+` =
 lines only upstream has; `→ /dev/null` = file present in polyamide but absent at the base rev — the
 ported `obf*` family plus the nylon-only files:
 
 ```text
- device/bind_test.go              |   2 +-
- device/constants.go              |   1 -
- device/cookie.go                 |   3 +-
- device/cookie_test.go            |   2 +-
- device/datapath_perf_test.go     | 748 --------------------- (fork-only)
- device/device.go                 | 147 +---
- device/device_test.go            |   8 +-
- device/endpoint_test.go          |   4 -
- device/keypair.go                |   2 +-
- device/logger.go                 |   4 +-
- device/mobilequirks.go           |   6 +-
- device/noise-protocol.go         | 142 ++--
- device/noise-types.go            | 108 ---
- device/noise_test.go             |   4 +-
- device/obf.go                    | 143 ----                  (fork-only)
- device/obf_bytes.go              |  47 --                    (fork-only)
- device/obf_data.go               |  25 -                     (fork-only)
- device/obf_datasize.go           |  38 --                    (fork-only)
- device/obf_datastring.go         |  29 -                     (fork-only)
- device/obf_golden_test.go        | 137 ----                  (fork-only)
- device/obf_rand.go               |  39 --                    (fork-only)
- device/obf_randchars.go          |  48 --                    (fork-only)
- device/obf_randdigits.go         |  48 --                    (fork-only)
- device/obf_test.go               | 158 -----                 (fork-only)
- device/obf_timestamp.go          |  31 -                     (fork-only)
- device/peer.go                   | 205 ++----
- device/pools.go                  |  16 -
- device/queueconstants_android.go |   3 +-
- device/queueconstants_default.go |   3 +-
- device/queueconstants_ios.go     |   1 -
- device/queueconstants_windows.go |   1 -
- device/receive.go                | 254 +++----
- device/send.go                   | 536 ++++-----------
- device/status.go                 |  47 --                    (fork-only)
- device/sticky_default.go         |   4 +-
- device/sticky_linux.go           |  34 +-
- device/timers.go                 |  19 +-
- device/traffic_control.go        | 210 ------                (fork-only)
- device/traffic_manip.go          | 219 ------                (fork-only)
- device/traffic_manip_test.go     |  41 --                    (fork-only)
- device/tun.go                    |  16 +-
- device/tunwrite.go               | 175 -----                 (fork-only)
- device/uapi.go                   | 340 +---------
+ device/bind_test.go                  |   2 +-
+ device/constants.go                  |   1 -
+ device/cookie.go                     |   3 +-
+ device/cookie_test.go                |   2 +-
+ device/datapath_perf_test.go         | 748 ------------------------- (fork-only)
+ device/device.go                     | 147 +----
+ device/device_test.go                |   8 +-
+ device/endpoint_test.go              |   4 -
+ device/keypair.go                    |   2 +-
+ device/logger.go                     |   4 +-
+ device/mobilequirks.go               |   6 +-
+ device/noise-protocol.go             | 142 +++--
+ device/noise-types.go                | 108 ----
+ device/noise_test.go                 |   4 +-
+ device/obf.go                        | 181 ------- (fork-only)
+ device/obf_bytes.go                  |  47 -- (fork-only)
+ device/obf_data.go                   |  25 - (fork-only)
+ device/obf_datasize.go               |  36 -- (fork-only)
+ device/obf_datastring.go             |  29 - (fork-only)
+ device/obf_golden_test.go            | 195 ------- (fork-only)
+ device/obf_rand.go                   |  38 -- (fork-only)
+ device/obf_randchars.go              |  47 -- (fork-only)
+ device/obf_randdigits.go             |  47 -- (fork-only)
+ device/obf_test.go                   | 320 ----------- (fork-only)
+ device/obf_timestamp.go              |  31 -- (fork-only)
+ device/peer.go                       | 205 ++-----
+ device/pools.go                      |  16 -
+ device/pools_test.go                 |   4 +-
+ device/queueconstants_android.go     |   5 +-
+ device/queueconstants_default.go     |  15 +-
+ device/queueconstants_ios.go         |   1 -
+ device/queueconstants_windows.go     |   7 +-
+ device/receive.go                    | 257 +++------
+ device/send.go                       | 575 +++++---------------
+ device/send_test.go                  | 163 ------ (fork-only)
+ device/status.go                     |  47 -- (fork-only)
+ device/sticky_default.go             |   4 +-
+ device/sticky_linux.go               |  34 +-
+ device/timers.go                     |  19 +-
+ device/traffic_control.go            | 231 -------- (fork-only)
+ device/traffic_control_test.go       |  80 --- (fork-only)
+ device/traffic_manip.go              | 219 -------- (fork-only)
+ device/traffic_manip_test.go         |  41 -- (fork-only)
+ device/tun.go                        |  16 +-
+ device/tunwrite.go                   | 293 ---------- (fork-only)
+ device/tunwrite_test.go              | 563 ------------------- (fork-only)
+ device/uapi.go                       | 435 ++-------------
+ device/uapi_test.go                  |  77 --- (fork-only)
+ 48 files changed, 476 insertions(+), 5008 deletions(-)
 ```
 
-No new UAPI case-keys were added by nylon itself: the fork's knob set matches the A.4 port source
-exactly (the 3.x-only keys are rejected in `handleDeviceLine`). Recompute:
-`git diff --no-index --stat polyamide/device <wireguard-go-at-ecfc5a8d>/device`.
+No new UAPI case-keys were added by nylon itself: the fork's knob set matches the port source exactly,
+with the four 3.x wire-format knobs accepted and the five timer knobs rejected in `handleDeviceLine`.
+Recompute: `git diff --no-index --stat polyamide/device <wireguard-go-at-ecfc5a8d>/device`.
 
 ---
 
