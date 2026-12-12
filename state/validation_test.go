@@ -389,6 +389,42 @@ func TestNodeConfigValidator_MTU(t *testing.T) {
 	}
 }
 
+func TestNodeConfigValidator_UnderlayMTU(t *testing.T) {
+	key := GenerateKey()
+	central := func(s4, underlayMTU uint32) *CentralCfg {
+		return &CentralCfg{
+			Obf: &ObfProfile{S4: s4, UnderlayMTU: underlayMTU},
+			Routers: []RouterCfg{{
+				NodeCfg: NodeCfg{Id: "router", PubKey: key.Pubkey()},
+			}},
+		}
+	}
+	mtu := func(v uint16) *uint16 { return &v }
+	tests := []struct {
+		name    string
+		mtu     *uint16
+		central *CentralCfg
+		wantErr string
+	}{
+		{name: "undeclared key with s4 27", central: central(27, 0)},
+		{name: "default mtu with s4 27", central: central(27, 1500), wantErr: "obf.underlay_mtu"},
+		{name: "default mtu with s4 16", central: central(16, 1500)},
+		{name: "1280-byte mtu with s4 27", mtu: mtu(1280), central: central(27, 1500)},
+		{name: "1400-byte underlay with s4 12", central: central(12, 1400), wantErr: "obf.underlay_mtu"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &LocalCfg{Id: "router", Port: 5, Key: key, MTU: tt.mtu}
+			err := NodeConfigValidator(tt.central, cfg)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestCentralConfigValidator_ObfAWG31(t *testing.T) {
 	cfg := &CentralCfg{
 		Obf: &ObfProfile{

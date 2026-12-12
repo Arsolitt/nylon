@@ -411,6 +411,28 @@ func TestObfProfileValidateAWG31(t *testing.T) {
 		p.RandomTrailers = true
 		assert.ErrorContains(t, p.Validate(), "random_trailers")
 	})
+	t.Run("underlay mtu is accepted at its bounds", func(t *testing.T) {
+		for _, underlayMTU := range []uint32{1280, 1500, 65535} {
+			p := goldenObfProfile()
+			p.UnderlayMTU = underlayMTU
+			assert.NoError(t, p.Validate())
+		}
+	})
+	t.Run("unset underlay mtu is accepted", func(t *testing.T) {
+		p := goldenObfProfile()
+		assert.Equal(t, uint32(0), p.UnderlayMTU)
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("underlay mtu below the ipv4 minimum", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.UnderlayMTU = 1279
+		assert.ErrorContains(t, p.Validate(), "underlay_mtu must be 0 or between 1280 and 65535")
+	})
+	t.Run("underlay mtu above uint16 max", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.UnderlayMTU = 65536
+		assert.ErrorContains(t, p.Validate(), "underlay_mtu must be 0 or between 1280 and 65535")
+	})
 }
 
 func TestObfProfileYAML(t *testing.T) {

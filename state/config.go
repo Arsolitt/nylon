@@ -25,6 +25,12 @@ const (
 	// s1..s4 budget below both derive from it.
 	nylonTransportOverhead = device.MessageTransportOffsetContent + device.PolyHeaderSize
 
+	// TransportWireOverhead is what a full-size transport packet spends beyond
+	// the node MTU and s4: 32 bytes of WireGuard transport header and tag, 3
+	// nylon header, 20 outer IPv4, 8 UDP. A full-size packet is the node MTU
+	// plus s4 plus this.
+	TransportWireOverhead = int(device.MessageTransportSize) + device.PolyHeaderSize + 20 + 8
+
 	// The device allocates Jc junk datagrams of Jmin..Jmax bytes before every
 	// handshake leaves (JunkPackets), so unbounded values turn one handshake
 	// into an allocation burst. nylon-genesis emits Jc <= 10 (amnezigo draws
@@ -82,6 +88,7 @@ type ObfProfile struct {
 	ContentPaddingAddition ObfRange16 `yaml:"content_padding_addition,omitempty"`
 	RandomTrailers         bool       `yaml:"random_trailers,omitempty"`
 	DisableCookies         bool       `yaml:"disable_cookies,omitempty"`
+	UnderlayMTU            uint32     `yaml:"underlay_mtu,omitempty"`
 }
 
 // Validate performs structural load-time checks. Deep parameter validation
@@ -98,6 +105,9 @@ func (p *ObfProfile) Validate() error {
 	}
 	if p.Jmax > maxObfJunkSize {
 		return fmt.Errorf("jmax (%d) must not exceed %d (device junk datagram size)", p.Jmax, maxObfJunkSize)
+	}
+	if p.UnderlayMTU != 0 && (p.UnderlayMTU < 1280 || p.UnderlayMTU > 65535) {
+		return fmt.Errorf("underlay_mtu must be 0 or between 1280 and 65535, got %d", p.UnderlayMTU)
 	}
 	maxS := maxObfSPrefix()
 	for i, s := range [4]uint32{p.S1, p.S2, p.S3, p.S4} {

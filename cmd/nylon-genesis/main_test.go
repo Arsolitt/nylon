@@ -709,7 +709,7 @@ func TestGenerateAWG31KeepsPresetTransportFootprint(t *testing.T) {
 				if s[3] > uint32(preset.S4) {
 					t.Fatalf("s4 = %d, want at most the preset's %d", s[3], preset.S4)
 				}
-				if total := preset.MTU + int(profile.S4) + transportFramingOverhead; total > 1500 {
+				if total := preset.MTU + int(profile.S4) + state.TransportWireOverhead; total > 1500 {
 					t.Fatalf("full-size transport packet = %d bytes, more than the 1500-byte underlay", total)
 				}
 			}

@@ -338,30 +338,24 @@ func validateMTUBudget(mtu, s1 int) error {
 	return nil
 }
 
-// transportFramingOverhead is what a full-size transport packet spends beyond
-// the node MTU and s4: 32 bytes of WireGuard transport header and tag, 3 nylon
-// header, 20 outer IPv4, 8 UDP. Content padding and random trailers only
-// extend short packets, so they never add to a full-size packet.
-const transportFramingOverhead = 63
-
 // transportBudget is the room the underlay leaves for a full-size transport
-// packet: the node MTU and s4 share it with transportFramingOverhead.
+// packet: the node MTU and s4 share it with state.TransportWireOverhead.
 type transportBudget struct {
 	mtu, underlayMTU int
 }
 
 // maxS4 is the largest s4 whose full-size transport packet still fits.
 func (b transportBudget) maxS4() int {
-	return b.underlayMTU - transportFramingOverhead - b.mtu
+	return b.underlayMTU - state.TransportWireOverhead - b.mtu
 }
 
 // validate rejects an s4 whose full-size transport packet would not fit the
 // underlay, which drops it as too long.
 func (b transportBudget) validate(s4 int) error {
-	total := b.mtu + s4 + transportFramingOverhead
+	total := b.mtu + s4 + state.TransportWireOverhead
 	if total > b.underlayMTU {
 		return fmt.Errorf("--mtu %d + s4 %d + %d bytes of framing is %d bytes, more than the %d-byte underlay (--underlay-mtu): full-size packets would be dropped as too long",
-			b.mtu, s4, transportFramingOverhead, total, b.underlayMTU)
+			b.mtu, s4, state.TransportWireOverhead, total, b.underlayMTU)
 	}
 	return nil
 }
@@ -485,7 +479,7 @@ func withAWGVersion(base amnezigo.ServerObfuscationConfig, preset amnezigo.Prese
 	hi := min(max(base.S4, headerProtectionMinS), budget.maxS4())
 	if hi < headerProtectionMinS {
 		return amnezigo.ServerObfuscationConfig{}, fmt.Errorf("no s4 fits: header protection needs at least %d and --mtu %d leaves %d of a %d-byte underlay after %d bytes of framing; lower --mtu or raise --underlay-mtu",
-			headerProtectionMinS, budget.mtu, budget.maxS4(), budget.underlayMTU, transportFramingOverhead)
+			headerProtectionMinS, budget.mtu, budget.maxS4(), budget.underlayMTU, state.TransportWireOverhead)
 	}
 
 	var s amnezigo.SPrefixes

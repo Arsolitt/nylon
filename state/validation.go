@@ -83,6 +83,13 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 	if mtu < 576 || mtu > maxMTU {
 		return fmt.Errorf("mtu must be between 576 and %d, got %d", maxMTU, mtu)
 	}
+	if central != nil && central.Obf != nil && central.Obf.UnderlayMTU != 0 {
+		total := mtu + int64(central.Obf.S4) + int64(TransportWireOverhead)
+		if total > int64(central.Obf.UnderlayMTU) {
+			return fmt.Errorf("mtu %d + s4 %d + %d bytes of framing is %d bytes, more than the %d-byte underlay (obf.underlay_mtu): full-size packets would be dropped as too long",
+				mtu, central.Obf.S4, TransportWireOverhead, total, central.Obf.UnderlayMTU)
+		}
+	}
 	if err := validateTunablesOverrides(node.Tunables); err != nil {
 		return err
 	}

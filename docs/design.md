@@ -266,7 +266,9 @@ amnezigo is consumed **as a library** by the genesis tooling:
   bytes) and `GenerateUniformSPrefixes(minS)` (`generator.go:76`), whose draw is unbounded, so
   `nylon-genesis` draws the uniform S itself, in `[12, min(s4, transport budget)]`, and checks every
   generated profile against `mtu + s4 + 63 <= underlay MTU`; the 3.x preset knobs surface as
-  `Preset.ContentPadding`, `Preset.RandomTrailers` and `Preset.DisableCookies`.
+  `Preset.ContentPadding`, `Preset.RandomTrailers` and `Preset.DisableCookies`; a mesh can declare
+  that MTU as `obf.underlay_mtu`, and `NodeConfigValidator` then applies the same budget to each
+  node's `mtu`.
 - Genesis output = shared S/H/J profile, the 3.x knobs, per-peer I1–I5 CPS and a validation verdict;
   per-peer I1–I5 travel inside the member record (§3).
 
