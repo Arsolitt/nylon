@@ -19,6 +19,7 @@ import (
 	"github.com/encodeous/nylon/internal/promtext"
 	"github.com/encodeous/nylon/log"
 	"github.com/encodeous/nylon/perf"
+	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/encodeous/nylon/protocol"
 	"github.com/encodeous/nylon/state"
 )
@@ -171,8 +172,12 @@ func (n *Nylon) handleMetrics(logger *slog.Logger, w http.ResponseWriter, r *htt
 		http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	var sendErrors device.SendErrors
+	if n.Device != nil {
+		sendErrors = n.Device.SendErrors()
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	writePrometheusMetrics(w, status)
+	writePrometheusMetrics(w, status, sendErrors)
 	perfMetrics := promtext.New(w)
 	for _, sample := range perf.Snapshot() {
 		perfMetrics.Metric(sample.Name, sample.Help, sample.Type, sample.Labels, sample.Value)
@@ -223,7 +228,7 @@ func (n *Nylon) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(groups)
 }
 
-func writePrometheusMetrics(w io.Writer, status *protocol.StatusResponse) {
+func writePrometheusMetrics(w io.Writer, status *protocol.StatusResponse, sendErrors device.SendErrors) {
 	metrics := promtext.New(w)
 	node := status.GetNode()
 	stats := node.GetStats()
@@ -235,6 +240,9 @@ func writePrometheusMetrics(w io.Writer, status *protocol.StatusResponse) {
 	metrics.Metric("nylon_advertised_prefixes", "Number of locally advertised prefixes.", "gauge", nil, float64(stats.AdvertisedPrefixCount))
 	metrics.Metric("nylon_wireguard_transmit_bytes_total", "WireGuard bytes transmitted by this node.", "counter", nil, float64(stats.TxBytes))
 	metrics.Metric("nylon_wireguard_receive_bytes_total", "WireGuard bytes received by this node.", "counter", nil, float64(stats.RxBytes))
+	metrics.Metric("nylon_device_send_errors_total", "Packet batches the device failed to send, by reason.", "counter", map[string]string{"reason": device.SendErrorReasonMessageTooLong}, float64(sendErrors.MessageTooLong))
+	metrics.Metric("nylon_device_send_errors_total", "Packet batches the device failed to send, by reason.", "counter", map[string]string{"reason": device.SendErrorReasonUnreachable}, float64(sendErrors.Unreachable))
+	metrics.Metric("nylon_device_send_errors_total", "Packet batches the device failed to send, by reason.", "counter", map[string]string{"reason": device.SendErrorReasonOther}, float64(sendErrors.Other))
 
 	for _, neigh := range status.Neighbours {
 		labels := map[string]string{"peer": neigh.PeerId}

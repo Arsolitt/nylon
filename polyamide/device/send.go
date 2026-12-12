@@ -832,6 +832,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 
 		err := partitionBuffersByEndpoint(bufs, eps, &parBufs, &parEps, peer)
 		if err != nil {
+			device.countSendError(err)
 			device.Log.Errorf("%v - Failed to send data packets: %v", peer, err)
 			continue
 		}
@@ -852,6 +853,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			}
 		}
 		if err != nil {
+			device.countSendError(err)
 			device.Log.Errorf("%v - Failed to send data packets: %v", peer, err)
 			continue
 		}

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/encodeous/nylon/protocol"
 	"github.com/encodeous/nylon/state"
 	"github.com/stretchr/testify/require"
@@ -266,7 +267,7 @@ func TestPrometheusMetrics(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	writePrometheusMetrics(&buf, status)
+	writePrometheusMetrics(&buf, status, device.SendErrors{})
 	output := buf.String()
 	require.Contains(t, output, "# TYPE nylon_wireguard_transmit_bytes_total counter")
 	require.Contains(t, output, "nylon_config_timestamp_seconds 1731117600\n")
@@ -274,6 +275,29 @@ func TestPrometheusMetrics(t *testing.T) {
 	require.Contains(t, output, `nylon_wireguard_peer_latest_handshake_seconds{peer="bob"} 1786226710`)
 	require.NotContains(t, output, `nylon_wireguard_peer_latest_handshake_seconds{peer="bob"} 1.786`)
 	require.Equal(t, 1, strings.Count(output, "# HELP nylon_wireguard_peer_transmit_bytes_total "))
+}
+
+// TestPrometheusDeviceSendErrors: every reason is exported on every scrape, so
+// the series exist before the first dropped batch.
+func TestPrometheusDeviceSendErrors(t *testing.T) {
+	status := &protocol.StatusResponse{
+		Node: &protocol.NodeStatus{Stats: &protocol.NodeStats{}},
+	}
+	var buf bytes.Buffer
+	writePrometheusMetrics(&buf, status, device.SendErrors{})
+	require.Equal(t, []string{
+		`nylon_device_send_errors_total{reason="message_too_long"} 0`,
+		`nylon_device_send_errors_total{reason="unreachable"} 0`,
+		`nylon_device_send_errors_total{reason="other"} 0`,
+	}, metricSamples(buf.String(), "nylon_device_send_errors_total"))
+
+	buf.Reset()
+	writePrometheusMetrics(&buf, status, device.SendErrors{MessageTooLong: 1, Unreachable: 2, Other: 3})
+	require.Equal(t, []string{
+		`nylon_device_send_errors_total{reason="message_too_long"} 1`,
+		`nylon_device_send_errors_total{reason="unreachable"} 2`,
+		`nylon_device_send_errors_total{reason="other"} 3`,
+	}, metricSamples(buf.String(), "nylon_device_send_errors_total"))
 }
 
 // metricSamples returns the rendered sample lines of one metric, without its
@@ -324,7 +348,7 @@ func TestPrometheusRouteSwitchDeltaMetrics(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	writePrometheusMetrics(&buf, status)
+	writePrometheusMetrics(&buf, status, device.SendErrors{})
 	output := buf.String()
 	for _, line := range strings.Split(output, "\n") {
 		if strings.Contains(line, "nylon_route_switch") {

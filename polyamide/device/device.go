@@ -121,6 +121,12 @@ type Device struct {
 		transport atomic.Uint32
 	}
 
+	sendErrors struct {
+		messageTooLong atomic.Uint64
+		unreachable    atomic.Uint64
+		other          atomic.Uint64
+	}
+
 	ipackets [5]atomic.Pointer[obfChain]
 
 	headerProtection struct {
