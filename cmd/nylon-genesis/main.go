@@ -1,4 +1,4 @@
-// nylon-genesis generates AWG 2.0 obfuscation profiles for nylon meshes.
+// nylon-genesis generates AWG 2.0/3.0/3.1 obfuscation profiles for nylon meshes.
 //
 // This binary links the GPL-3.0 amnezigo parameter oracle, so distributed
 // builds of it are conveyed under the GPL-3.0 (see LICENSE.GPL-3.0): anyone
@@ -9,6 +9,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -21,7 +22,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const defaultPreset = "standard-1420"
+const (
+	defaultPreset     = "standard-1420"
+	defaultAWGVersion = "3.1"
+	// headerProtectionMinS is the smallest S prefix AWG 3.x header protection
+	// accepts: the header cipher nonce is the first S bytes of the packet.
+	headerProtectionMinS = 12
+)
 
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
@@ -37,17 +44,23 @@ func newRootCmd() *cobra.Command {
 		mtu        int
 		peerIds    string
 		compat     bool
+		awgVersion string
 		outPath    string
 		verbose    bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "nylon-genesis",
-		Short: "Generate an AWG 2.0 obfuscation profile fragment for a nylon central config",
+		Short: "Generate an AWG 2.0/3.0/3.1 obfuscation profile fragment for a nylon central config",
 		Long: `Generates a paste-ready YAML fragment: a mesh-wide shared obf profile
 (S/H/J, uniform by construction) plus per-node obf blocks with sender-local
 I1-I5 CPS sequences. Parameters come from the amnezigo oracle and are
 validated before anything is emitted.
+
+--awg-version selects the wire generation (default 3.1). 3.0 adds a
+header-protection key and the content-padding range; 3.1 also enables random
+trailers and cookie suppression. Random trailers force uniform S1..S4, so the
+junk range and the per-peer I-chains are drawn against the uniform S.
 
 --compat emits the fixed vanilla-compat profile (H1..H4 pinned to the
 WireGuard message types, no padding/junk/I) for the version-skew window
@@ -55,7 +68,7 @@ where plain-WireGuard peers must interoperate.`,
 		Version:      buildinfo.Version,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return run(presetName, random, protocol, mtu, peerIds, compat, outPath, verbose)
+			return run(presetName, random, protocol, mtu, peerIds, compat, awgVersion, outPath, verbose)
 		},
 	}
 
@@ -64,7 +77,8 @@ where plain-WireGuard peers must interoperate.`,
 	cmd.Flags().StringVar(&protocol, "protocol", amnezigo.ProtocolRandom, "protocol template for per-peer I1-I5 (quic|dns|dtls|stun|sip|rtp|random)")
 	cmd.Flags().IntVar(&mtu, "mtu", 0, "underlay MTU clamping for I/junk sizes (0 = preset default)")
 	cmd.Flags().StringVar(&peerIds, "peers", "", "comma-separated node ids to generate per-node I1-I5 for")
-	cmd.Flags().BoolVar(&compat, "compat", false, "emit the fixed vanilla-compat profile (ignores preset/protocol)")
+	cmd.Flags().BoolVar(&compat, "compat", false, "emit the fixed vanilla-compat profile (ignores preset/protocol/awg-version)")
+	cmd.Flags().StringVar(&awgVersion, "awg-version", defaultAWGVersion, "AWG wire generation to emit (2.0|3.0|3.1)")
 	cmd.Flags().StringVar(&outPath, "out", "", "write to FILE instead of stdout")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "log debug detail to stderr")
 
@@ -83,7 +97,7 @@ type outputFragment struct {
 	Routers []peerFragment    `yaml:"routers,omitempty"`
 }
 
-func run(presetName string, random bool, protocol string, mtu int, peerIds string, compat bool, outPath string, verbose bool) error {
+func run(presetName string, random bool, protocol string, mtu int, peerIds string, compat bool, awgVersion, outPath string, verbose bool) error {
 	level, err := logging.Resolve("", verbose)
 	if err != nil {
 		return err
@@ -95,6 +109,10 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 	defer closer()
 	if !slices.Contains(amnezigo.ListProtocols(), protocol) {
 		return fmt.Errorf("unknown protocol %q; valid: %v", protocol, amnezigo.ListProtocols())
+	}
+	version, err := amnezigo.ParseAWGVersion(awgVersion)
+	if err != nil {
+		return fmt.Errorf("--awg-version: %w", err)
 	}
 
 	preset, err := amnezigo.GetPreset(presetName)
@@ -119,7 +137,8 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 	var server amnezigo.ServerObfuscationConfig
 	var peerParams map[string]*state.ObfPeerParams
 
-	if compat {
+	switch {
+	case compat:
 		// The compat profile deliberately pins H1..H4 to the vanilla WG
 		// message type ids; header-range validation is skipped because
 		// excluding 1..4 is exactly what it would reject.
@@ -132,41 +151,47 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 		if err := profile.Validate(); err != nil {
 			return fmt.Errorf("internal error: compat profile invalid: %w", err)
 		}
-	} else {
-		if err := validateMTUBudget(mtu, preset.S1); err != nil {
+	case random:
+		// One attempt draws the shared S/H/J (mesh-uniform by construction),
+		// layers the requested version's knobs on top, and draws one I-set
+		// per peer; a draw can collide a peer's I-packet length with a padded
+		// handshake size, so the whole attempt is redrawn until it validates.
+		profile, server, peerParams, err = generateRandomProfile(version, preset, protocol, mtu, peers)
+		if err != nil {
 			return err
 		}
-		if random {
-			// One attempt draws the shared S/H/J (mesh-uniform by
-			// construction) plus one I-set per peer; a draw can collide a
-			// peer's I-packet length with a padded handshake size, so the
-			// whole attempt is redrawn until it validates.
-			profile, peerParams, err = generateRandomProfile(protocol, mtu, preset.S1, preset.Jc, peers)
-			if err != nil {
-				return err
-			}
-			log.Debug("validated profile")
-			for _, id := range peers {
-				p := peerParams[id]
-				log.Debug("peer profile", "peer", id, "protocol", p.Protocol, "I1", p.I1, "I2", p.I2, "I3", p.I3, "I4", p.I4, "I5", p.I5)
-			}
-		} else {
-			server = preset.ToServerObfuscation()
-			profile = profileFromServer(server)
+		if err := validateServerConfig(server, os.Stderr); err != nil {
+			return err
+		}
+		log.Debug("validated profile", "awg_version", version.String())
+		for _, id := range peers {
+			p := peerParams[id]
+			log.Debug("peer profile", "peer", id, "protocol", p.Protocol, "I1", p.I1, "I2", p.I2, "I3", p.I3, "I4", p.I4, "I5", p.I5)
+		}
+	default:
+		server, err = withAWGVersion(presetServerConfig(preset), preset, version)
+		if err != nil {
+			return err
+		}
+		profile = profileFromServer(server)
+		if err := validateMTUBudget(mtu, int(profile.S1)); err != nil {
+			return err
+		}
+		if err := validateGenerated(&profile, server); err != nil {
+			return err
+		}
+		if err := validateServerConfig(server, os.Stderr); err != nil {
+			return err
+		}
+		log.Debug("validated profile", "awg_version", version.String())
 
-			if err := validateGenerated(&profile, server, peers, protocol); err != nil {
-				return err
-			}
-			log.Debug("validated profile")
-
-			peerParams, err = generatePeerParams(&profile, protocol, mtu, peers)
-			if err != nil {
-				return err
-			}
-			for _, id := range peers {
-				p := peerParams[id]
-				log.Debug("peer profile", "peer", id, "protocol", p.Protocol, "I1", p.I1, "I2", p.I2, "I3", p.I3, "I4", p.I4, "I5", p.I5)
-			}
+		peerParams, err = generatePeerParams(&profile, protocol, mtu, peers)
+		if err != nil {
+			return err
+		}
+		for _, id := range peers {
+			p := peerParams[id]
+			log.Debug("peer profile", "peer", id, "protocol", p.Protocol, "I1", p.I1, "I2", p.I2, "I3", p.I3, "I4", p.I4, "I5", p.I5)
 		}
 	}
 
@@ -183,7 +208,7 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 	if output == "" {
 		output = "stdout"
 	}
-	log.Info("generated profile", "preset", presetName, "protocol", protocol, "mtu", mtu, "peers", len(peers), "output", output)
+	log.Info("generated profile", "preset", presetName, "awg_version", version.String(), "protocol", protocol, "mtu", mtu, "peers", len(peers), "output", output)
 
 	data, err := yaml.Marshal(frag)
 	if err != nil {
@@ -208,18 +233,28 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 const randomProfileAttempts = 64
 
 // generateRandomProfile draws an amnezigo random profile: one shared
-// mesh-uniform S/H/J per attempt plus a distinct per-peer I1-I5 draw, the
-// same shape the preset path emits. Every attempt is validated with the same
-// validators as the preset path (validateGenerated, then validatePeerI per
-// peer); the first fully valid attempt wins, and an invalid attempt is
-// redrawn rather than surfaced, because a padded-size collision is an
-// artifact of a single random draw and not a property of the inputs.
-func generateRandomProfile(protocol string, mtu, s1, jc int, peers []string) (state.ObfProfile, map[string]*state.ObfPeerParams, error) {
+// mesh-uniform S/H/J per attempt with the requested AWG version's knobs
+// layered on top, plus a distinct per-peer I1-I5 draw, the same shape the
+// preset path emits. Every attempt is validated with the same validators as
+// the preset path (validateGenerated, then validatePeerI per peer); the first
+// fully valid attempt wins, and an invalid attempt is redrawn rather than
+// surfaced, because a padded-size collision is an artifact of a single random
+// draw and not a property of the inputs. An MTU that cannot hold a real
+// I-chain is independent of the draw, so it fails without redrawing.
+func generateRandomProfile(version amnezigo.AWGVersion, preset amnezigo.Preset, protocol string, mtu int, peers []string) (state.ObfProfile, amnezigo.ServerObfuscationConfig, map[string]*state.ObfPeerParams, error) {
 	var lastErr error
 	for range randomProfileAttempts {
-		server := amnezigo.GenerateConfig(protocol, mtu, s1, jc).ServerObfuscationConfig
+		base := amnezigo.GenerateConfig(protocol, mtu, preset.S1, preset.Jc).ServerObfuscationConfig
+		server, err := withAWGVersion(base, preset, version)
+		if err != nil {
+			lastErr = err
+			continue
+		}
 		profile := profileFromServer(server)
-		if err := validateGenerated(&profile, server, peers, protocol); err != nil {
+		if err := validateMTUBudget(mtu, int(profile.S1)); err != nil {
+			return state.ObfProfile{}, amnezigo.ServerObfuscationConfig{}, nil, err
+		}
+		if err := validateGenerated(&profile, server); err != nil {
 			lastErr = err
 			continue
 		}
@@ -229,9 +264,9 @@ func generateRandomProfile(protocol string, mtu, s1, jc int, peers []string) (st
 			lastErr = err
 			continue
 		}
-		return profile, peerParams, nil
+		return profile, server, peerParams, nil
 	}
-	return state.ObfProfile{}, nil, fmt.Errorf("no valid random profile after %d attempts: %w", randomProfileAttempts, lastErr)
+	return state.ObfProfile{}, amnezigo.ServerObfuscationConfig{}, nil, fmt.Errorf("no valid random profile after %d attempts: %w", randomProfileAttempts, lastErr)
 }
 
 // generatePeerParams draws one I-set per peer and validates it against the
@@ -338,7 +373,7 @@ func profileFromServer(s amnezigo.ServerObfuscationConfig) state.ObfProfile {
 	hr := func(h amnezigo.HeaderRange) state.ObfHeaderRange {
 		return state.ObfHeaderRange{Min: h.Min, Max: h.Max}
 	}
-	return state.ObfProfile{
+	profile := state.ObfProfile{
 		Jc:   uint32(s.Jc),
 		Jmin: uint32(s.Jmin),
 		Jmax: uint32(s.Jmax),
@@ -351,14 +386,104 @@ func profileFromServer(s amnezigo.ServerObfuscationConfig) state.ObfProfile {
 		H3:   hr(s.H3),
 		H4:   hr(s.H4),
 	}
+	// Gate every 3.x field on the target version: a 2.0 profile must emit
+	// exactly the legacy key set even if its source carried 3.x knobs.
+	if s.Version >= amnezigo.AWG30 {
+		profile.HeaderProtectionKey = s.HeaderProtectionKey
+		profile.ContentPaddingAddition = state.ObfRange16{Min: s.ContentPadding.Min, Max: s.ContentPadding.Max}
+	}
+	if s.Version >= amnezigo.AWG31 {
+		profile.RandomTrailers = s.RandomTrailers
+		profile.DisableCookies = s.DisableCookies
+	}
+	return profile
+}
+
+// presetServerConfig returns the AWG 2.0 subset of a preset. withAWGVersion
+// layers the requested generation's knobs on top, so a 2.0 target emits no
+// 3.x key.
+func presetServerConfig(preset amnezigo.Preset) amnezigo.ServerObfuscationConfig {
+	return amnezigo.ServerObfuscationConfig{
+		Jc: preset.Jc, Jmin: preset.Jmin, Jmax: preset.Jmax,
+		S1: preset.S1, S2: preset.S2, S3: preset.S3, S4: preset.S4,
+		H1: preset.H1, H2: preset.H2, H3: preset.H3, H4: preset.H4,
+	}
+}
+
+// withAWGVersion layers the requested AWG generation onto an AWG 2.0 shared
+// config. 3.0 adds header protection and the content-padding range; 3.1 also
+// takes random trailers and cookie suppression from the preset. Header
+// protection needs every S prefix at or above its ChaCha20 nonce, and random
+// trailers need all four equal, so either redraws S and regenerates the junk
+// range against the new padded handshake sizes.
+func withAWGVersion(base amnezigo.ServerObfuscationConfig, preset amnezigo.Preset, version amnezigo.AWGVersion) (amnezigo.ServerObfuscationConfig, error) {
+	base.Version = version
+	if version == amnezigo.AWG20 {
+		return base, nil
+	}
+
+	base.HeaderProtectionKey = amnezigo.GenerateHeaderProtectionKey()
+	base.ContentPadding = preset.ContentPadding
+	if version >= amnezigo.AWG31 {
+		base.RandomTrailers = preset.RandomTrailers
+		base.DisableCookies = preset.DisableCookies
+	}
+
+	var s amnezigo.SPrefixes
+	switch {
+	case base.RandomTrailers:
+		s = amnezigo.GenerateUniformSPrefixes(headerProtectionMinS)
+	case min(base.S1, base.S2, base.S3, base.S4) < headerProtectionMinS:
+		s = amnezigo.GenerateSPrefixes(headerProtectionMinS)
+	default:
+		return base, nil
+	}
+	base.S1, base.S2, base.S3, base.S4 = s.S1, s.S2, s.S3, s.S4
+	if err := regenerateJunk(&base); err != nil {
+		return amnezigo.ServerObfuscationConfig{}, err
+	}
+	return base, nil
+}
+
+// regenerateJunk redraws the junk range so it excludes the padded handshake
+// sizes of a redrawn S and the raw WireGuard message sizes.
+func regenerateJunk(server *amnezigo.ServerObfuscationConfig) error {
+	j, err := amnezigo.GenerateJunkParamsWithForbidden(amnezigo.PaddedSizes(server.S1, server.S2, server.S3, server.S4))
+	if err != nil {
+		return fmt.Errorf("regenerating junk range: %w", err)
+	}
+	server.Jmin, server.Jmax = j.Jmin, j.Jmax
+	return nil
+}
+
+// validateServerConfig runs amnezigo's server validator over the generated
+// obfuscation block. Error findings fail the run; warnings are reported to
+// warn one line each and never block. The [Interface] required fields are
+// absent by design in a profile fragment, so their FLD001 findings are out of
+// scope here.
+func validateServerConfig(server amnezigo.ServerObfuscationConfig, warn io.Writer) error {
+	findings := amnezigo.ValidateServerConfig(&amnezigo.ServerConfig{Obfuscation: server})
+	var errs []string
+	for _, f := range findings {
+		if f.Code == "FLD001" {
+			continue
+		}
+		if f.Severity == amnezigo.SeverityError {
+			errs = append(errs, f.OneLine())
+			continue
+		}
+		_, _ = fmt.Fprintln(warn, f.OneLine())
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("amnezigo server validation failed: %s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // validateGenerated runs the amnezigo validators over the shared profile:
 // header-range viability plus the size-classification invariant for the
-// S-padded handshake sizes and the junk range. (amnezigo's ValidateServerConfig
-// additionally requires interface fields a profile fragment does not carry,
-// so its obfuscation sub-checks are invoked directly instead.)
-func validateGenerated(profile *state.ObfProfile, server amnezigo.ServerObfuscationConfig, peers []string, protocol string) error {
+// S-padded handshake sizes and the junk range.
+func validateGenerated(profile *state.ObfProfile, server amnezigo.ServerObfuscationConfig) error {
 	if err := profile.Validate(); err != nil {
 		return fmt.Errorf("invalid obf profile: %w", err)
 	}
