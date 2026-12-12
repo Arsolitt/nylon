@@ -42,3 +42,4 @@ workdir
 
 banks/
 .omp/
+specs/
