@@ -76,30 +76,139 @@ func TestUAPISetOverlappingHeadersRejected(t *testing.T) {
 	}
 }
 
-// TestUAPISetRejects3xKnobs asserts the AWG 3.x-only knobs are stubbed off so
-// no external UAPI writer can activate a non-2.0 wire format (design §2.3).
-func TestUAPISetRejects3xKnobs(t *testing.T) {
+func ipcGet(t *testing.T, dev *Device) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := dev.IpcGetOperation(&buf); err != nil {
+		t.Fatalf("get operation failed: %v", err)
+	}
+	return buf.String()
+}
+
+// TestUAPISetGet3xKnobs asserts the four AWG 3.1 wire-format knobs survive a
+// set/get round trip and clear back to the 2.0 wire format.
+func TestUAPISetGet3xKnobs(t *testing.T) {
 	goroutineLeakCheck(t)
 	dev := randDevice(t)
 	defer dev.Close()
 
-	stubbed := []string{
-		"header_protection_key",
-		"content_padding_addition",
-		"random_trailers",
-		"disable_cookies",
+	key := strings.Repeat("ab", 32)
+	if err := dev.IpcSet(uapiCfg(
+		"s1", "12", "s2", "12", "s3", "12", "s4", "12",
+		"header_protection_key", key,
+		"content_padding_addition", "2-8",
+		"random_trailers", "true",
+		"disable_cookies", "true",
+	)); err != nil {
+		t.Fatalf("failed to set 3.x knobs: %v", err)
+	}
+
+	out := ipcGet(t, dev)
+	for _, want := range []string{
+		"header_protection_key=" + key + "\n",
+		"content_padding_addition=2-8\n",
+		"random_trailers=1\n",
+		"disable_cookies=1\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("UAPI get output missing %q; got:\n%s", want, out)
+		}
+	}
+
+	if err := dev.IpcSet(uapiCfg("content_padding_addition", "3")); err != nil {
+		t.Fatalf("failed to set single-value content padding: %v", err)
+	}
+	if out := ipcGet(t, dev); !strings.Contains(out, "content_padding_addition=3\n") {
+		t.Errorf("single-value content padding not reported as such; got:\n%s", out)
+	}
+
+	if err := dev.IpcSet(uapiCfg(
+		"header_protection_key", strings.Repeat("0", 64),
+		"content_padding_addition", "0-0",
+		"random_trailers", "false",
+		"disable_cookies", "false",
+	)); err != nil {
+		t.Fatalf("failed to clear 3.x knobs: %v", err)
+	}
+
+	out = ipcGet(t, dev)
+	for _, gone := range []string{"header_protection_key", "content_padding_addition"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("UAPI get still reports cleared knob %q; got:\n%s", gone, out)
+		}
+	}
+	for _, want := range []string{"random_trailers=0\n", "disable_cookies=0\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("UAPI get output missing %q after clearing; got:\n%s", want, out)
+		}
+	}
+}
+
+// TestUAPISetHeaderProtectionKeyNeedsSFloor asserts a header protection key is
+// rejected while any S value is below the ChaCha20 nonce offset, because the
+// key is applied to each message's leading nonce-size padding.
+func TestUAPISetHeaderProtectionKeyNeedsSFloor(t *testing.T) {
+	goroutineLeakCheck(t)
+	dev := randDevice(t)
+	defer dev.Close()
+
+	key := strings.Repeat("ab", 32)
+	if err := dev.IpcSet(uapiCfg(
+		"s1", "12", "s2", "12", "s3", "12", "s4", "12",
+		"header_protection_key", key,
+	)); err != nil {
+		t.Fatalf("failed to set header protection key at the S floor: %v", err)
+	}
+
+	err := dev.IpcSet(uapiCfg("s1", "11", "header_protection_key", key))
+	if err == nil {
+		t.Fatal("expected S1 below the header cipher nonce size to be rejected")
+	}
+	if !strings.Contains(err.Error(), "at least 12") {
+		t.Fatalf("expected the nonce-size floor error, got: %v", err)
+	}
+
+	out := ipcGet(t, dev)
+	for _, want := range []string{"s1=12\n", "header_protection_key=" + key + "\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rejected set changed device state, missing %q; got:\n%s", want, out)
+		}
+	}
+}
+
+// TestUAPISetRejects3xTimerKnobs asserts the five AWG 3.x timer ranges stay
+// rejected: timers are per-node state, not wire format, and polyamide excludes
+// the timings plumbing (design §2.3).
+func TestUAPISetRejects3xTimerKnobs(t *testing.T) {
+	goroutineLeakCheck(t)
+	dev := randDevice(t)
+	defer dev.Close()
+
+	for _, knob := range []string{
 		"rekey_after_time",
 		"rekey_timeout",
 		"reject_after_time",
 		"keepalive_timeout",
 		"max_handshake_attempts",
-	}
-	for _, knob := range stubbed {
-		if err := dev.IpcSet(uapiCfg(knob, "1")); err == nil {
-			t.Errorf("knob %q was accepted; expected 3.x-only rejection", knob)
-		} else if !strings.Contains(err.Error(), "3.x-only") {
-			t.Errorf("knob %q rejected with unclear error: %v", knob, err)
+	} {
+		err := dev.IpcSet(uapiCfg(knob, "120"))
+		if err == nil {
+			t.Errorf("timer knob %q was accepted; expected rejection", knob)
+		} else if !strings.Contains(err.Error(), "timer knob") {
+			t.Errorf("timer knob %q rejected with unclear error: %v", knob, err)
 		}
+	}
+}
+
+// TestUAPISetJunkRangeRejected asserts the junk range is validated as a pair,
+// so a set cannot leave jmin above jmax.
+func TestUAPISetJunkRangeRejected(t *testing.T) {
+	goroutineLeakCheck(t)
+	dev := randDevice(t)
+	defer dev.Close()
+
+	if err := dev.IpcSet(uapiCfg("jmin", "90", "jmax", "50")); err == nil {
+		t.Fatal("expected jmin above jmax to be rejected")
 	}
 }
 

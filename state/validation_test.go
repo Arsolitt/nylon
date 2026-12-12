@@ -1,11 +1,13 @@
 package state
 
 import (
+	"encoding/base64"
 	"math"
 	"net/netip"
 	"strings"
 	"testing"
 
+	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -385,6 +387,33 @@ func TestNodeConfigValidator_MTU(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+func TestCentralConfigValidator_ObfAWG31(t *testing.T) {
+	cfg := &CentralCfg{
+		Obf: &ObfProfile{
+			S1:             16,
+			S2:             16,
+			S3:             16,
+			S4:             16,
+			RandomTrailers: true,
+		},
+		Routers: []RouterCfg{{
+			NodeCfg: NodeCfg{Id: "router1", PubKey: GenerateKey().Pubkey()},
+		}},
+	}
+	assert.NoError(t, CentralConfigValidator(cfg))
+
+	cfg.Obf.S3 = 15
+	assert.ErrorContains(t, CentralConfigValidator(cfg), "invalid obf profile")
+	assert.ErrorContains(t, CentralConfigValidator(cfg), "random_trailers")
+
+	cfg.Obf.S3 = 16
+	cfg.Obf.HeaderProtectionKey = base64.StdEncoding.EncodeToString(make([]byte, device.HeaderCipherKeySize))
+	err := CentralConfigValidator(cfg)
+	assert.ErrorContains(t, err, "invalid obf profile")
+	assert.ErrorContains(t, err, "header_protection_key")
+	assert.ErrorContains(t, err, "all zeroes")
 }
 
 func TestNodeConfigValidator_CentralKeyAndRole(t *testing.T) {

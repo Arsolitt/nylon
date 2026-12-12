@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"io/fs"
 	"os"
@@ -14,16 +16,17 @@ import (
 )
 
 // generate runs the generator into a temp file and unmarshals the output
-// into state.CentralCfg, proving the fragment is paste-ready.
+// into state.CentralCfg, proving the fragment is paste-ready. The raw YAML is
+// returned too so tests can assert which keys were emitted.
 //
 // Generation is driven by package-global crypto/rand, so the checks below
 // are structural only: exact output bytes are never asserted.
-func generate(t *testing.T, presetName string, random bool, protocol string, mtu int, peerIds string, compat bool) state.CentralCfg {
+func generate(t *testing.T, presetName string, random bool, protocol string, mtu int, peerIds string, compat bool, awgVersion string) (state.CentralCfg, []byte) {
 	t.Helper()
 	outPath := filepath.Join(t.TempDir(), "out.yaml")
-	if err := run(presetName, random, protocol, mtu, peerIds, compat, outPath, false); err != nil {
-		t.Fatalf("run(preset=%q, random=%v, protocol=%q, mtu=%d, peers=%q, compat=%v) failed: %v",
-			presetName, random, protocol, mtu, peerIds, compat, err)
+	if err := run(presetName, random, protocol, mtu, peerIds, compat, awgVersion, outPath, false); err != nil {
+		t.Fatalf("run(preset=%q, random=%v, protocol=%q, mtu=%d, peers=%q, compat=%v, awg=%q) failed: %v",
+			presetName, random, protocol, mtu, peerIds, compat, awgVersion, err)
 	}
 	data, err := os.ReadFile(outPath)
 	if err != nil {
@@ -33,18 +36,71 @@ func generate(t *testing.T, presetName string, random bool, protocol string, mtu
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		t.Fatalf("generated output does not unmarshal into state.CentralCfg: %v\noutput:\n%s", err, data)
 	}
-	return cfg
+	return cfg, data
 }
 
-// validateProfile re-runs the amnezigo obfuscation sub-validators over a
-// generated (non-compat) profile: per-H range viability plus the AWG 2.0
-// size invariant for every peer's I-packet lengths. It also asserts the
-// GenerateHeaderRanges invariant: generated ranges stay clear of the
+// assertYAMLKeys checks which obf keys the emitted fragment carries.
+func assertYAMLKeys(t *testing.T, data []byte, want, notWant []string) {
+	t.Helper()
+	for _, key := range want {
+		if !strings.Contains(string(data), key+":") {
+			t.Errorf("generated output is missing %q\noutput:\n%s", key, data)
+		}
+	}
+	for _, key := range notWant {
+		if strings.Contains(string(data), key+":") {
+			t.Errorf("generated output unexpectedly carries %q\noutput:\n%s", key, data)
+		}
+	}
+}
+
+// assertAWG31Profile checks the shared 3.1 knobs that a standard-1420 profile
+// must carry at the default version.
+func assertAWG31Profile(t *testing.T, profile *state.ObfProfile, data []byte) {
+	t.Helper()
+	if profile == nil {
+		t.Fatal("central obf profile is nil")
+	}
+	key, err := base64.StdEncoding.DecodeString(profile.HeaderProtectionKey)
+	if err != nil {
+		t.Fatalf("header_protection_key is not standard base64: %v", err)
+	}
+	if len(key) != 32 {
+		t.Fatalf("header_protection_key decodes to %d bytes, want 32", len(key))
+	}
+	if want := (state.ObfRange16{Min: 2, Max: 8}); profile.ContentPaddingAddition != want {
+		t.Errorf("content_padding_addition = %+v, want %+v", profile.ContentPaddingAddition, want)
+	}
+	if !profile.RandomTrailers {
+		t.Error("random_trailers = false, want true for standard-1420")
+	}
+	if !profile.DisableCookies {
+		t.Error("disable_cookies = false, want true for standard-1420")
+	}
+	if profile.S1 != profile.S2 || profile.S2 != profile.S3 || profile.S3 != profile.S4 {
+		t.Errorf("S prefixes are not uniform: %d/%d/%d/%d", profile.S1, profile.S2, profile.S3, profile.S4)
+	}
+	if profile.S1 < headerProtectionMinS {
+		t.Errorf("uniform S = %d, want at least %d", profile.S1, headerProtectionMinS)
+	}
+	assertYAMLKeys(t, data,
+		[]string{"header_protection_key", "content_padding_addition", "random_trailers", "disable_cookies"},
+		nil,
+	)
+}
+
+// validateProfile re-runs the state and amnezigo obfuscation validators over a
+// generated (non-compat) profile: the D4 config rules, per-H range viability,
+// and the size invariant for every peer's I-packet lengths. It also asserts
+// the GenerateHeaderRanges invariant: generated ranges stay clear of the
 // vanilla WG message type-ids 1..4.
 func validateProfile(t *testing.T, profile *state.ObfProfile, peers []*state.ObfPeerParams) {
 	t.Helper()
 	if profile == nil {
 		t.Fatal("central obf profile is nil")
+	}
+	if err := profile.Validate(); err != nil {
+		t.Fatalf("state.ObfProfile.Validate() failed: %v", err)
 	}
 	for i, h := range [4]state.ObfHeaderRange{profile.H1, profile.H2, profile.H3, profile.H4} {
 		if err := amnezigo.ValidateHeaderRange(amnezigo.HeaderRange{Min: h.Min, Max: h.Max}); err != nil {
@@ -71,8 +127,38 @@ func validateProfile(t *testing.T, profile *state.ObfProfile, peers []*state.Obf
 	}
 }
 
+func TestDefaultFlagsEmitAWG31(t *testing.T) {
+	cmd := newRootCmd()
+	flag := cmd.Flags().Lookup("awg-version")
+	if flag == nil {
+		t.Fatal("--awg-version flag is missing")
+	}
+	if flag.DefValue != defaultAWGVersion {
+		t.Fatalf("--awg-version default = %q, want %q", flag.DefValue, defaultAWGVersion)
+	}
+
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	cmd.SetArgs([]string{"--out", outPath, "--peers", "node-a"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("executing the default command failed: %v", err)
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("reading generated output: %v", err)
+	}
+	var cfg state.CentralCfg
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("generated output does not unmarshal into state.CentralCfg: %v\noutput:\n%s", err, data)
+	}
+	assertAWG31Profile(t, cfg.Obf, data)
+	if len(cfg.Routers) != 1 || cfg.Routers[0].Obf == nil {
+		t.Fatalf("expected one router with an I-set, got %+v", cfg.Routers)
+	}
+	validateProfile(t, cfg.Obf, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+}
+
 func TestGeneratePresetProfileValidates(t *testing.T) {
-	cfg := generate(t, "standard-1420", false, "quic", 1420, "node-a,node-b", false)
+	cfg, data := generate(t, "standard-1420", false, "quic", 1420, "node-a,node-b", false, "3.1")
 
 	if len(cfg.Routers) != 2 {
 		t.Fatalf("expected exactly 2 routers, got %d", len(cfg.Routers))
@@ -101,14 +187,188 @@ func TestGeneratePresetProfileValidates(t *testing.T) {
 		peers = append(peers, r.Obf)
 	}
 
+	assertAWG31Profile(t, cfg.Obf, data)
 	validateProfile(t, cfg.Obf, peers)
 }
 
+func TestGenerateAWG20PresetMatchesBaseline(t *testing.T) {
+	cfg, data := generate(t, "standard-1420", false, "quic", 1420, "node-a", false, "2.0")
+	profile := cfg.Obf
+	if profile == nil {
+		t.Fatal("central obf profile is nil")
+	}
+
+	for i, want := range [4]uint32{32, 28, 20, 16} {
+		if got := [4]uint32{profile.S1, profile.S2, profile.S3, profile.S4}[i]; got != want {
+			t.Errorf("s%d = %d, want %d (amnezigo v1.0.0 standard-1420)", i+1, got, want)
+		}
+	}
+	for i, want := range [3]uint32{5, 250, 800} {
+		if got := [3]uint32{profile.Jc, profile.Jmin, profile.Jmax}[i]; got != want {
+			t.Errorf("junk[%d] = %d, want %d (amnezigo v1.0.0 standard-1420)", i, got, want)
+		}
+	}
+	wantHeaders := [4]state.ObfHeaderRange{
+		{Min: 100, Max: 5000000},
+		{Min: 10000000, Max: 200000000},
+		{Min: 400000000, Max: 800000000},
+		{Min: 1000000000, Max: 2100000000},
+	}
+	for i, want := range wantHeaders {
+		if got := [4]state.ObfHeaderRange{profile.H1, profile.H2, profile.H3, profile.H4}[i]; got != want {
+			t.Errorf("h%d = %+v, want %+v", i+1, got, want)
+		}
+	}
+
+	if profile.HeaderProtectionKey != "" {
+		t.Error("2.0 profile unexpectedly carries header_protection_key")
+	}
+	if profile.ContentPaddingAddition != (state.ObfRange16{}) {
+		t.Errorf("2.0 profile unexpectedly carries content_padding_addition: %+v", profile.ContentPaddingAddition)
+	}
+	if profile.RandomTrailers {
+		t.Error("2.0 profile unexpectedly enables random_trailers")
+	}
+	if profile.DisableCookies {
+		t.Error("2.0 profile unexpectedly enables disable_cookies")
+	}
+	assertYAMLKeys(t, data, nil,
+		[]string{"header_protection_key", "content_padding_addition", "random_trailers", "disable_cookies"},
+	)
+
+	validateProfile(t, profile, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+}
+
+func TestGenerateAWG30(t *testing.T) {
+	cfg, data := generate(t, "standard-1420", false, "quic", 1420, "node-a", false, "3.0")
+	profile := cfg.Obf
+	if profile == nil {
+		t.Fatal("central obf profile is nil")
+	}
+
+	key, err := base64.StdEncoding.DecodeString(profile.HeaderProtectionKey)
+	if err != nil || len(key) != 32 {
+		t.Fatalf("header_protection_key = %q is not 32-byte base64 (err %v, len %d)", profile.HeaderProtectionKey, err, len(key))
+	}
+	if want := (state.ObfRange16{Min: 2, Max: 8}); profile.ContentPaddingAddition != want {
+		t.Errorf("content_padding_addition = %+v, want %+v", profile.ContentPaddingAddition, want)
+	}
+	if profile.RandomTrailers {
+		t.Error("3.0 profile unexpectedly enables random_trailers")
+	}
+	if profile.DisableCookies {
+		t.Error("3.0 profile unexpectedly enables disable_cookies")
+	}
+
+	// The preset already satisfies the header-protection floor, so its S
+	// values must survive unchanged.
+	for i, want := range [4]uint32{32, 28, 20, 16} {
+		if got := [4]uint32{profile.S1, profile.S2, profile.S3, profile.S4}[i]; got != want {
+			t.Errorf("s%d = %d, want %d", i+1, got, want)
+		}
+	}
+
+	assertYAMLKeys(t, data,
+		[]string{"header_protection_key", "content_padding_addition"},
+		[]string{"random_trailers", "disable_cookies"},
+	)
+	validateProfile(t, profile, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+}
+
+func TestGenerateAWG30RandomKeepsSFloor(t *testing.T) {
+	// The AWG 2.0 random draw uses minS 0; several runs are needed to hit a
+	// draw below the header-protection floor and exercise the redraw.
+	for range 8 {
+		cfg, data := generate(t, defaultPreset, true, "quic", 1420, "node-a", false, "3.0")
+		profile := cfg.Obf
+		if profile == nil {
+			t.Fatal("central obf profile is nil")
+		}
+		if profile.HeaderProtectionKey == "" {
+			t.Fatal("3.0 random profile is missing header_protection_key")
+		}
+		for i, s := range [4]uint32{profile.S1, profile.S2, profile.S3, profile.S4} {
+			if s < headerProtectionMinS {
+				t.Errorf("s%d = %d, want at least %d", i+1, s, headerProtectionMinS)
+			}
+		}
+		if profile.RandomTrailers || profile.DisableCookies {
+			t.Errorf("3.0 random profile enables 3.1 knobs: trailers=%v cookies=%v", profile.RandomTrailers, profile.DisableCookies)
+		}
+		assertYAMLKeys(t, data,
+			[]string{"header_protection_key", "content_padding_addition"},
+			[]string{"random_trailers", "disable_cookies"},
+		)
+		validateProfile(t, profile, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+	}
+}
+
+func TestGenerateAWG31UniformTrailers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		random bool
+	}{
+		{name: "preset shared profile"},
+		{name: "random shared profile", random: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, data := generate(t, defaultPreset, tc.random, "quic", 1420, "n1,n2", false, "3.1")
+			assertAWG31Profile(t, cfg.Obf, data)
+
+			var peers []*state.ObfPeerParams
+			for i, r := range cfg.Routers {
+				if r.Obf == nil {
+					t.Fatalf("routers[%d].Obf is nil", i)
+				}
+				peers = append(peers, r.Obf)
+			}
+			validateProfile(t, cfg.Obf, peers)
+		})
+	}
+}
+
+func TestGenerateAWG31WithoutTrailersKeepsPresetS(t *testing.T) {
+	cfg, data := generate(t, "low-overhead", false, "dns", 0, "node-a", false, "3.1")
+	profile := cfg.Obf
+	if profile == nil {
+		t.Fatal("central obf profile is nil")
+	}
+
+	if profile.RandomTrailers {
+		t.Error("random_trailers = true, want false for low-overhead")
+	}
+	if !profile.DisableCookies {
+		t.Error("disable_cookies = false, want true for low-overhead")
+	}
+	if want := (state.ObfRange16{Min: 2, Max: 4}); profile.ContentPaddingAddition != want {
+		t.Errorf("content_padding_addition = %+v, want %+v", profile.ContentPaddingAddition, want)
+	}
+	// low-overhead sits at the header-protection floor and has no random
+	// trailers, so its equal S values survive unchanged.
+	for i, got := range [4]uint32{profile.S1, profile.S2, profile.S3, profile.S4} {
+		if got != 12 {
+			t.Errorf("s%d = %d, want 12", i+1, got)
+		}
+	}
+
+	assertYAMLKeys(t, data,
+		[]string{"header_protection_key", "content_padding_addition", "disable_cookies"},
+		[]string{"random_trailers"},
+	)
+	validateProfile(t, profile, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+}
+
 func TestGenerateCompatProfile(t *testing.T) {
-	cfg := generate(t, defaultPreset, false, "quic", 0, "node-a", true)
+	// --compat keeps the fixed vanilla profile even at the default 3.1
+	// version: no 3.x key may leak and the pinned H1..H4 must not fail the
+	// versioned validation path.
+	cfg, data := generate(t, defaultPreset, false, "quic", 0, "node-a", true, "3.1")
 
 	if cfg.Obf == nil {
 		t.Fatal("central obf profile is nil")
+	}
+	if err := cfg.Obf.Validate(); err != nil {
+		t.Fatalf("compat profile failed state.ObfProfile.Validate(): %v", err)
 	}
 	want := [4]state.ObfHeaderRange{
 		{Min: 1, Max: 1}, {Min: 2, Max: 2}, {Min: 3, Max: 3}, {Min: 4, Max: 4},
@@ -126,6 +386,18 @@ func TestGenerateCompatProfile(t *testing.T) {
 			t.Errorf("%s = %d, want 0 in compat profile", name, v)
 		}
 	}
+	if cfg.Obf.HeaderProtectionKey != "" {
+		t.Errorf("compat profile carries header_protection_key %q", cfg.Obf.HeaderProtectionKey)
+	}
+	if cfg.Obf.ContentPaddingAddition != (state.ObfRange16{}) {
+		t.Errorf("compat profile carries content_padding_addition %+v", cfg.Obf.ContentPaddingAddition)
+	}
+	if cfg.Obf.RandomTrailers || cfg.Obf.DisableCookies {
+		t.Errorf("compat profile enables 3.x knobs: trailers=%v cookies=%v", cfg.Obf.RandomTrailers, cfg.Obf.DisableCookies)
+	}
+	assertYAMLKeys(t, data, nil,
+		[]string{"header_protection_key", "content_padding_addition", "random_trailers", "disable_cookies"},
+	)
 
 	if len(cfg.Routers) != 1 {
 		t.Fatalf("expected exactly 1 router, got %d", len(cfg.Routers))
@@ -136,7 +408,7 @@ func TestGenerateCompatProfile(t *testing.T) {
 }
 
 func TestGenerateRandomProfileValidates(t *testing.T) {
-	cfg := generate(t, "standard-1420", true, "dns", 1420, "x", false)
+	cfg, data := generate(t, "standard-1420", true, "dns", 1420, "x", false, "3.1")
 
 	if len(cfg.Routers) != 1 {
 		t.Fatalf("expected exactly 1 router, got %d", len(cfg.Routers))
@@ -144,6 +416,7 @@ func TestGenerateRandomProfileValidates(t *testing.T) {
 	if cfg.Routers[0].Obf == nil {
 		t.Fatal("routers[0].Obf is nil")
 	}
+	assertAWG31Profile(t, cfg.Obf, data)
 	validateProfile(t, cfg.Obf, []*state.ObfPeerParams{cfg.Routers[0].Obf})
 }
 
@@ -164,7 +437,7 @@ func TestGenerateFivePeerProfilesValidate(t *testing.T) {
 		{name: "preset shared profile", randomShared: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := generate(t, "standard-1420", tc.randomShared, amnezigo.ProtocolRandom, 1420, strings.Join(ids, ","), false)
+			cfg, _ := generate(t, "standard-1420", tc.randomShared, amnezigo.ProtocolRandom, 1420, strings.Join(ids, ","), false, "3.1")
 
 			if len(cfg.Routers) != len(ids) {
 				t.Fatalf("expected exactly %d routers, got %d", len(ids), len(cfg.Routers))
@@ -210,7 +483,7 @@ func TestGenerateFivePeerProfilesValidate(t *testing.T) {
 
 func TestGenerateUnknownProtocolFails(t *testing.T) {
 	outPath := filepath.Join(t.TempDir(), "out.yaml")
-	err := run("standard-1420", false, "smtp", 1420, "node-a", false, outPath, false)
+	err := run("standard-1420", false, "smtp", 1420, "node-a", false, "3.1", outPath, false)
 	if err == nil {
 		t.Fatal("expected an error for unknown protocol, got nil")
 	}
@@ -219,9 +492,23 @@ func TestGenerateUnknownProtocolFails(t *testing.T) {
 	}
 }
 
+func TestGenerateRejectsInvalidAWGVersion(t *testing.T) {
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	err := run(defaultPreset, false, "quic", 1420, "node-a", false, "9.9", outPath, false)
+	if err == nil {
+		t.Fatal("expected an error for an unknown awg version, got nil")
+	}
+	if !strings.Contains(err.Error(), "unsupported awg_version") {
+		t.Errorf("error should explain the unsupported version: %v", err)
+	}
+	if _, statErr := os.Stat(outPath); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("no output file should be created on error; stat err = %v", statErr)
+	}
+}
+
 func TestGenerateRejectsNegativeMTU(t *testing.T) {
 	outPath := filepath.Join(t.TempDir(), "out.yaml")
-	err := run(defaultPreset, false, "quic", -1, "node-a", false, outPath, false)
+	err := run(defaultPreset, false, "quic", -1, "node-a", false, "3.1", outPath, false)
 	if err == nil {
 		t.Fatal("expected an error for negative mtu, got nil")
 	}
@@ -241,7 +528,7 @@ func TestGenerateRejectsTinyMTU(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			outPath := filepath.Join(t.TempDir(), "out.yaml")
-			err := run(defaultPreset, random, "quic", 100, "node-a", false, outPath, false)
+			err := run(defaultPreset, random, "quic", 100, "node-a", false, "3.1", outPath, false)
 			if err == nil {
 				t.Fatal("expected an error for mtu 100, got nil")
 			}
@@ -257,9 +544,18 @@ func TestGenerateRejectsTinyMTU(t *testing.T) {
 	}
 }
 
+func TestGenerateAWG30RandomBorderlineMTU(t *testing.T) {
+	// The draw is random, so 12 runs are needed to hit a drawn S1 that breaks
+	// the MTU budget and exercise the per-attempt redraw.
+	for range 12 {
+		cfg, _ := generate(t, defaultPreset, true, "quic", 240, "node-a", false, "3.0")
+		validateProfile(t, cfg.Obf, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+	}
+}
+
 func TestGenerateDefaultMTUProducesNonFallbackChains(t *testing.T) {
 	// mtu 0 selects the preset default; the chains must still be real.
-	cfg := generate(t, defaultPreset, false, "quic", 0, "node-a,node-b", false)
+	cfg, _ := generate(t, defaultPreset, false, "quic", 0, "node-a,node-b", false, "3.1")
 
 	if len(cfg.Routers) != 2 {
 		t.Fatalf("expected exactly 2 routers, got %d", len(cfg.Routers))
@@ -279,6 +575,68 @@ func TestGenerateDefaultMTUProducesNonFallbackChains(t *testing.T) {
 				t.Errorf("routers[%d].Obf.I%d is %d bytes, not a real chain", i, j+1, n)
 			}
 		}
+	}
+}
+
+func TestValidateServerConfigWarningsAndErrors(t *testing.T) {
+	validHeaders := func(s amnezigo.ServerObfuscationConfig) amnezigo.ServerObfuscationConfig {
+		s.H1 = amnezigo.HeaderRange{Min: 100, Max: 5000000}
+		s.H2 = amnezigo.HeaderRange{Min: 10000000, Max: 200000000}
+		s.H3 = amnezigo.HeaderRange{Min: 400000000, Max: 800000000}
+		s.H4 = amnezigo.HeaderRange{Min: 1000000000, Max: 2100000000}
+		s.Jmin = 250
+		s.Jmax = 800
+		return s
+	}
+
+	for _, tc := range []struct {
+		name     string
+		server   amnezigo.ServerObfuscationConfig
+		wantCode string
+		wantWarn bool
+	}{
+		{
+			name: "error severity blocks",
+			server: validHeaders(amnezigo.ServerObfuscationConfig{
+				S1: 32, S2: 32, S3: 32, S4: 32,
+				HeaderProtectionKey: "not-base64",
+			}),
+			wantCode: "HPK003",
+		},
+		{
+			name: "warning severity does not block",
+			// Random trailers with unequal S is amnezigo TRL001: a warning,
+			// even though a profile fragment has no [Interface] section.
+			server: validHeaders(amnezigo.ServerObfuscationConfig{
+				S1: 16, S2: 20, S3: 16, S4: 16,
+				RandomTrailers: true,
+			}),
+			wantCode: "TRL001",
+			wantWarn: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var warn bytes.Buffer
+			err := validateServerConfig(tc.server, &warn)
+			if tc.wantWarn {
+				if err != nil {
+					t.Fatalf("warning-only findings must not fail, got %v", err)
+				}
+				if !strings.Contains(warn.String(), tc.wantCode) {
+					t.Errorf("stderr should report %s, got %q", tc.wantCode, warn.String())
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("error-severity findings must fail, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantCode) {
+				t.Errorf("error should name %s: %v", tc.wantCode, err)
+			}
+			if warn.Len() != 0 {
+				t.Errorf("no warning expected alongside a blocking error, got %q", warn.String())
+			}
+		})
 	}
 }
 

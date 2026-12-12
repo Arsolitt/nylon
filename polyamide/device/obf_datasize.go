@@ -1,17 +1,9 @@
 package device
 
-import (
-	"errors"
-	"strconv"
-)
-
 func newDataSizeObf(val string) (obf, error) {
-	length, err := strconv.Atoi(val)
+	length, err := parseObfLen(val)
 	if err != nil {
 		return nil, err
-	}
-	if length < 0 {
-		return nil, errors.New("length must not be negative")
 	}
 
 	return &dataSizeObf{

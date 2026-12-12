@@ -5,7 +5,7 @@ sidebar:
   order: 8
 ---
 
-Vanilla WireGuard is easy to recognize on the wire. Every handshake packet starts with a fixed 4-byte message type (1 through 4) and has fixed sizes, so deep packet inspection (DPI) can identify and block WireGuard connections even though their content is encrypted. Nylon's obfuscation layer — wire-compatible with the AmneziaWG 2.0 format — lets you reshape that traffic so the mesh no longer looks like WireGuard.
+Vanilla WireGuard is easy to recognize on the wire. Every handshake packet starts with a fixed 4-byte message type (1 through 4) and has fixed sizes, so deep packet inspection (DPI) can identify and block WireGuard connections even though their content is encrypted. Nylon's obfuscation layer — wire-compatible with the AmneziaWG 2.0 and 3.1 formats — lets you reshape that traffic so the mesh no longer looks like WireGuard. The mesh speaks 2.0 until the central profile carries one of the optional 3.1 keys, and 3.1 from then on.
 
 Obfuscation changes the shape of handshake packets:
 
@@ -13,6 +13,13 @@ Obfuscation changes the shape of handshake packets:
 - **Custom type words** — each handshake message carries a type word drawn from a range you choose instead of the fixed 1–4.
 - **Custom padding** — each handshake message type is padded to a size you choose.
 - **Protocol templates** — initiation packets can be laid out to imitate another protocol such as QUIC, so a packet capture reads like ordinary application traffic.
+
+AWG 3.1 adds four optional knobs on top of that surface:
+
+- **Header protection** — a shared 32-byte key XORs the head of every packet with a ChaCha20 keystream, so even the message type word is unreadable without the key.
+- **Content padding addition** — every transport packet gains a random amount of extra padding drawn from a configured range, so sizes stop falling into fixed buckets. It takes priority over random trailers for transport packets.
+- **Random trailers** — a random number of bytes is appended to handshake packets, and to transport packets as long as no content padding range is set.
+- **Cookie suppression** — the node stops sending cookie replies, removing WireGuard's under-load behaviour as an active-probing fingerprint. The cost is the one upstream documents: under load the node skips the whole under-load logic (MAC2 check, cookie replies and handshake rate limiting), so it loses protection against handshake flooding.
 
 Obfuscation does **not** change anything else: the cryptography, the key exchange, and routing are exactly the same as vanilla WireGuard. Only the byte layout of packets on the wire differs.
 
@@ -22,7 +29,7 @@ Obfuscation is configured at two levels in `central.yaml` (see [Configuration Re
 
 | Level | Fields | Scope |
 | --- | --- | --- |
-| Central `obf` profile | `jc`, `jmin`, `jmax`, `s1`–`s4`, `h1`–`h4` | One shared profile for the whole mesh |
+| Central `obf` profile | `jc`, `jmin`, `jmax`, `s1`–`s4`, `h1`–`h4`, plus the optional 3.1 keys `header_protection_key`, `content_padding_addition`, `random_trailers`, `disable_cookies` | One shared profile for the whole mesh |
 | Per-node `obf` (`routers[].obf`, `clients[].obf`) | `protocol`, `i1`–`i5` | Sender-local, may differ per node |
 
 A minimal central profile with a per-node QUIC-style template:
@@ -58,6 +65,39 @@ routers:
     i4: <b 0xc0ff><b 0x00000001><b 0x08><r 8><b 0x00><b 0x00><b 0x0005><b 0x01><t><r 5>
 ```
 
+To speak AWG 3.1, add the four optional keys to the same central profile. The example pins `s1`–`s4` to a single value because random trailers require uniform padding (see below); the header-protection key is standard base64 of exactly 32 bytes:
+
+```yaml title="central.yaml (AWG 3.1 profile)"
+obf:
+  jc: 5
+  jmin: 250
+  jmax: 800
+  s1: 16
+  s2: 16
+  s3: 16
+  s4: 16
+  h1:
+    min: 100
+    max: 5000000
+  h2:
+    min: 10000000
+    max: 200000000
+  h3:
+    min: 400000000
+    max: 800000000
+  h4:
+    min: 1000000000
+    max: 2100000000
+  header_protection_key: <base64, 32 bytes>
+  content_padding_addition:
+    min: 2
+    max: 8
+  random_trailers: true
+  disable_cookies: true
+```
+
+Omitting any of the four keeps that knob off: a profile with none of them is exactly the 2.0 wire format, which is why upgrading the binary and switching the profile are separate steps (see [Operational Notes](#operational-notes)).
+
 ### The Central Profile Must Match Mesh-Wide
 
 The `s1`–`s4` and `h1`–`h4` values are a wire contract between every pair of nodes:
@@ -66,6 +106,23 @@ The `s1`–`s4` and `h1`–`h4` values are a wire contract between every pair of
 - A **receiver** classifies incoming packets using **its own** `s`/`h` values.
 
 If two nodes carry different `s`/`h` values, the receiver fails to classify the sender's packets and drops them silently. The junk-packet knobs `jc`, `jmin`, `jmax` are not part of that wire contract — junk datagrams are sender-local camouflage that receivers discard unclassified — but they cannot diverge either: they exist only in the single central `obf` profile, which is distributed identically to every node. [nylon-genesis](/guides/genesis) enforces this by construction.
+
+The 3.1 knobs follow the same rule. `header_protection_key` is a wire contract: a peer without the key (or with a different one) reads a garbage type word and drops the packet. `random_trailers` must be enabled on both sides, because a receiver without it rejects the longer packets. `content_padding_addition` is applied by the sender and clamped to the peer's UDP window, but setting it on both sides keeps the two directions symmetrical.
+
+### Random Trailers Need Uniform S1–S4
+
+With `random_trailers: true`, nylon rejects a profile whose four padding values differ, at config validation:
+
+```yaml title="central.yaml (uniform padding with trailers)"
+obf:
+  s1: 16
+  s2: 16
+  s3: 16
+  s4: 16
+  random_trailers: true
+```
+
+The requirement is measured, not cosmetic. The receiver classifies a packet by testing the message classes in order — initiation, response, cookie, transport — and reading the type word at that class's padding offset whenever the packet is at least that class's expected size. With trailers on, a packet larger than `s1` plus the initiation size has to survive three random-word range tests before it reaches its own class. With the `standard-1420` values (`s1=32 s2=28 s3=20 s4=16`) and trailers on, the classifier accepted 86.6% of 1500-byte transport packets — roughly 13% of bulk traffic silently dropped — while uniform `s1`–`s4=16` accepted 100% (200,000 random packets per case, measured 2026-12-12). Upstream's README gives the same advice: use the same values for `S1`–`S4` to reduce the risk of misdetecting the packet type.
 
 ### I-Patterns Are Sender-Local
 
@@ -104,7 +161,7 @@ In nylon, chains are rendered only for I-packet camouflage, and there the data s
 Each pattern renders one pre-handshake camouflage datagram: `i1`–`i5` are sent in order ahead of every handshake initiation, followed by the `jc` junk datagrams and only then the real initiation message — none of them replaces or shapes an actual handshake message. Reading the `i1` example above: it opens with fixed bytes that imitate the target protocol's header, injects random bytes, carries a timestamp, and ends with trailing random bytes — so each camouflage datagram has the length and layout of the chosen template rather than of WireGuard.
 
 ::::note
-No I-pattern content is verified when a packet is received: the live receive path classifies packets purely by size and by the `h` ranges of the mesh-uniform central profile, matching upstream AmneziaWG 2.0 behavior. The patterns shape what a node sends; the cryptography — not the pattern — provides authenticity.
+No I-pattern content is verified when a packet is received: the live receive path classifies packets purely by size and by the `h` ranges of the mesh-uniform central profile, matching upstream AmneziaWG behavior (including its trailer-aware size check when `random_trailers` is on). The patterns shape what a node sends; the cryptography — not the pattern — provides authenticity.
 ::::
 
 ### Validation Limits
@@ -116,15 +173,18 @@ Nylon validates obf profiles when it loads the config, before any device apply:
 - `s1`–`s4` are each capped at the device message buffer minus the 1420-byte default MTU and the 19-byte transport framing (`MaxMessageSize − 1420 − 19` = `64096` on the Linux build), so an MTU-sized transport packet plus `s4` still fits the buffer. The per-node `mtu` budget uses the same overhead, and an omitted `mtu` is checked as the 1420-byte default.
 - Junk generation is bounded: `jc` ≤ 64 datagrams per handshake and `jmin`/`jmax` ≤ 4096 bytes, with `jmin` ≤ `jmax`. Values that would turn one handshake into an allocation burst are rejected before apply.
 - I-specs (`i1`–`i5`) are validated at config load as a tag grammar: printable ASCII only; spaces only between tags and between a tag name and its argument; every other byte inside a `<...>` component; only the device's tags (`<b>`, `<t>`, `<r>`, `<rc>`, `<rd>`, `<dz>`, `<d>`, `<ds>`) with at most one argument; and an accumulated fixed length no greater than the device message buffer. Unknown tags, text outside tags, negative lengths, odd or invalid hex, extra arguments, and overflow are rejected. The UAPI emitter additionally blanks any spec containing non-printable bytes as a last-line defense.
-- AmneziaWG 3.x-only parameters (`header_protection_key`, `content_padding_addition`, `random_trailers`, `disable_cookies`, `rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, and `max_handshake_attempts`) are rejected only at the device UAPI boundary, where the parser fails them with `UAPI knob %q is AWG 3.x-only and unsupported by this AWG 2.0 build`. They are not `central.yaml` fields — the config decoder silently ignores unknown YAML keys, so a hand-written 3.x parameter under `obf:` is ignored, not rejected. No non-2.0 wire format can be activated.
+- The four AWG 3.1 keys are validated at config load. `header_protection_key` must be standard base64 of exactly 32 bytes and must not be all zeroes (the device treats a zero key as header protection switched off), and every `s1`–`s4` must be at least 12 (the ChaCha20 nonce) when it is set. `content_padding_addition` needs both bounds — a lone zero bound is rejected — with `max` no smaller than `min`. `random_trailers: true` requires uniform `s1`–`s4`, and a `disable_cookies: true` value passes through unchanged.
+- The five AWG 3.x timer-range knobs (`rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, `max_handshake_attempts`) are rejected only at the device UAPI boundary, where the parser fails them with `UAPI knob %q is an unsupported AWG 3.x timer knob`. They are not `central.yaml` fields — the config decoder silently ignores unknown YAML keys — and timer ranges are a separate later change.
 
-A device rejection is non-fatal. If applying the profile to the UAPI fails, nylon logs `failed to apply obf profile; continuing WireGuard sync` as a warning and keeps syncing WireGuard rather than aborting the daemon.
+A device rejection on a config reload is non-fatal: nylon logs `failed to apply obf profile; continuing WireGuard sync` as a warning and keeps syncing WireGuard. At startup the same rejection is fatal, and the daemon exits with `failed to initialize nylon: failed to configure wg device`.
+
 
 ## Generating Profiles with nylon-genesis
 
 Hand-writing a mesh-consistent profile is error-prone: one wrong `h` range on a single node blackholes that node's traffic. [nylon-genesis](/guides/genesis) is the recommended way to produce obfuscation config:
 
 - It generates the central `obf` profile and per-node I-patterns together, so the mesh-uniform values match by construction.
+- It emits an AWG 3.1 profile by default: a header-protection key, the preset's content-padding range, random trailers and cookie suppression, and uniform `s1`–`s4` whenever trailers are on.
 - It offers named protocol templates (for example `quic`) that fill in realistic `i1`–`i4` patterns like the ones shown above.
 - Empty I-specs are never emitted, and `i5` stays empty for the named templates.
 
@@ -132,9 +192,10 @@ If you are bootstrapping a new mesh, generate the config first and tune the obfu
 
 ## Operational Notes
 
+- **Roll 3.1 out in two steps.** First upgrade every node's binary while the 2.0 profile stays unchanged: the new binary keeps speaking 2.0 until a 3.x key appears. Then switch the profile. A 3.1 profile shipped to a mixed fleet does not work — nodes at or below `v0.9.0` silently ignore the unknown `obf:` keys, so they keep speaking 2.0 while the upgraded nodes speak 3.1, and the two sides cannot classify each other's packets.
 - **Profile switches are a maintenance event.** A changed profile applies live on config sync, but handshakes already in flight can fail for up to one rekey window while nodes converge on the new layout. Schedule profile changes accordingly.
 - **A brief packet loss at startup is benign.** Right after a profile change, packets sealed with the pre-profile layout are dropped and then retransmitted under the new one; connectivity recovers on its own.
-- **Correctness is pinned by tests.** The obfuscation layer is validated against golden vectors from upstream amneziawg-go (46 vectors over 3 profiles, pinned to a fixed upstream revision), and an interop harness runs nylon against an in-process reference device built from the upstream amneziawg-go implementation (`github.com/amnezia-vpn/amneziawg-go/v3`) over real UDP:
+- **Correctness is pinned by tests.** The obfuscation layer is validated against golden vectors from upstream amneziawg-go (76 vectors over 7 profiles — the 46 unchanged 2.0 vectors plus 30 AWG 3.1 vectors), and an interop harness runs nylon against an in-process reference device built from the upstream amneziawg-go implementation (`github.com/amnezia-vpn/amneziawg-go/v3`) over real UDP, with one leg on the 2.0 knob lines and one carrying the four 3.1 knobs in both directions:
 
 ```bash
 go test -tags awg_ref_interop ./interop/awgref/

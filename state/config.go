@@ -2,7 +2,9 @@ package state
 
 import (
 	"cmp"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -51,9 +53,18 @@ type ObfHeaderRange struct {
 	Max uint32
 }
 
-// ObfProfile is the mesh-wide shared AWG 2.0 obfuscation profile (S/H/J).
-// Living at CentralCfg level makes S/H uniform across the full mesh by
-// construction, which wire compatibility requires (design §2.4).
+// ObfRange16 is an inclusive uint16 range, the width of the AWG 3.x
+// content padding addition.
+type ObfRange16 struct {
+	Min uint16 `yaml:"min"`
+	Max uint16 `yaml:"max"`
+}
+
+// ObfProfile is the mesh-wide shared AWG obfuscation profile (S/H/J plus the
+// optional 3.x knobs). Presence of a 3.x key switches that knob on; their
+// absence is exactly the AWG 2.0 wire format. Living at CentralCfg level
+// makes S/H uniform across the full mesh by construction, which wire
+// compatibility requires (design §2.4).
 type ObfProfile struct {
 	Jc   uint32         `yaml:",omitempty"`
 	Jmin uint32         `yaml:",omitempty"`
@@ -66,6 +77,11 @@ type ObfProfile struct {
 	H2   ObfHeaderRange `yaml:",omitempty"`
 	H3   ObfHeaderRange `yaml:",omitempty"`
 	H4   ObfHeaderRange `yaml:",omitempty"`
+
+	HeaderProtectionKey    string     `yaml:"header_protection_key,omitempty"`
+	ContentPaddingAddition ObfRange16 `yaml:"content_padding_addition,omitempty"`
+	RandomTrailers         bool       `yaml:"random_trailers,omitempty"`
+	DisableCookies         bool       `yaml:"disable_cookies,omitempty"`
 }
 
 // Validate performs structural load-time checks. Deep parameter validation
@@ -107,6 +123,45 @@ func (p *ObfProfile) Validate() error {
 					i+1, ranges[i].Min, ranges[i].Max, j+1, ranges[j].Min, ranges[j].Max)
 			}
 		}
+	}
+	if p.HeaderProtectionKey != "" {
+		key, err := base64.StdEncoding.DecodeString(p.HeaderProtectionKey)
+		if err != nil {
+			return fmt.Errorf("header_protection_key must be standard base64: %w", err)
+		}
+		if len(key) != device.HeaderCipherKeySize {
+			return fmt.Errorf("header_protection_key must decode to %d bytes, got %d", device.HeaderCipherKeySize, len(key))
+		}
+		// The device reads a zero key as header protection switched off, so an
+		// all-zero key would leave the type word in plaintext while the config
+		// claims otherwise.
+		var hpk device.HeaderCipherKey
+		copy(hpk[:], key)
+		if hpk.IsZero() {
+			return errors.New("header_protection_key must not be all zeroes: the device treats a zero key as header protection switched off")
+		}
+		// Header protection runs a ChaCha20 pass over the first s bytes, so
+		// every S prefix must cover the nonce (amnezigo HPK001).
+		for i, s := range [4]uint32{p.S1, p.S2, p.S3, p.S4} {
+			if s < device.HeaderCipherNonceSize {
+				return fmt.Errorf("s%d (%d) must be at least %d when header_protection_key is set",
+					i+1, s, device.HeaderCipherNonceSize)
+			}
+		}
+	}
+	if cp := p.ContentPaddingAddition; cp.Min != 0 || cp.Max != 0 {
+		if cp.Max < cp.Min {
+			return fmt.Errorf("content_padding_addition max (%d) must not be less than min (%d)", cp.Max, cp.Min)
+		}
+		if cp.Min == 0 || cp.Max == 0 {
+			return fmt.Errorf("content_padding_addition must set both min and max or neither, got min %d, max %d", cp.Min, cp.Max)
+		}
+	}
+	// The receive-side classifier tests each packet class's padding offset in
+	// order; with unequal S a trailer-carrying packet can be read as an earlier
+	// class and dropped, so uniform prefixes are required, not merely advised.
+	if p.RandomTrailers && (p.S1 != p.S2 || p.S2 != p.S3 || p.S3 != p.S4) {
+		return fmt.Errorf("random_trailers requires uniform s1..s4, got %d/%d/%d/%d", p.S1, p.S2, p.S3, p.S4)
 	}
 	return nil
 }
@@ -283,7 +338,8 @@ type CentralCfg struct {
 	Timestamp           int64
 	ExcludeIPs          []netip.Prefix `yaml:"exclude_ips,omitempty"`           // split tunnel, default excluded ip ranges for the whole network, if empty, all advertised prefixes will be included
 	DynamicPrefixRanges []netip.Prefix `yaml:"dynamic_prefix_ranges,omitempty"` // ranges dynamic prefixes may be announced from (design §4.6); receivers drop announcements for prefixes outside their central prefixes and these ranges
-	Obf                 *ObfProfile    `yaml:"obf,omitempty"`                   // mesh-wide shared AWG 2.0 profile; nil = vanilla-compat
+	Obf                 *ObfProfile    `yaml:"obf,omitempty"`                   // mesh-wide shared AWG profile; nil = vanilla-compat
+
 }
 
 // TunablesOverrides carries optional router tunable overrides from the local

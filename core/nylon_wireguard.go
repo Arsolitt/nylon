@@ -3,6 +3,7 @@ package core
 import (
 	"bufio"
 	"cmp"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"slices"
@@ -37,20 +38,26 @@ func resolveTunOptions(cfg *state.LocalCfg) tun.CreateOptions {
 	return opts
 }
 
-// obfDeviceIPC renders the device-level AWG 2.0 UAPI knobs for the active
-// central config. A nil profile yields the vanilla-compat default: AWG with
-// every parameter unset picks message type 0 (PickOne over a zero range),
-// which is NOT vanilla WireGuard — pinning H1..H4 to the WG message types
-// preserves byte-level vanilla behavior for existing meshes and the
-// version-skew window (design §2.4). I-packets are sender-local: only this
-// node's own ObfPeerParams apply.
+// obfDeviceIPC renders the device-level AWG UAPI knobs for the active central
+// config. A nil profile yields the vanilla-compat default: AWG with every
+// parameter unset picks message type 0 (PickOne over a zero range), which is
+// NOT vanilla WireGuard — pinning H1..H4 to the WG message types preserves
+// byte-level vanilla behavior for existing meshes and the version-skew window
+// (design §2.4). I-packets are sender-local: only this node's own
+// ObfPeerParams apply.
 //
 // The UAPI setter merges omitted device keys with the current device state, so
 // every knob is rendered with an explicit value on every call. A switch to the
 // vanilla profile must overwrite junk/padding/I-chain state left by the
-// previous profile instead of inheriting it.
+// previous profile instead of inheriting it. The four AWG 3.x knobs follow the
+// same rule: reloading a 3.1 profile as 2.0 has to clear header protection,
+// content padding, trailers and cookies, and a zero header-protection key is
+// the 64-character hex form the UAPI accepts as a clear.
 func obfDeviceIPC(obf *state.ObfProfile, local *state.ObfPeerParams) string {
 	var b strings.Builder
+	headerKey := strings.Repeat("0", device.HeaderCipherKeySize*2)
+	contentPadding := "0-0"
+	var randomTrailers, disableCookies bool
 	if obf == nil {
 		b.WriteString("jc=0\njmin=0\njmax=0\n")
 		b.WriteString("s1=0\ns2=0\ns3=0\ns4=0\n")
@@ -64,7 +71,21 @@ func obfDeviceIPC(obf *state.ObfProfile, local *state.ObfPeerParams) string {
 		for i, h := range obf.EffectiveHeaders() {
 			fmt.Fprintf(&b, "h%d=%d-%d\n", i+1, h.Min, h.Max)
 		}
+		// The profile stores the header-protection key as base64 (the form
+		// amnezigo emits); the UAPI line carries exactly 64 hex characters.
+		if key, err := base64.StdEncoding.DecodeString(obf.HeaderProtectionKey); err == nil &&
+			len(key) == device.HeaderCipherKeySize {
+			headerKey = hex.EncodeToString(key)
+		}
+		if cp := obf.ContentPaddingAddition; cp.Min > 0 && cp.Max > 0 {
+			contentPadding = fmt.Sprintf("%d-%d", cp.Min, cp.Max)
+		}
+		randomTrailers = obf.RandomTrailers
+		disableCookies = obf.DisableCookies
 	}
+	fmt.Fprintf(&b, "header_protection_key=%s\n", headerKey)
+	fmt.Fprintf(&b, "content_padding_addition=%s\n", contentPadding)
+	fmt.Fprintf(&b, "random_trailers=%t\ndisable_cookies=%t\n", randomTrailers, disableCookies)
 	var specs [5]string
 	if local != nil {
 		specs = [5]string{local.I1, local.I2, local.I3, local.I4, local.I5}
@@ -246,7 +267,8 @@ func (n *Nylon) SyncWireGuard() error {
 		n.AppliedSystem.Peers = make(map[state.NodeId]state.NyPublicKey)
 	}
 
-	// (re-)apply the AWG 2.0 obfuscation knobs; a config reload may switch the
+	// (re-)apply the AWG obfuscation knobs; a config reload may switch the
+
 	// S/H profile live. In-flight handshakes can fail for one rekey window —
 	// maintenance-action semantics (design §2.4). A rejected profile must not
 	// freeze reconciliation: the remaining sync still converges, and the next

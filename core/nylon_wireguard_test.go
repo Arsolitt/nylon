@@ -2,6 +2,8 @@ package core
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"log/slog"
 	"strings"
 	"testing"
@@ -12,6 +14,14 @@ import (
 	"github.com/encodeous/nylon/state"
 	"github.com/goccy/go-yaml"
 )
+
+// obf31ClearLines renders the four device lines an absent or 2.0 profile emits
+// so that a previous 3.1 configuration is cleared on the same device.
+func obf31ClearLines() string {
+	return "header_protection_key=" + strings.Repeat("0", device.HeaderCipherKeySize*2) + "\n" +
+		"content_padding_addition=0-0\n" +
+		"random_trailers=false\ndisable_cookies=false\n"
+}
 
 func testObfProfile() *state.ObfProfile {
 	return &state.ObfProfile{
@@ -33,6 +43,7 @@ func TestObfDeviceIPCNilProfileEmitsCompatDefaults(t *testing.T) {
 	want := "jc=0\njmin=0\njmax=0\n" +
 		"s1=0\ns2=0\ns3=0\ns4=0\n" +
 		"h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+		obf31ClearLines() +
 		"i1=\ni2=\ni3=\ni4=\ni5=\n"
 	if got := obfDeviceIPC(nil, nil); got != want {
 		t.Errorf("obfDeviceIPC(nil, nil) = %q, want %q", got, want)
@@ -43,6 +54,7 @@ func TestObfDeviceIPCFullProfile(t *testing.T) {
 	want := "jc=2\njmin=50\njmax=90\n" +
 		"s1=30\ns2=25\ns3=15\ns4=10\n" +
 		"h1=100-200\nh2=300-400\nh3=500-600\nh4=700-800\n" +
+		obf31ClearLines() +
 		"i1=\ni2=\ni3=\ni4=\ni5=\n"
 	if got := obfDeviceIPC(testObfProfile(), nil); got != want {
 		t.Errorf("obfDeviceIPC(profile, nil) = %q, want %q", got, want)
@@ -57,6 +69,7 @@ func TestObfDeviceIPCEmptyProfile(t *testing.T) {
 	want := "jc=0\njmin=0\njmax=0\n" +
 		"s1=0\ns2=0\ns3=0\ns4=0\n" +
 		"h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+		obf31ClearLines() +
 		"i1=\ni2=\ni3=\ni4=\ni5=\n"
 	got := obfDeviceIPC(&state.ObfProfile{}, nil)
 	if got != want {
@@ -79,6 +92,7 @@ func TestObfDeviceIPCPartialProfilePinsVanillaSlots(t *testing.T) {
 	want := "jc=0\njmin=0\njmax=0\n" +
 		"s1=0\ns2=0\ns3=0\ns4=0\n" +
 		"h1=100-200\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+		obf31ClearLines() +
 		"i1=\ni2=\ni3=\ni4=\ni5=\n"
 	got := obfDeviceIPC(profile, nil)
 	if got != want {
@@ -117,6 +131,7 @@ func TestObfDeviceIPCLocalParams(t *testing.T) {
 		want := "jc=0\njmin=0\njmax=0\n" +
 			"s1=0\ns2=0\ns3=0\ns4=0\n" +
 			"h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+			obf31ClearLines() +
 			"i1=16-28-100-4\ni2=\ni3=150-3-1\ni4=\ni5=\n"
 		if got := obfDeviceIPC(nil, local); got != want {
 			t.Errorf("obfDeviceIPC(nil, local) = %q, want %q", got, want)
@@ -127,6 +142,7 @@ func TestObfDeviceIPCLocalParams(t *testing.T) {
 		want := "jc=2\njmin=50\njmax=90\n" +
 			"s1=30\ns2=25\ns3=15\ns4=10\n" +
 			"h1=100-200\nh2=300-400\nh3=500-600\nh4=700-800\n" +
+			obf31ClearLines() +
 			"i1=16-28-100-4\ni2=\ni3=150-3-1\ni4=\ni5=\n"
 		if got := obfDeviceIPC(testObfProfile(), local); got != want {
 			t.Errorf("obfDeviceIPC(profile, local) = %q, want %q", got, want)
@@ -156,6 +172,7 @@ func TestObfDeviceIPCLocalParams(t *testing.T) {
 		want := "jc=0\njmin=0\njmax=0\n" +
 			"s1=0\ns2=0\ns3=0\ns4=0\n" +
 			"h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n" +
+			obf31ClearLines() +
 			"i1=\ni2=\ni3=\ni4=\ni5=\n"
 		if got := obfDeviceIPC(nil, &state.ObfPeerParams{Protocol: "quic"}); got != want {
 			t.Errorf("obfDeviceIPC(nil, empty local) = %q, want %q", got, want)
@@ -253,6 +270,199 @@ func TestObfDeviceIPCResetsVanillaAfterProfile(t *testing.T) {
 	for _, want := range []string{"h1=1\n", "h2=2\n", "h3=3\n", "h4=4\n"} {
 		if !strings.Contains(after, want) {
 			t.Errorf("vanilla switch did not pin %q:\n%s", want, after)
+		}
+	}
+}
+
+// TestObfDeviceIPC31Profile covers the AWG 3.1 device knobs: the base64 header
+// protection key becomes the 64 hex characters the UAPI expects, the padding
+// range keeps the min-max form, and an absent or 2.0 profile emits explicit
+// clearing lines for all four.
+func TestObfDeviceIPC31Profile(t *testing.T) {
+	rawKey := bytes.Repeat([]byte{0x0a, 0xf1}, device.HeaderCipherKeySize/2)
+	hexKey := hex.EncodeToString(rawKey)
+	new31Profile := func() *state.ObfProfile {
+		return &state.ObfProfile{
+			Jc:                     3,
+			Jmin:                   50,
+			Jmax:                   90,
+			S1:                     16,
+			S2:                     16,
+			S3:                     16,
+			S4:                     16,
+			H1:                     state.ObfHeaderRange{Min: 100, Max: 200},
+			H2:                     state.ObfHeaderRange{Min: 300, Max: 400},
+			H3:                     state.ObfHeaderRange{Min: 500, Max: 600},
+			H4:                     state.ObfHeaderRange{Min: 700, Max: 800},
+			HeaderProtectionKey:    base64.StdEncoding.EncodeToString(rawKey),
+			ContentPaddingAddition: state.ObfRange16{Min: 2, Max: 8},
+			RandomTrailers:         true,
+			DisableCookies:         true,
+		}
+	}
+
+	t.Run("renders the four knobs", func(t *testing.T) {
+		want := "jc=3\njmin=50\njmax=90\n" +
+			"s1=16\ns2=16\ns3=16\ns4=16\n" +
+			"h1=100-200\nh2=300-400\nh3=500-600\nh4=700-800\n" +
+			"header_protection_key=" + hexKey + "\n" +
+			"content_padding_addition=2-8\n" +
+			"random_trailers=true\ndisable_cookies=true\n" +
+			"i1=\ni2=\ni3=\ni4=\ni5=\n"
+		if got := obfDeviceIPC(new31Profile(), nil); got != want {
+			t.Errorf("obfDeviceIPC(3.1 profile, nil) = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("clears on a 2.0 profile", func(t *testing.T) {
+		got := obfDeviceIPC(testObfProfile(), nil)
+		for _, want := range []string{
+			"header_protection_key=" + strings.Repeat("0", device.HeaderCipherKeySize*2) + "\n",
+			"content_padding_addition=0-0\n",
+			"random_trailers=false\n",
+			"disable_cookies=false\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("2.0 profile missed clearing line %q: %q", want, got)
+			}
+		}
+	})
+
+	t.Run("clears on a nil profile", func(t *testing.T) {
+		got := obfDeviceIPC(nil, nil)
+		for _, want := range []string{
+			"header_protection_key=" + strings.Repeat("0", device.HeaderCipherKeySize*2) + "\n",
+			"content_padding_addition=0-0\n",
+			"random_trailers=false\n",
+			"disable_cookies=false\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("nil profile missed clearing line %q: %q", want, got)
+			}
+		}
+	})
+
+	t.Run("one-sided padding range clears", func(t *testing.T) {
+		profile := new31Profile()
+		profile.ContentPaddingAddition = state.ObfRange16{Min: 0, Max: 8}
+		got := obfDeviceIPC(profile, nil)
+		if !strings.Contains(got, "content_padding_addition=0-0\n") {
+			t.Errorf("one-sided range did not clear content padding: %q", got)
+		}
+	})
+
+	t.Run("equal padding bounds keep the min-max form", func(t *testing.T) {
+		profile := new31Profile()
+		profile.ContentPaddingAddition = state.ObfRange16{Min: 4, Max: 4}
+		got := obfDeviceIPC(profile, nil)
+		if !strings.Contains(got, "content_padding_addition=4-4\n") {
+			t.Errorf("equal bounds did not render as 4-4: %q", got)
+		}
+	})
+
+	t.Run("absent or malformed key clears", func(t *testing.T) {
+		zeroLine := "header_protection_key=" + strings.Repeat("0", device.HeaderCipherKeySize*2) + "\n"
+		for name, key := range map[string]string{
+			"empty":      "",
+			"not base64": "not-base64!",
+			"short":      base64.StdEncoding.EncodeToString([]byte("too short")),
+		} {
+			profile := new31Profile()
+			profile.HeaderProtectionKey = key
+			got := obfDeviceIPC(profile, nil)
+			if !strings.Contains(got, zeroLine) {
+				t.Errorf("%s key did not clear header protection: %q", name, got)
+			}
+			if strings.Contains(got, hexKey+"\n") {
+				t.Errorf("%s key leaked the previous hex value: %q", name, got)
+			}
+		}
+	})
+}
+
+// TestObfDeviceIPC31RoundTripOnDevice drives the real UAPI setter through a
+// 3.1 profile and back, proving the emitted clearing lines retire header
+// protection, content padding, trailers and cookies on a live device.
+func TestObfDeviceIPC31RoundTripOnDevice(t *testing.T) {
+	dev := device.NewDevice(
+		tuntest.NewChannelTUN().TUN(),
+		conn.NewDefaultBind(),
+		device.NewLogger(device.LogLevelError, ""),
+	)
+	defer dev.Close()
+
+	rawKey := bytes.Repeat([]byte{0xab, 0x0f}, device.HeaderCipherKeySize/2)
+	hexKey := hex.EncodeToString(rawKey)
+	profile := &state.ObfProfile{
+		Jc:                     3,
+		Jmin:                   50,
+		Jmax:                   90,
+		S1:                     16,
+		S2:                     16,
+		S3:                     16,
+		S4:                     16,
+		H1:                     state.ObfHeaderRange{Min: 100, Max: 200},
+		H2:                     state.ObfHeaderRange{Min: 300, Max: 400},
+		H3:                     state.ObfHeaderRange{Min: 500, Max: 600},
+		H4:                     state.ObfHeaderRange{Min: 700, Max: 800},
+		HeaderProtectionKey:    base64.StdEncoding.EncodeToString(rawKey),
+		ContentPaddingAddition: state.ObfRange16{Min: 2, Max: 8},
+		RandomTrailers:         true,
+		DisableCookies:         true,
+	}
+
+	apply := func(label, ipc string) string {
+		t.Helper()
+		if err := dev.IpcSet(ipc); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		got, err := dev.IpcGet()
+		if err != nil {
+			t.Fatalf("%s: read device state: %v", label, err)
+		}
+		return got
+	}
+
+	ipc := apply("apply 3.1 profile", obfDeviceIPC(profile, nil))
+	for _, want := range []string{
+		"header_protection_key=" + hexKey + "\n",
+		"content_padding_addition=2-8\n",
+		"random_trailers=1\n",
+		"disable_cookies=1\n",
+	} {
+		if !strings.Contains(ipc, want) {
+			t.Fatalf("3.1 device state missing %q:\n%s", want, ipc)
+		}
+	}
+
+	ipc = apply("apply 2.0 profile", obfDeviceIPC(testObfProfile(), nil))
+	for _, gone := range []string{"header_protection_key", "content_padding_addition"} {
+		if strings.Contains(ipc, gone) {
+			t.Errorf("2.0 switch left %q in device state:\n%s", gone, ipc)
+		}
+	}
+	for _, want := range []string{"random_trailers=0\n", "disable_cookies=0\n"} {
+		if !strings.Contains(ipc, want) {
+			t.Errorf("2.0 switch did not render %q:\n%s", want, ipc)
+		}
+	}
+
+	ipc = apply("reapply 3.1 profile", obfDeviceIPC(profile, nil))
+	for _, want := range []string{"header_protection_key=" + hexKey + "\n", "content_padding_addition=2-8\n"} {
+		if !strings.Contains(ipc, want) {
+			t.Fatalf("reapplied 3.1 device state missing %q:\n%s", want, ipc)
+		}
+	}
+
+	ipc = apply("apply nil profile", obfDeviceIPC(nil, nil))
+	for _, gone := range []string{"header_protection_key", "content_padding_addition"} {
+		if strings.Contains(ipc, gone) {
+			t.Errorf("nil switch left %q in device state:\n%s", gone, ipc)
+		}
+	}
+	for _, want := range []string{"random_trailers=0\n", "disable_cookies=0\n"} {
+		if !strings.Contains(ipc, want) {
+			t.Errorf("nil switch did not render %q:\n%s", want, ipc)
 		}
 	}
 }

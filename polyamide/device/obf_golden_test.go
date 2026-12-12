@@ -7,25 +7,37 @@ package device
 
 // Golden classification vectors for Device.DeterminePacketTypeAndPadding.
 //
-// Vectors were generated on 2026-08-25 by executing the reference
-// implementation amneziaawg-go v3.1.20260814 (commit 1b86b2a — the exact
-// tree the AWG 2.0 port in polyamide/device was taken from). A one-off
-// generator program (kept outside this repo) built an upstream
-// device.Device on a ChannelTUN, configured knob state purely through the
-// upstream UAPI socket protocol ("set=1" + s/h knob lines), called the
-// upstream DeterminePacketTypeAndPadding over a deterministic input
-// matrix, and printed the expectations below as ground truth.
+// Vectors were generated on 2026-12-12 by executing the reference
+// implementation amneziawg-go v3.1.20261116 (the exact tree the 3.x
+// paths in polyamide/device were re-synced to). A one-off generator
+// program (kept outside this repo) built an upstream device.Device on a
+// ChannelTUN, configured knob state purely through the upstream UAPI
+// socket protocol ("set=1" + s/h knob lines), derived the receive-side
+// 4-byte type hash from the packet's header-protection nonce, and
+// printed the expectations below as ground truth.
 //
-// Matrix: three profiles (compat h1=1-1..h4=4-4; the fixed obf profile
-// jc=5 jmin=250 jmax=800 s1=32 s2=28 s3=20 s4=16 h1=100-5000000
-// h2=10000000-200000000 h3=400000000-800000000 h4=1000000000-2100000000;
-// and all-defaults/empty). Per profile: per message class a packet with
-// the class's ranged type word at the profile's padding offset at the
-// exact expected size, one byte short, one byte long (handshake classes
-// match on exact size; transport uses a size>=expectedSize gate, so
-// over-long transport packets are valid), a large transport packet,
-// pseudo-random garbage, and range-edge words. Regenerate whenever the
-// port source changes.
+// The 2.0 profiles (compat, obf, empty) regenerate identically from this
+// reference; the 3.1 profiles are new:
+//   - hpk: header_protection_key set, s1..s4 >= 12. Type words are
+//     encrypted with upstream's header-protection cipher so these
+//     vectors exercise decryption; plaintext type words must not match.
+//   - trailers: random_trailers on with uniform s1..s4 = 16, including
+//     packets longer than each class's exact expected size.
+//   - cpadding: content_padding_addition 2-8, transport packets with
+//     added content padding.
+//   - full31: header protection, uniform S, trailers and content padding
+//     at once.
+//
+// Matrix for the 2.0 profiles: compat h1=1-1..h4=4-4; the fixed obf
+// profile jc=5 jmin=250 jmax=800 s1=32 s2=28 s3=20 s4=16
+// h1=100-5000000 h2=10000000-200000000 h3=400000000-800000000
+// h4=1000000000-2100000000; and all-defaults/empty. Per profile: per
+// message class a packet with the class's ranged type word at the
+// profile's padding offset at the exact expected size, one byte short,
+// one byte long (handshake classes match on exact size; transport uses
+// a size>=expectedSize gate, so over-long transport packets are valid),
+// a large transport packet, pseudo-random garbage, and range-edge words.
+// Regenerate whenever the port source changes.
 
 import (
 	"encoding/hex"
@@ -48,11 +60,15 @@ type goldenVector struct {
 
 // goldenProfileCfg maps a profile name to the UAPI knob lines that both
 // the upstream generator and this test feed to IpcSet.
-// 46 vectors across 3 profiles
+// 76 vectors across 7 profiles
 var goldenProfileCfg = map[string]string{
-	"compat": "h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n",
-	"obf":    "jc=5\njmin=250\njmax=800\ns1=32\ns2=28\ns3=20\ns4=16\nh1=100-5000000\nh2=10000000-200000000\nh3=400000000-800000000\nh4=1000000000-2100000000\n",
-	"empty":  "",
+	"compat":   "h1=1-1\nh2=2-2\nh3=3-3\nh4=4-4\n",
+	"obf":      "jc=5\njmin=250\njmax=800\ns1=32\ns2=28\ns3=20\ns4=16\nh1=100-5000000\nh2=10000000-200000000\nh3=400000000-800000000\nh4=1000000000-2100000000\n",
+	"empty":    "",
+	"hpk":      "header_protection_key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\ns1=32\ns2=28\ns3=20\ns4=16\nh1=100-5000000\nh2=10000000-200000000\nh3=400000000-800000000\nh4=1000000000-2100000000\n",
+	"trailers": "s1=16\ns2=16\ns3=16\ns4=16\nrandom_trailers=1\nh1=100-5000000\nh2=10000000-200000000\nh3=400000000-800000000\nh4=1000000000-2100000000\n",
+	"cpadding": "s1=32\ns2=28\ns3=20\ns4=16\ncontent_padding_addition=2-8\nh1=100-5000000\nh2=10000000-200000000\nh3=400000000-800000000\nh4=1000000000-2100000000\n",
+	"full31":   "header_protection_key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\ns1=16\ns2=16\ns3=16\ns4=16\nrandom_trailers=1\ncontent_padding_addition=2-8\ndisable_cookies=1\nh1=100-5000000\nh2=10000000-200000000\nh3=400000000-800000000\nh4=1000000000-2100000000\n",
 }
 
 var goldenClassificationVectors = []goldenVector{
@@ -102,14 +118,47 @@ var goldenClassificationVectors = []goldenVector{
 	{name: "empty/transport-long", profile: "empty", packet: "04000000ababababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 0},
 	{name: "empty/transport-large", profile: "empty", packet: "04000000abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 0},
 	{name: "empty/garbage-200", profile: "empty", packet: "dc622521052ebf9c59c1a5373052a5bd917303cc2a0db38b839fda8c66d096144c72207068c8c88c199b8a1983fa74b5d1311ba0a4a4a85aa03f9d95037f3121234c4d76e368bc8f9d1003f549aeba1c7613efa83fd4fa555a8ffc1c76f66d4132851611c6bc3cd826b551a90723db81a79f39f9e77e56bcb5214719441cdaeb6e27ff2a55ff37841575c0f9b83c294b92bde31c842f7c7755a8124a985e71d05886b479a43a90e3639941ed7dd2bc065f33b3afbb8f919d29665c3274ef2eab4ae92ed1ffa620fd", wantMsgSize: 0, wantMsgType: 0, wantPadding: 0},
+	{name: "hpk/initiation-exact", profile: "hpk", packet: "abababababababababababababababababababababababababababababababab8e5fb1afab1af8f372a36d0a57a6653064d7895d528d2bcf2963ed61a649178554935555dd339c25afd2741dc2a02849721b61347582004bda92906f97d6c03a6a4f13892fed3604d8fa4cd86ecd96b512c7333e0d77516d15484036d351508067146048f487d08425391ca84e0dfaaeee0e98b1111880e782bdc7fe372ec11a845dfe58fe8aeedbc79be63edc5ad243aee302de", wantMsgSize: 148, wantMsgType: 1, wantPadding: 32},
+	{name: "hpk/initiation-plaintext", profile: "hpk", packet: "abababababababababababababababababababababababababababababababab87d61200abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 0, wantMsgType: 0, wantPadding: 0},
+	{name: "hpk/response-exact", profile: "hpk", packet: "abababababababababababababababababababababababababababab895853a7ab1af8f372a36d0a57a6653064d7895d528d2bcf2963ed61a649178554935555dd339c25afd2741dc2a02849721b61347582004bda92906f97d6c03a6a4f13892fed3604d8fa4cd86ecd96b512c7333e0d77516d15484036", wantMsgSize: 92, wantMsgType: 2, wantPadding: 28},
+	{name: "hpk/cookie-exact", profile: "hpk", packet: "abababababababababababababababababababab09cf608cab1af8f372a36d0a57a6653064d7895d528d2bcf2963ed61a649178554935555dd339c25afd2741dc2a02849721b61347582004bda92906f97d6c03a", wantMsgSize: 64, wantMsgType: 3, wantPadding: 20},
+	{name: "hpk/transport-exact", profile: "hpk", packet: "abababababababababababababababab09a6cbf6ab1af8f372a36d0a57a66530abababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "hpk/transport-long", profile: "hpk", packet: "abababababababababababababababab09a6cbf6ab1af8f372a36d0a57a66530ababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "hpk/transport-large", profile: "hpk", packet: "abababababababababababababababab09a6cbf6ab1af8f372a36d0a57a66530abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "hpk/garbage-200", profile: "hpk", packet: "dc622521052ebf9c59c1a5373052a5bd917303cc2a0db38b839fda8c66d096144c72207068c8c88c199b8a1983fa74b5d1311ba0a4a4a85aa03f9d95037f3121234c4d76e368bc8f9d1003f549aeba1c7613efa83fd4fa555a8ffc1c76f66d4132851611c6bc3cd826b551a90723db81a79f39f9e77e56bcb5214719441cdaeb6e27ff2a55ff37841575c0f9b83c294b92bde31c842f7c7755a8124a985e71d05886b479a43a90e3639941ed7dd2bc065f33b3afbb8f919d29665c3274ef2eab4ae92ed1ffa620fd", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "trailers/initiation-exact", profile: "trailers", packet: "abababababababababababababababab87d61200abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 148, wantMsgType: 1, wantPadding: 16},
+	{name: "trailers/initiation-trailer", profile: "trailers", packet: "abababababababababababababababab87d61200ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 148, wantMsgType: 1, wantPadding: 16},
+	{name: "trailers/initiation-short", profile: "trailers", packet: "abababababababababababababababab87d61200ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 0, wantMsgType: 0, wantPadding: 0},
+	{name: "trailers/response-exact", profile: "trailers", packet: "abababababababababababababababab80d1f008abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 92, wantMsgType: 2, wantPadding: 16},
+	{name: "trailers/response-trailer", profile: "trailers", packet: "abababababababababababababababab80d1f008ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 92, wantMsgType: 2, wantPadding: 16},
+	{name: "trailers/cookie-exact", profile: "trailers", packet: "abababababababababababababababab0046c323abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 64, wantMsgType: 3, wantPadding: 16},
+	{name: "trailers/cookie-trailer", profile: "trailers", packet: "abababababababababababababababab0046c323ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 64, wantMsgType: 3, wantPadding: 16},
+	{name: "trailers/transport-exact", profile: "trailers", packet: "abababababababababababababababab002f6859abababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "trailers/transport-trailer", profile: "trailers", packet: "abababababababababababababababab002f6859abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "trailers/transport-short", profile: "trailers", packet: "abababababababababababababababab002f6859ababababababababababababababababababababababababababab", wantMsgSize: 0, wantMsgType: 0, wantPadding: 0},
+	{name: "trailers/garbage-200", profile: "trailers", packet: "dc622521052ebf9c59c1a5373052a5bd917303cc2a0db38b839fda8c66d096144c72207068c8c88c199b8a1983fa74b5d1311ba0a4a4a85aa03f9d95037f3121234c4d76e368bc8f9d1003f549aeba1c7613efa83fd4fa555a8ffc1c76f66d4132851611c6bc3cd826b551a90723db81a79f39f9e77e56bcb5214719441cdaeb6e27ff2a55ff37841575c0f9b83c294b92bde31c842f7c7755a8124a985e71d05886b479a43a90e3639941ed7dd2bc065f33b3afbb8f919d29665c3274ef2eab4ae92ed1ffa620fd", wantMsgSize: 0, wantMsgType: 0, wantPadding: 0},
+	{name: "cpadding/initiation-exact", profile: "cpadding", packet: "abababababababababababababababababababababababababababababababab87d61200abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 148, wantMsgType: 1, wantPadding: 32},
+	{name: "cpadding/transport-exact", profile: "cpadding", packet: "abababababababababababababababab002f6859abababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "cpadding/transport-cpadding-min", profile: "cpadding", packet: "abababababababababababababababab002f6859abababababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "cpadding/transport-cpadding-max", profile: "cpadding", packet: "abababababababababababababababab002f6859abababababababababababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "cpadding/transport-large", profile: "cpadding", packet: "abababababababababababababababab002f6859abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "full31/initiation-trailer", profile: "full31", packet: "abababababababababababababababab8e5fb1afab1af8f372a36d0a57a6653064d7895d528d2bcf2963ed61a649178554935555dd339c25afd2741dc2a02849721b61347582004bda92906f97d6c03a6a4f13892fed3604d8fa4cd86ecd96b512c7333e0d77516d15484036d351508067146048f487d08425391ca84e0dfaaeee0e98b1111880e782bdc7fe372ec11a845dfe58fe8aeedbc79be63edc5ad243aee302deababababababababababababababababababababababababababababab", wantMsgSize: 148, wantMsgType: 1, wantPadding: 16},
+	{name: "full31/initiation-plaintext", profile: "full31", packet: "abababababababababababababababab87d61200ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 0, wantMsgType: 0, wantPadding: 0},
+	{name: "full31/response-trailer", profile: "full31", packet: "abababababababababababababababab895853a7ab1af8f372a36d0a57a6653064d7895d528d2bcf2963ed61a649178554935555dd339c25afd2741dc2a02849721b61347582004bda92906f97d6c03a6a4f13892fed3604d8fa4cd86ecd96b512c7333e0d77516d15484036ababababababababababababab", wantMsgSize: 92, wantMsgType: 2, wantPadding: 16},
+	{name: "full31/cookie-trailer", profile: "full31", packet: "abababababababababababababababab09cf608cab1af8f372a36d0a57a6653064d7895d528d2bcf2963ed61a649178554935555dd339c25afd2741dc2a02849721b61347582004bda92906f97d6c03aababababababab", wantMsgSize: 64, wantMsgType: 3, wantPadding: 16},
+	{name: "full31/transport-exact", profile: "full31", packet: "abababababababababababababababab09a6cbf6ab1af8f372a36d0a57a66530abababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
+	{name: "full31/transport-cpadding-trailer", profile: "full31", packet: "abababababababababababababababab09a6cbf6ab1af8f372a36d0a57a66530abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab", wantMsgSize: 32, wantMsgType: 4, wantPadding: 16},
 }
 
-// TestGoldenClassificationUpstream1b86b2a replays every golden vector
-// against this port: the device is configured via IpcSet with the same
-// knob lines the upstream generator used, DeterminePacketTypeAndPadding
-// is called with the same packet and a zeroed 4-byte type hash, and the
-// classification triple must match the upstream expectation exactly.
-func TestGoldenClassificationUpstream1b86b2a(t *testing.T) {
+// TestGoldenClassificationUpstreamV3_1_20261116 replays every golden
+// vector against this port. The receive-side 4-byte type hash is derived
+// exactly as the upstream receive loop does it: a zeroed buffer is run
+// through the device's header-protection cipher keyed by the packet's
+// header-protection nonce, so the 3.1 profile vectors exercise header
+// decryption. DeterminePacketTypeAndPadding is called with the same
+// packet, and the classification triple must match the upstream
+// expectation exactly.
+func TestGoldenClassificationUpstreamV3_1_20261116(t *testing.T) {
 	for _, v := range goldenClassificationVectors {
 		t.Run(v.name, func(t *testing.T) {
 			cfg, ok := goldenProfileCfg[v.profile]
@@ -127,7 +176,16 @@ func TestGoldenClassificationUpstream1b86b2a(t *testing.T) {
 				t.Fatalf("IpcSet(%q): %v", cfg, err)
 			}
 
-			msgSize, msgType, padding := dev.DeterminePacketTypeAndPadding(packet, make([]byte, 4))
+			typeHash := make([]byte, 4)
+			cip, err := dev.HeaderProtectionCipher(packet[:HeaderCipherNonceSize])
+			if err != nil {
+				t.Fatalf("vector %q: header protection cipher: %v", v.name, err)
+			}
+			if cip != nil {
+				cip.XORKeyStream(typeHash, typeHash)
+			}
+
+			msgSize, msgType, padding := dev.DeterminePacketTypeAndPadding(packet, typeHash)
 			if msgSize != v.wantMsgSize || msgType != v.wantMsgType || padding != v.wantPadding {
 				t.Errorf("classification = (%d, %d, %d), upstream want (%d, %d, %d)",
 					msgSize, msgType, padding, v.wantMsgSize, v.wantMsgType, v.wantPadding)

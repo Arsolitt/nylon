@@ -269,11 +269,6 @@ func (peer *Peer) SendHandshakeResponse(srcEndpoint conn.Endpoint) error {
 }
 
 func (device *Device) SendHandshakeCookie(initiatingElem *QueueHandshakeElement) error {
-	if device.disableCookies.Load() {
-		device.Log.Verbosef("Sending cookie response blocked for %v due to disabled cookies", initiatingElem.endpoint.DstToString())
-		return nil
-	}
-
 	device.Log.Verbosef("Sending cookie response for denied handshake message for %v", initiatingElem.endpoint.DstToString())
 
 	sender := binary.LittleEndian.Uint32(initiatingElem.packet[4:8])
@@ -602,23 +597,22 @@ func calculatePaddingSize(packetSize, mtu int) int {
 	return paddedSize - lastUnit
 }
 
-func (device *Device) randomPaddingAddition(packetSize, mtu int) int {
-	addition := device.contentPaddingAddition.Load()
+func (peer *Peer) randomPaddingAddition(packetSize int) int {
+	addition := peer.device.contentPaddingAddition.Load()
 
 	if addition.IsZero() {
 		return -1
 	}
 
-	add := int(addition.PickOne())
-	if mtu != 0 {
-		if packetSize > mtu {
-			packetSize %= mtu
-		}
+	udpWindow := int(peer.udpWindow.Load())
+	if udpWindow < packetSize {
+		return 0
+	}
 
-		space := mtu - packetSize
-		if add > space {
-			add = space
-		}
+	add := int(addition.PickOne())
+	space := udpWindow - packetSize
+	if add > space {
+		add = space
 	}
 	return add
 }
@@ -659,6 +653,19 @@ func (device *Device) RoutineEncryption(id int) {
 
 	for elemsContainer := range device.queue.encryption.c {
 		for _, elem := range elemsContainer.elems {
+			// shift packet offset in case of S4 changes
+			if p := device.paddings.transport.Load(); p != elem.padding {
+				oldOffset := int(elem.padding) + MessageTransportHeaderSize
+				newOffset := int(p) + MessageTransportHeaderSize
+				if newOffset+len(elem.packet) > len(elem.buffer) {
+					elem.packet = nil
+					continue
+				}
+				n := copy(elem.buffer[newOffset:], elem.buffer[oldOffset:oldOffset+len(elem.packet)])
+				elem.packet = elem.buffer[newOffset : newOffset+n]
+				elem.padding = p
+			}
+
 			udpWindow := elem.padding + MinMessageSize + uint32(len(elem.packet))
 			if elem.peer.udpWindow.Load() < udpWindow {
 				elem.peer.udpWindow.Store(udpWindow)
@@ -679,16 +686,16 @@ func (device *Device) RoutineEncryption(id int) {
 			binary.LittleEndian.PutUint32(fieldReceiver, elem.keypair.remoteIndex)
 			binary.LittleEndian.PutUint64(fieldNonce, elem.nonce)
 
-			packetSize := len(elem.packet)
+			packetSize := len(elem.packet) + MinMessageSize + int(elem.padding)
 			mtu := int(device.tun.mtu.Load())
 
-			paddingSize := device.randomPaddingAddition(packetSize, mtu)
+			paddingSize := elem.peer.randomPaddingAddition(packetSize)
 			if paddingSize < 0 {
-				paddingSize = elem.peer.randomTrailer(packetSize + MinMessageSize + int(elem.padding))
+				paddingSize = elem.peer.randomTrailer(packetSize)
 			}
 			if paddingSize < 0 {
 				// pad content to multiple of 16
-				paddingSize = calculatePaddingSize(packetSize, mtu)
+				paddingSize = calculatePaddingSize(len(elem.packet), mtu)
 			}
 
 			// append trailing zeroes
@@ -808,6 +815,10 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 		dataSent := false
 		elemsContainer.Lock()
 		for _, elem := range elemsContainer.elems {
+			if elem.packet == nil {
+				// encryption failed
+				continue
+			}
 			if !elem.isKeepalive {
 				dataSent = true
 			}

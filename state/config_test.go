@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/base64"
 	"fmt"
 	"math"
 	"net/netip"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 )
@@ -314,6 +316,130 @@ func goldenObfProfile() *ObfProfile {
 		H3:   ObfHeaderRange{Min: 400000000, Max: 800000000},
 		H4:   ObfHeaderRange{Min: 1000000000, Max: 2100000000},
 	}
+}
+
+func awg31ObfProfile() *ObfProfile {
+	p := goldenObfProfile()
+	p.S1, p.S2, p.S3, p.S4 = 16, 16, 16, 16
+	p.HeaderProtectionKey = base64.StdEncoding.EncodeToString([]byte(strings.Repeat("n", device.HeaderCipherKeySize)))
+	p.ContentPaddingAddition = ObfRange16{Min: 2, Max: 8}
+	p.RandomTrailers = true
+	p.DisableCookies = true
+	return p
+}
+
+func TestObfProfileValidateAWG31(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("n", device.HeaderCipherKeySize)))
+
+	t.Run("full 3.1 profile is accepted", func(t *testing.T) {
+		assert.NoError(t, awg31ObfProfile().Validate())
+	})
+	t.Run("header protection key is accepted over 2.0 prefixes", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.HeaderProtectionKey = key
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("header protection key of the wrong length", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.HeaderProtectionKey = base64.StdEncoding.EncodeToString([]byte(strings.Repeat("n", device.HeaderCipherKeySize-1)))
+		assert.ErrorContains(t, p.Validate(), "header_protection_key")
+	})
+	t.Run("header protection key that is not base64", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.HeaderProtectionKey = "not base64!"
+		assert.ErrorContains(t, p.Validate(), "header_protection_key")
+	})
+	t.Run("header protection key that is all zeroes", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.HeaderProtectionKey = base64.StdEncoding.EncodeToString(make([]byte, device.HeaderCipherKeySize))
+		err := p.Validate()
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "header_protection_key")
+			assert.Contains(t, err.Error(), "all zeroes")
+		}
+	})
+	t.Run("header protection key below the s nonce floor", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.HeaderProtectionKey = key
+		p.S3 = device.HeaderCipherNonceSize - 1
+		assert.ErrorContains(t, p.Validate(), "s3")
+	})
+	t.Run("header protection key at the s nonce floor", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.HeaderProtectionKey = key
+		p.S3 = device.HeaderCipherNonceSize
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("s prefixes below the nonce floor stay valid without header protection", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.S1, p.S2, p.S3, p.S4 = 0, 0, 0, 0
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("content padding range is accepted", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.ContentPaddingAddition = ObfRange16{Min: 2, Max: 8}
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("unset content padding is accepted", func(t *testing.T) {
+		p := goldenObfProfile()
+		assert.Equal(t, ObfRange16{}, p.ContentPaddingAddition)
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("inverted content padding", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.ContentPaddingAddition = ObfRange16{Min: 8, Max: 2}
+		assert.ErrorContains(t, p.Validate(), "content_padding_addition")
+	})
+	t.Run("content padding with only a lower bound", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.ContentPaddingAddition = ObfRange16{Min: 2, Max: 0}
+		assert.ErrorContains(t, p.Validate(), "content_padding_addition")
+	})
+	t.Run("content padding with only an upper bound", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.ContentPaddingAddition = ObfRange16{Min: 0, Max: 8}
+		assert.ErrorContains(t, p.Validate(), "content_padding_addition")
+	})
+	t.Run("random trailers with uniform s", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.S1, p.S2, p.S3, p.S4 = 16, 16, 16, 16
+		p.RandomTrailers = true
+		assert.NoError(t, p.Validate())
+	})
+	t.Run("random trailers with unequal s", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.RandomTrailers = true
+		assert.ErrorContains(t, p.Validate(), "random_trailers")
+	})
+}
+
+func TestObfProfileYAML(t *testing.T) {
+	awg31Keys := []string{
+		"header_protection_key",
+		"content_padding_addition",
+		"random_trailers",
+		"disable_cookies",
+	}
+
+	t.Run("2.0 profile omits 3.x keys", func(t *testing.T) {
+		out, err := yaml.Marshal(goldenObfProfile())
+		assert.NoError(t, err)
+		for _, key := range awg31Keys {
+			assert.NotContains(t, string(out), key)
+		}
+	})
+	t.Run("3.1 profile round-trips", func(t *testing.T) {
+		p := awg31ObfProfile()
+		out, err := yaml.Marshal(p)
+		assert.NoError(t, err)
+		for _, key := range awg31Keys {
+			assert.Contains(t, string(out), key)
+		}
+		assert.Contains(t, string(out), "content_padding_addition:\n  min: 2\n  max: 8\n")
+		var got ObfProfile
+		assert.NoError(t, yaml.Unmarshal(out, &got))
+		assert.Equal(t, *p, got)
+	})
 }
 
 func TestObfProfileValidate(t *testing.T) {
