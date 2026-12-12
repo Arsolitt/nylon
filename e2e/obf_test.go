@@ -145,6 +145,12 @@ func obfProfileMesh(t *testing.T, h *Harness, fixture obfFixture) {
 		NodeSpec{Name: "node2", IP: node2IP, CentralConfigPath: centralPath, NodeConfigPath: node2Path},
 	)
 
+	// The device logs this only after the device-level obf block passed
+	// validation; two nodes that both fall back to vanilla would still ping.
+	for _, node := range []string{"node1", "node2"} {
+		h.WaitForMatch(node, "UAPI: Updating header protection key")
+	}
+
 	// With a two-node graph each node announces its own /32, so each peer
 	// installs the other's nylon address as a route.
 	t.Log("Waiting for convergence...")
