@@ -329,7 +329,8 @@ type CentralCfg struct {
 	Timestamp           int64
 	ExcludeIPs          []netip.Prefix `yaml:"exclude_ips,omitempty"`           // split tunnel, default excluded ip ranges for the whole network, if empty, all advertised prefixes will be included
 	DynamicPrefixRanges []netip.Prefix `yaml:"dynamic_prefix_ranges,omitempty"` // ranges dynamic prefixes may be announced from (design §4.6); receivers drop announcements for prefixes outside their central prefixes and these ranges
-	Obf                 *ObfProfile    `yaml:"obf,omitempty"`                   // mesh-wide shared AWG 2.0 profile; nil = vanilla-compat
+	Obf                 *ObfProfile    `yaml:"obf,omitempty"`                   // mesh-wide shared AWG profile; nil = vanilla-compat
+
 }
 
 // TunablesOverrides carries optional router tunable overrides from the local

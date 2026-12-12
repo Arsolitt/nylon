@@ -176,7 +176,8 @@ Nylon validates obf profiles when it loads the config, before any device apply:
 - The four AWG 3.1 keys are validated at config load. `header_protection_key` must be standard base64 of exactly 32 bytes, and every `s1`–`s4` must be at least 12 (the ChaCha20 nonce) when it is set. `content_padding_addition` needs both bounds — a lone zero bound is rejected — with `max` no smaller than `min`. `random_trailers: true` requires uniform `s1`–`s4`, and a `disable_cookies: true` value passes through unchanged.
 - The five AWG 3.x timer-range knobs (`rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, `max_handshake_attempts`) are rejected only at the device UAPI boundary, where the parser fails them with `UAPI knob %q is an unsupported AWG 3.x timer knob`. They are not `central.yaml` fields — the config decoder silently ignores unknown YAML keys — and timer ranges are a separate later change.
 
-A device rejection is non-fatal. If applying the profile to the UAPI fails, nylon logs `failed to apply obf profile; continuing WireGuard sync` as a warning and keeps syncing WireGuard rather than aborting the daemon.
+A device rejection on a config reload is non-fatal: nylon logs `failed to apply obf profile; continuing WireGuard sync` as a warning and keeps syncing WireGuard. At startup the same rejection is fatal, and the daemon exits with `failed to initialize nylon: failed to configure wg device`.
+
 
 ## Generating Profiles with nylon-genesis
 

@@ -267,7 +267,8 @@ func (n *Nylon) SyncWireGuard() error {
 		n.AppliedSystem.Peers = make(map[state.NodeId]state.NyPublicKey)
 	}
 
-	// (re-)apply the AWG 2.0 obfuscation knobs; a config reload may switch the
+	// (re-)apply the AWG obfuscation knobs; a config reload may switch the
+
 	// S/H profile live. In-flight handshakes can fail for one rekey window —
 	// maintenance-action semantics (design §2.4). A rejected profile must not
 	// freeze reconciliation: the remaining sync still converges, and the next
