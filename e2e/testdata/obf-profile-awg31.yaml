@@ -2,8 +2,8 @@
 #   go run ./cmd/nylon-genesis --preset standard-1420 --protocol quic --mtu 1420 --peers node1,node2 --out e2e/testdata/obf-profile-awg31.yaml
 obf:
   jc: 5
-  jmin: 410
-  jmax: 623
+  jmin: 439
+  jmax: 727
   s1: 14
   s2: 14
   s3: 14
@@ -20,7 +20,7 @@ obf:
   h4:
     min: 1000000000
     max: 2100000000
-  header_protection_key: VCm7i0LfhTn+TOgIkmxFVdo5nyBDfdcLi2VBmZ9GO9U=
+  header_protection_key: K5/Ijby0mVtVrKODaMurSdIt+sC/Syd7RJegdRtXxNI=
   content_padding_addition:
     min: 2
     max: 8
