@@ -1148,7 +1148,7 @@ make build
 | `--protocol` | `random` | Per-peer I1–I5 template: `quic`, `dns`, `dtls`, `stun`, `sip`, `rtp`, or `random`. |
 | `--mtu` | `0` | Underlay MTU clamp for I-packet sizes only; `0` uses the preset default. |
 | `--peers` | empty | Comma-separated node ids to generate per-node I1–I5 for. |
-| `--awg-version` | `3.1` | Wire generation to emit: `2.0`, `3.0`, or `3.1`. `3.0` adds header protection and the content-padding range; `3.1` also enables random trailers and cookie suppression. No effect on `--compat` output. |
+| `--awg-version` | `3.1` | Wire generation to emit: `2.0`, `3.0`, or `3.1`. `3.0` adds header protection and the content-padding range; `3.1` also takes the preset's random trailers and cookie suppression. No effect on `--compat` output. |
 | `--compat` | `false` | Emit the fixed vanilla-compat profile; the output does not depend on `--preset`, `--protocol`, or `--awg-version`, but all three are still validated. |
 | `--out` | stdout | Write to `FILE` instead of stdout (file mode `0644`). |
 | `-v`, `--verbose` | `false` | Log debug detail to stderr. |
