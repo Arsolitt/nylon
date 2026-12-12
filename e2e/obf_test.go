@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,6 +154,7 @@ func obfProfileMesh(t *testing.T, h *Harness, fixture obfFixture) {
 	h.WaitForMatch("node2", `installing new route.*prefix=10\.0\.0\.1`)
 
 	obfPing(t, h, "node1", node2NylonIP)
+	obfCheckFullSize(t, h, fixture, node2NylonIP)
 }
 
 func obfPing(t *testing.T, h *Harness, from, target string) {
@@ -182,4 +185,114 @@ func execPing(h *Harness, from, target string) (string, error) {
 		return stdout, fmt.Errorf("ping from %s to %s: %w (stderr: %s)", from, target, err, stderr)
 	}
 	return stdout, nil
+}
+
+// fullSizePingPayload fills the default 1420-byte TUN MTU: 1392 payload bytes
+// plus the 8-byte ICMP and 20-byte IPv4 headers of the inner packet.
+const fullSizePingPayload = 1392
+
+// fragmentationCheckMTU is the smallest underlay on which the fragmentation
+// check is meaningful: below it the whole datapath is narrower than the
+// 1500-byte Ethernet MTU these profiles are sized for.
+const fragmentationCheckMTU = 1500
+
+// obfCheckFullSize pushes one full-size packet through the mesh and fails when
+// the underlay IP stack had to fragment it. The Docker bridge reassembles such
+// fragments at the peer, so without this check a profile whose full-size packets
+// exceed the underlay MTU would look healthy here and lose traffic on a real mesh.
+func obfCheckFullSize(t *testing.T, h *Harness, fixture obfFixture, target string) {
+	t.Helper()
+
+	mtu, err := underlayMTU(h, "node1")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	if mtu < fragmentationCheckMTU {
+		t.Logf("Skipping the full-size fragmentation check: it needs a %d-byte underlay, node1 has MTU %d", fragmentationCheckMTU, mtu)
+		return
+	}
+
+	cmd := []string{"ping", "-M", "do", "-s", strconv.Itoa(fullSizePingPayload), "-c", "3", target}
+	const attempts = 2
+	for attempt := 1; attempt <= attempts; attempt++ {
+		// The counters are read around each attempt so the fragments of a failed
+		// attempt are not attributed to the retry that succeeds.
+		before, err := ipFragCreates(h, "node1")
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+		stdout, stderr, pingErr := h.Exec("node1", cmd)
+		after, err := ipFragCreates(h, "node1")
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+
+		if pingErr != nil || !strings.Contains(stdout, ", 0% packet loss") {
+			h.PrintLogs("node1")
+			h.PrintLogs("node2")
+			if attempt == attempts {
+				t.Fatalf("full-size ping from node1 to %s failed: %v\nstdout:\n%s\nstderr:\n%s", target, pingErr, stdout, stderr)
+			}
+			t.Logf("Full-size ping attempt %d failed (startup retransmit window?): %v\n%s", attempt, pingErr, stdout)
+			continue
+		}
+		if after != before {
+			h.PrintLogs("node1")
+			h.PrintLogs("node2")
+			t.Fatalf("s4=%d: a full-size packet is fragmented on the %d-byte underlay (Ip FragCreates %d -> %d), so this profile's full-size packets exceed the underlay MTU and a real mesh drops them",
+				fixture.Obf.S4, mtu, before, after)
+		}
+		t.Logf("Full-size ping output (Ip FragCreates %d -> %d):\n%s", before, after, stdout)
+		return
+	}
+}
+
+// underlayMTU reads the MTU of the container interface that carries the
+// obfuscated datagrams onto the Docker bridge.
+func underlayMTU(h *Harness, node string) (int, error) {
+	stdout, stderr, err := h.Exec(node, []string{"cat", "/sys/class/net/eth0/mtu"})
+	if err != nil {
+		return 0, fmt.Errorf("reading eth0 mtu on %s: %w (stdout=%q stderr=%q)", node, err, stdout, stderr)
+	}
+	mtu, err := strconv.Atoi(strings.TrimSpace(stdout))
+	if err != nil {
+		return 0, fmt.Errorf("parsing eth0 mtu on %s: %w (stdout=%q)", node, err, stdout)
+	}
+	return mtu, nil
+}
+
+// ipFragCreates reads the Ip: FragCreates counter, the number of IP fragments
+// the namespace created, from /proc/net/snmp.
+func ipFragCreates(h *Harness, node string) (int, error) {
+	stdout, stderr, err := h.Exec(node, []string{"cat", "/proc/net/snmp"})
+	if err != nil {
+		return 0, fmt.Errorf("reading /proc/net/snmp on %s: %w (stdout=%q stderr=%q)", node, err, stdout, stderr)
+	}
+	lines := strings.Split(stdout, "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		names, ok := strings.CutPrefix(lines[i], "Ip:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(names)
+		if len(fields) == 0 || fields[0] != "Forwarding" || !strings.HasPrefix(lines[i+1], "Ip:") {
+			continue
+		}
+		values := strings.Fields(strings.TrimPrefix(lines[i+1], "Ip:"))
+		for j, name := range fields {
+			if name != "FragCreates" {
+				continue
+			}
+			if j >= len(values) {
+				break
+			}
+			v, err := strconv.Atoi(values[j])
+			if err != nil {
+				return 0, fmt.Errorf("parsing Ip FragCreates on %s: %w (value=%q)", node, err, values[j])
+			}
+			return v, nil
+		}
+		break
+	}
+	return 0, fmt.Errorf("no Ip FragCreates counter in /proc/net/snmp on %s", node)
 }
