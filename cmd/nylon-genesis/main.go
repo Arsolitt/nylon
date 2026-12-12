@@ -8,8 +8,10 @@
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"slices"
 	"strings"
@@ -38,15 +40,16 @@ func main() {
 
 func newRootCmd() *cobra.Command {
 	var (
-		presetName string
-		random     bool
-		protocol   string
-		mtu        int
-		peerIds    string
-		compat     bool
-		awgVersion string
-		outPath    string
-		verbose    bool
+		presetName  string
+		random      bool
+		protocol    string
+		mtu         int
+		underlayMTU int
+		peerIds     string
+		compat      bool
+		awgVersion  string
+		outPath     string
+		verbose     bool
 	)
 
 	cmd := &cobra.Command{
@@ -68,14 +71,15 @@ where plain-WireGuard peers must interoperate.`,
 		Version:      buildinfo.Version,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return run(presetName, random, protocol, mtu, peerIds, compat, awgVersion, outPath, verbose)
+			return run(presetName, random, protocol, mtu, underlayMTU, peerIds, compat, awgVersion, outPath, verbose)
 		},
 	}
 
 	cmd.Flags().StringVar(&presetName, "preset", defaultPreset, "amnezigo preset name for the shared profile")
 	cmd.Flags().BoolVar(&random, "random", false, "generate a random profile via amnezigo GenerateConfig instead of a preset")
 	cmd.Flags().StringVar(&protocol, "protocol", amnezigo.ProtocolRandom, "protocol template for per-peer I1-I5 (quic|dns|dtls|stun|sip|rtp|random)")
-	cmd.Flags().IntVar(&mtu, "mtu", 0, "underlay MTU clamping for I/junk sizes (0 = preset default)")
+	cmd.Flags().IntVar(&mtu, "mtu", 0, "MTU the mesh's nodes run with; sizes the I-packet budget and, with s4, the transport budget (0 = preset default)")
+	cmd.Flags().IntVar(&underlayMTU, "underlay-mtu", 1500, "MTU of the path between nylon nodes; a full-size packet needs the node MTU plus s4 plus 63 bytes of it")
 	cmd.Flags().StringVar(&peerIds, "peers", "", "comma-separated node ids to generate per-node I1-I5 for")
 	cmd.Flags().BoolVar(&compat, "compat", false, "emit the fixed vanilla-compat profile (ignores preset/protocol/awg-version)")
 	cmd.Flags().StringVar(&awgVersion, "awg-version", defaultAWGVersion, "AWG wire generation to emit (2.0|3.0|3.1)")
@@ -97,7 +101,7 @@ type outputFragment struct {
 	Routers []peerFragment    `yaml:"routers,omitempty"`
 }
 
-func run(presetName string, random bool, protocol string, mtu int, peerIds string, compat bool, awgVersion, outPath string, verbose bool) error {
+func run(presetName string, random bool, protocol string, mtu, underlayMTU int, peerIds string, compat bool, awgVersion, outPath string, verbose bool) error {
 	level, err := logging.Resolve("", verbose)
 	if err != nil {
 		return err
@@ -119,12 +123,16 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 	if err != nil {
 		return err
 	}
+	if underlayMTU <= 0 {
+		return fmt.Errorf("--underlay-mtu must be greater than 0, got %d", underlayMTU)
+	}
 	if mtu < 0 {
 		return fmt.Errorf("--mtu must be >= 0, got %d (0 selects the preset default %d)", mtu, preset.MTU)
 	}
 	if mtu == 0 {
 		mtu = preset.MTU
 	}
+	budget := transportBudget{mtu: mtu, underlayMTU: underlayMTU}
 
 	var peers []string
 	for _, id := range strings.Split(peerIds, ",") {
@@ -151,12 +159,15 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 		if err := profile.Validate(); err != nil {
 			return fmt.Errorf("internal error: compat profile invalid: %w", err)
 		}
+		if err := budget.validate(0); err != nil {
+			return err
+		}
 	case random:
 		// One attempt draws the shared S/H/J (mesh-uniform by construction),
 		// layers the requested version's knobs on top, and draws one I-set
 		// per peer; a draw can collide a peer's I-packet length with a padded
 		// handshake size, so the whole attempt is redrawn until it validates.
-		profile, server, peerParams, err = generateRandomProfile(version, preset, protocol, mtu, peers)
+		profile, server, peerParams, err = generateRandomProfile(version, preset, protocol, budget, peers)
 		if err != nil {
 			return err
 		}
@@ -169,12 +180,15 @@ func run(presetName string, random bool, protocol string, mtu int, peerIds strin
 			log.Debug("peer profile", "peer", id, "protocol", p.Protocol, "I1", p.I1, "I2", p.I2, "I3", p.I3, "I4", p.I4, "I5", p.I5)
 		}
 	default:
-		server, err = withAWGVersion(presetServerConfig(preset), preset, version)
+		server, err = withAWGVersion(presetServerConfig(preset), preset, version, budget)
 		if err != nil {
 			return err
 		}
 		profile = profileFromServer(server)
 		if err := validateMTUBudget(mtu, int(profile.S1)); err != nil {
+			return err
+		}
+		if err := budget.validate(int(profile.S4)); err != nil {
 			return err
 		}
 		if err := validateGenerated(&profile, server); err != nil {
@@ -239,20 +253,24 @@ const randomProfileAttempts = 64
 // the preset path (validateGenerated, then validatePeerI per peer); the first
 // fully valid attempt wins, and an invalid attempt is redrawn rather than
 // surfaced, because a padded-size collision is an artifact of a single random
-// draw and not a property of the inputs. The MTU budget depends on the drawn
-// S1, so it is validated per attempt like the rest and a borderline MTU is
-// retried with the next draw.
-func generateRandomProfile(version amnezigo.AWGVersion, preset amnezigo.Preset, protocol string, mtu int, peers []string) (state.ObfProfile, amnezigo.ServerObfuscationConfig, map[string]*state.ObfPeerParams, error) {
+// draw and not a property of the inputs. The MTU and transport budgets depend
+// on the drawn S1 and s4, so they are validated per attempt like the rest and
+// a borderline MTU is retried with the next draw.
+func generateRandomProfile(version amnezigo.AWGVersion, preset amnezigo.Preset, protocol string, budget transportBudget, peers []string) (state.ObfProfile, amnezigo.ServerObfuscationConfig, map[string]*state.ObfPeerParams, error) {
 	var lastErr error
 	for range randomProfileAttempts {
-		base := amnezigo.GenerateConfig(protocol, mtu, preset.S1, preset.Jc).ServerObfuscationConfig
-		server, err := withAWGVersion(base, preset, version)
+		base := amnezigo.GenerateConfig(protocol, budget.mtu, preset.S1, preset.Jc).ServerObfuscationConfig
+		server, err := withAWGVersion(base, preset, version, budget)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		profile := profileFromServer(server)
-		if err := validateMTUBudget(mtu, int(profile.S1)); err != nil {
+		if err := validateMTUBudget(budget.mtu, int(profile.S1)); err != nil {
+			lastErr = err
+			continue
+		}
+		if err := budget.validate(int(profile.S4)); err != nil {
 			lastErr = err
 			continue
 		}
@@ -261,7 +279,7 @@ func generateRandomProfile(version amnezigo.AWGVersion, preset amnezigo.Preset, 
 			continue
 		}
 
-		peerParams, err := generatePeerParams(&profile, protocol, mtu, peers)
+		peerParams, err := generatePeerParams(&profile, protocol, budget.mtu, peers)
 		if err != nil {
 			lastErr = err
 			continue
@@ -316,6 +334,34 @@ func validateMTUBudget(mtu, s1 int) error {
 	if maxI <= minChainBytes {
 		return fmt.Errorf("--mtu %d is too small: maximum I-packet size would be %d (mtu - %d - %d - s1 %d), which must exceed %d to build a real I1-I5 chain instead of the bare %q fallback",
 			mtu, maxI, mtuReserve, amnezigo.WGInitiationSize+1, s1, minChainBytes, fallbackCPS)
+	}
+	return nil
+}
+
+// transportFramingOverhead is what a full-size transport packet spends beyond
+// the node MTU and s4: 32 bytes of WireGuard transport header and tag, 3 nylon
+// header, 20 outer IPv4, 8 UDP. Content padding and random trailers only
+// extend short packets, so they never add to a full-size packet.
+const transportFramingOverhead = 63
+
+// transportBudget is the room the underlay leaves for a full-size transport
+// packet: the node MTU and s4 share it with transportFramingOverhead.
+type transportBudget struct {
+	mtu, underlayMTU int
+}
+
+// maxS4 is the largest s4 whose full-size transport packet still fits.
+func (b transportBudget) maxS4() int {
+	return b.underlayMTU - transportFramingOverhead - b.mtu
+}
+
+// validate rejects an s4 whose full-size transport packet would not fit the
+// underlay, which drops it as too long.
+func (b transportBudget) validate(s4 int) error {
+	total := b.mtu + s4 + transportFramingOverhead
+	if total > b.underlayMTU {
+		return fmt.Errorf("--mtu %d + s4 %d + %d bytes of framing is %d bytes, more than the %d-byte underlay (--underlay-mtu): full-size packets would be dropped as too long",
+			b.mtu, s4, transportFramingOverhead, total, b.underlayMTU)
 	}
 	return nil
 }
@@ -417,8 +463,10 @@ func presetServerConfig(preset amnezigo.Preset) amnezigo.ServerObfuscationConfig
 // takes random trailers and cookie suppression from the preset. Header
 // protection needs every S prefix at or above its ChaCha20 nonce, and random
 // trailers need all four equal, so either redraws S and regenerates the junk
-// range against the new padded handshake sizes.
-func withAWGVersion(base amnezigo.ServerObfuscationConfig, preset amnezigo.Preset, version amnezigo.AWGVersion) (amnezigo.ServerObfuscationConfig, error) {
+// range against the new padded handshake sizes. Both redraws cap s4 at what
+// the transport budget allows, so a redrawn S never costs more underlay than
+// the s4 it replaces.
+func withAWGVersion(base amnezigo.ServerObfuscationConfig, preset amnezigo.Preset, version amnezigo.AWGVersion, budget transportBudget) (amnezigo.ServerObfuscationConfig, error) {
 	base.Version = version
 	if version == amnezigo.AWG20 {
 		return base, nil
@@ -431,20 +479,42 @@ func withAWGVersion(base amnezigo.ServerObfuscationConfig, preset amnezigo.Prese
 		base.DisableCookies = preset.DisableCookies
 	}
 
-	var s amnezigo.SPrefixes
-	switch {
-	case base.RandomTrailers:
-		s = amnezigo.GenerateUniformSPrefixes(headerProtectionMinS)
-	case min(base.S1, base.S2, base.S3, base.S4) < headerProtectionMinS:
-		s = amnezigo.GenerateSPrefixes(headerProtectionMinS)
-	default:
+	if !base.RandomTrailers && min(base.S1, base.S2, base.S3, base.S4) >= headerProtectionMinS {
 		return base, nil
+	}
+	hi := min(max(base.S4, headerProtectionMinS), budget.maxS4())
+	if hi < headerProtectionMinS {
+		return amnezigo.ServerObfuscationConfig{}, fmt.Errorf("no s4 fits: header protection needs at least %d and --mtu %d leaves %d of a %d-byte underlay after %d bytes of framing; lower --mtu or raise --underlay-mtu",
+			headerProtectionMinS, budget.mtu, budget.maxS4(), budget.underlayMTU, transportFramingOverhead)
+	}
+
+	var s amnezigo.SPrefixes
+	if base.RandomTrailers {
+		uniform, err := uniformSPrefixes(headerProtectionMinS, hi)
+		if err != nil {
+			return amnezigo.ServerObfuscationConfig{}, err
+		}
+		s = uniform
+	} else {
+		s = amnezigo.GenerateSPrefixes(headerProtectionMinS)
+		s.S4 = min(max(s.S4, headerProtectionMinS), hi)
 	}
 	base.S1, base.S2, base.S3, base.S4 = s.S1, s.S2, s.S3, s.S4
 	if err := regenerateJunk(&base); err != nil {
 		return amnezigo.ServerObfuscationConfig{}, err
 	}
 	return base, nil
+}
+
+// uniformSPrefixes draws one s-prefix in [minS, maxS] and returns it as S1-S4.
+// A single draw keeps the four equal, which random trailers require.
+func uniformSPrefixes(minS, maxS int) (amnezigo.SPrefixes, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(maxS-minS+1)))
+	if err != nil {
+		return amnezigo.SPrefixes{}, fmt.Errorf("drawing uniform s-prefix: %w", err)
+	}
+	s := int(n.Int64()) + minS
+	return amnezigo.SPrefixes{S1: s, S2: s, S3: s, S4: s}, nil
 }
 
 // regenerateJunk redraws the junk range so it excludes the padded handshake

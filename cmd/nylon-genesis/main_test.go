@@ -21,12 +21,12 @@ import (
 //
 // Generation is driven by package-global crypto/rand, so the checks below
 // are structural only: exact output bytes are never asserted.
-func generate(t *testing.T, presetName string, random bool, protocol string, mtu int, peerIds string, compat bool, awgVersion string) (state.CentralCfg, []byte) {
+func generate(t *testing.T, presetName string, random bool, protocol string, mtu, underlayMTU int, peerIds string, compat bool, awgVersion string) (state.CentralCfg, []byte) {
 	t.Helper()
 	outPath := filepath.Join(t.TempDir(), "out.yaml")
-	if err := run(presetName, random, protocol, mtu, peerIds, compat, awgVersion, outPath, false); err != nil {
-		t.Fatalf("run(preset=%q, random=%v, protocol=%q, mtu=%d, peers=%q, compat=%v, awg=%q) failed: %v",
-			presetName, random, protocol, mtu, peerIds, compat, awgVersion, err)
+	if err := run(presetName, random, protocol, mtu, underlayMTU, peerIds, compat, awgVersion, outPath, false); err != nil {
+		t.Fatalf("run(preset=%q, random=%v, protocol=%q, mtu=%d, underlay-mtu=%d, peers=%q, compat=%v, awg=%q) failed: %v",
+			presetName, random, protocol, mtu, underlayMTU, peerIds, compat, awgVersion, err)
 	}
 	data, err := os.ReadFile(outPath)
 	if err != nil {
@@ -158,7 +158,7 @@ func TestDefaultFlagsEmitAWG31(t *testing.T) {
 }
 
 func TestGeneratePresetProfileValidates(t *testing.T) {
-	cfg, data := generate(t, "standard-1420", false, "quic", 1420, "node-a,node-b", false, "3.1")
+	cfg, data := generate(t, "standard-1420", false, "quic", 1420, 1500, "node-a,node-b", false, "3.1")
 
 	if len(cfg.Routers) != 2 {
 		t.Fatalf("expected exactly 2 routers, got %d", len(cfg.Routers))
@@ -192,7 +192,7 @@ func TestGeneratePresetProfileValidates(t *testing.T) {
 }
 
 func TestGenerateAWG20PresetMatchesBaseline(t *testing.T) {
-	cfg, data := generate(t, "standard-1420", false, "quic", 1420, "node-a", false, "2.0")
+	cfg, data := generate(t, "standard-1420", false, "quic", 1420, 1500, "node-a", false, "2.0")
 	profile := cfg.Obf
 	if profile == nil {
 		t.Fatal("central obf profile is nil")
@@ -240,7 +240,7 @@ func TestGenerateAWG20PresetMatchesBaseline(t *testing.T) {
 }
 
 func TestGenerateAWG30(t *testing.T) {
-	cfg, data := generate(t, "standard-1420", false, "quic", 1420, "node-a", false, "3.0")
+	cfg, data := generate(t, "standard-1420", false, "quic", 1420, 1500, "node-a", false, "3.0")
 	profile := cfg.Obf
 	if profile == nil {
 		t.Fatal("central obf profile is nil")
@@ -279,7 +279,7 @@ func TestGenerateAWG30RandomKeepsSFloor(t *testing.T) {
 	// The AWG 2.0 random draw uses minS 0; several runs are needed to hit a
 	// draw below the header-protection floor and exercise the redraw.
 	for range 8 {
-		cfg, data := generate(t, defaultPreset, true, "quic", 1420, "node-a", false, "3.0")
+		cfg, data := generate(t, defaultPreset, true, "quic", 1420, 1500, "node-a", false, "3.0")
 		profile := cfg.Obf
 		if profile == nil {
 			t.Fatal("central obf profile is nil")
@@ -312,7 +312,7 @@ func TestGenerateAWG31UniformTrailers(t *testing.T) {
 		{name: "random shared profile", random: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, data := generate(t, defaultPreset, tc.random, "quic", 1420, "n1,n2", false, "3.1")
+			cfg, data := generate(t, defaultPreset, tc.random, "quic", 1420, 1500, "n1,n2", false, "3.1")
 			assertAWG31Profile(t, cfg.Obf, data)
 
 			var peers []*state.ObfPeerParams
@@ -328,7 +328,7 @@ func TestGenerateAWG31UniformTrailers(t *testing.T) {
 }
 
 func TestGenerateAWG31WithoutTrailersKeepsPresetS(t *testing.T) {
-	cfg, data := generate(t, "low-overhead", false, "dns", 0, "node-a", false, "3.1")
+	cfg, data := generate(t, "low-overhead", false, "dns", 0, 1500, "node-a", false, "3.1")
 	profile := cfg.Obf
 	if profile == nil {
 		t.Fatal("central obf profile is nil")
@@ -362,7 +362,7 @@ func TestGenerateCompatProfile(t *testing.T) {
 	// --compat keeps the fixed vanilla profile even at the default 3.1
 	// version: no 3.x key may leak and the pinned H1..H4 must not fail the
 	// versioned validation path.
-	cfg, data := generate(t, defaultPreset, false, "quic", 0, "node-a", true, "3.1")
+	cfg, data := generate(t, defaultPreset, false, "quic", 0, 1500, "node-a", true, "3.1")
 
 	if cfg.Obf == nil {
 		t.Fatal("central obf profile is nil")
@@ -408,7 +408,7 @@ func TestGenerateCompatProfile(t *testing.T) {
 }
 
 func TestGenerateRandomProfileValidates(t *testing.T) {
-	cfg, data := generate(t, "standard-1420", true, "dns", 1420, "x", false, "3.1")
+	cfg, data := generate(t, "standard-1420", true, "dns", 1420, 1500, "x", false, "3.1")
 
 	if len(cfg.Routers) != 1 {
 		t.Fatalf("expected exactly 1 router, got %d", len(cfg.Routers))
@@ -437,7 +437,7 @@ func TestGenerateFivePeerProfilesValidate(t *testing.T) {
 		{name: "preset shared profile", randomShared: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, _ := generate(t, "standard-1420", tc.randomShared, amnezigo.ProtocolRandom, 1420, strings.Join(ids, ","), false, "3.1")
+			cfg, _ := generate(t, "standard-1420", tc.randomShared, amnezigo.ProtocolRandom, 1420, 1500, strings.Join(ids, ","), false, "3.1")
 
 			if len(cfg.Routers) != len(ids) {
 				t.Fatalf("expected exactly %d routers, got %d", len(ids), len(cfg.Routers))
@@ -483,7 +483,7 @@ func TestGenerateFivePeerProfilesValidate(t *testing.T) {
 
 func TestGenerateUnknownProtocolFails(t *testing.T) {
 	outPath := filepath.Join(t.TempDir(), "out.yaml")
-	err := run("standard-1420", false, "smtp", 1420, "node-a", false, "3.1", outPath, false)
+	err := run("standard-1420", false, "smtp", 1420, 1500, "node-a", false, "3.1", outPath, false)
 	if err == nil {
 		t.Fatal("expected an error for unknown protocol, got nil")
 	}
@@ -494,7 +494,7 @@ func TestGenerateUnknownProtocolFails(t *testing.T) {
 
 func TestGenerateRejectsInvalidAWGVersion(t *testing.T) {
 	outPath := filepath.Join(t.TempDir(), "out.yaml")
-	err := run(defaultPreset, false, "quic", 1420, "node-a", false, "9.9", outPath, false)
+	err := run(defaultPreset, false, "quic", 1420, 1500, "node-a", false, "9.9", outPath, false)
 	if err == nil {
 		t.Fatal("expected an error for an unknown awg version, got nil")
 	}
@@ -508,7 +508,7 @@ func TestGenerateRejectsInvalidAWGVersion(t *testing.T) {
 
 func TestGenerateRejectsNegativeMTU(t *testing.T) {
 	outPath := filepath.Join(t.TempDir(), "out.yaml")
-	err := run(defaultPreset, false, "quic", -1, "node-a", false, "3.1", outPath, false)
+	err := run(defaultPreset, false, "quic", -1, 1500, "node-a", false, "3.1", outPath, false)
 	if err == nil {
 		t.Fatal("expected an error for negative mtu, got nil")
 	}
@@ -528,7 +528,7 @@ func TestGenerateRejectsTinyMTU(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			outPath := filepath.Join(t.TempDir(), "out.yaml")
-			err := run(defaultPreset, random, "quic", 100, "node-a", false, "3.1", outPath, false)
+			err := run(defaultPreset, random, "quic", 100, 1500, "node-a", false, "3.1", outPath, false)
 			if err == nil {
 				t.Fatal("expected an error for mtu 100, got nil")
 			}
@@ -548,14 +548,14 @@ func TestGenerateAWG30RandomBorderlineMTU(t *testing.T) {
 	// The draw is random, so 12 runs are needed to hit a drawn S1 that breaks
 	// the MTU budget and exercise the per-attempt redraw.
 	for range 12 {
-		cfg, _ := generate(t, defaultPreset, true, "quic", 240, "node-a", false, "3.0")
+		cfg, _ := generate(t, defaultPreset, true, "quic", 240, 1500, "node-a", false, "3.0")
 		validateProfile(t, cfg.Obf, []*state.ObfPeerParams{cfg.Routers[0].Obf})
 	}
 }
 
 func TestGenerateDefaultMTUProducesNonFallbackChains(t *testing.T) {
 	// mtu 0 selects the preset default; the chains must still be real.
-	cfg, _ := generate(t, defaultPreset, false, "quic", 0, "node-a,node-b", false, "3.1")
+	cfg, _ := generate(t, defaultPreset, false, "quic", 0, 1500, "node-a,node-b", false, "3.1")
 
 	if len(cfg.Routers) != 2 {
 		t.Fatalf("expected exactly 2 routers, got %d", len(cfg.Routers))
@@ -677,5 +677,229 @@ func TestValidatePeerChainsRejectsFallback(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		})
+	}
+}
+
+func TestGenerateAWG31KeepsPresetTransportFootprint(t *testing.T) {
+	presets := amnezigo.ListPresets()
+	if len(presets) == 0 {
+		t.Fatal("amnezigo.ListPresets() returned no presets")
+	}
+	for _, preset := range presets {
+		t.Run(preset.Name, func(t *testing.T) {
+			for range 100 {
+				cfg, _ := generate(t, preset.Name, false, "quic", 0, 1500, "node-a", false, "3.1")
+				profile := cfg.Obf
+				if profile == nil {
+					t.Fatal("central obf profile is nil")
+				}
+				s := [4]uint32{profile.S1, profile.S2, profile.S3, profile.S4}
+				if preset.RandomTrailers {
+					if s[0] != s[1] || s[1] != s[2] || s[2] != s[3] {
+						t.Fatalf("S prefixes are not uniform: %d/%d/%d/%d", s[0], s[1], s[2], s[3])
+					}
+				} else if want := [4]uint32{uint32(preset.S1), uint32(preset.S2), uint32(preset.S3), uint32(preset.S4)}; s != want {
+					t.Fatalf("S prefixes = %v, want the preset's %v for a preset without trailers", s, want)
+				}
+				for i, v := range s {
+					if v < headerProtectionMinS {
+						t.Errorf("s%d = %d, want at least %d", i+1, v, headerProtectionMinS)
+					}
+				}
+				if s[3] > uint32(preset.S4) {
+					t.Fatalf("s4 = %d, want at most the preset's %d", s[3], preset.S4)
+				}
+				if total := preset.MTU + int(profile.S4) + transportFramingOverhead; total > 1500 {
+					t.Fatalf("full-size transport packet = %d bytes, more than the 1500-byte underlay", total)
+				}
+			}
+		})
+	}
+}
+
+func TestGenerateAWG31UniformSIsDrawn(t *testing.T) {
+	seen := make(map[uint32]bool)
+	for range 300 {
+		cfg, _ := generate(t, "standard-1420", false, "quic", 0, 1500, "node-a", false, "3.1")
+		if cfg.Obf == nil {
+			t.Fatal("central obf profile is nil")
+		}
+		seen[cfg.Obf.S4] = true
+	}
+	for v := uint32(headerProtectionMinS); v <= 16; v++ {
+		if !seen[v] {
+			t.Errorf("uniform S %d was never drawn in 300 runs", v)
+		}
+	}
+	if len(seen) != 5 {
+		t.Errorf("uniform S values = %v, want exactly {12, 13, 14, 15, 16}", seen)
+	}
+}
+
+func TestGenerateRejectsTransportBudgetOverflow(t *testing.T) {
+	// errorRun drives the generator into a temp file and returns the error
+	// with the output path so a failure can prove nothing was written.
+	errorRun := func(mtu, underlayMTU int, compat bool, awgVersion string) (string, error) {
+		outPath := filepath.Join(t.TempDir(), "out.yaml")
+		return outPath, run(defaultPreset, false, "quic", mtu, underlayMTU, "node-a", compat, awgVersion, outPath, false)
+	}
+
+	t.Run("3.0 keeps the preset s4 and overflows", func(t *testing.T) {
+		outPath, err := errorRun(1425, 1500, false, "3.0")
+		if err == nil {
+			t.Fatal("expected an error for a 1504-byte full-size packet, got nil")
+		}
+		for _, want := range []string{"s4 16", "1504", "too long", "--underlay-mtu"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error should contain %q: %v", want, err)
+			}
+		}
+		if _, statErr := os.Stat(outPath); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Errorf("no output file should be created on error; stat err = %v", statErr)
+		}
+	})
+
+	t.Run("3.0 fits a 1510-byte underlay", func(t *testing.T) {
+		cfg, _ := generate(t, defaultPreset, false, "quic", 1425, 1510, "node-a", false, "3.0")
+		if cfg.Obf == nil {
+			t.Fatal("central obf profile is nil")
+		}
+		if cfg.Obf.S4 != 16 {
+			t.Errorf("s4 = %d, want the unchanged preset value 16", cfg.Obf.S4)
+		}
+	})
+
+	t.Run("2.0 overflows a 1400-byte underlay", func(t *testing.T) {
+		_, err := errorRun(1420, 1400, false, "2.0")
+		if err == nil {
+			t.Fatal("expected an error for a 1499-byte full-size packet on a 1400-byte underlay, got nil")
+		}
+		if !strings.Contains(err.Error(), "too long") {
+			t.Errorf("error should explain the oversize packet: %v", err)
+		}
+	})
+
+	t.Run("3.1 draws the only s4 that fits", func(t *testing.T) {
+		cfg, _ := generate(t, defaultPreset, false, "quic", 1425, 1500, "node-a", false, "3.1")
+		if cfg.Obf == nil {
+			t.Fatal("central obf profile is nil")
+		}
+		for i, s := range [4]uint32{cfg.Obf.S1, cfg.Obf.S2, cfg.Obf.S3, cfg.Obf.S4} {
+			if s != 12 {
+				t.Errorf("s%d = %d, want 12 (the only s4 that fits 1425 + s4 + 63 <= 1500)", i+1, s)
+			}
+		}
+	})
+
+	t.Run("3.1 has no room for a uniform s", func(t *testing.T) {
+		_, err := errorRun(1426, 1500, false, "3.1")
+		if err == nil {
+			t.Fatal("expected an error for mtu 1426 on a 1500-byte underlay, got nil")
+		}
+		if !strings.Contains(err.Error(), "no s4 fits") {
+			t.Errorf("error should explain the missing room: %v", err)
+		}
+	})
+
+	t.Run("non-positive underlay mtu", func(t *testing.T) {
+		for _, underlayMTU := range []int{0, -5} {
+			_, err := errorRun(1420, underlayMTU, false, "3.1")
+			if err == nil {
+				t.Fatalf("expected an error for --underlay-mtu %d, got nil", underlayMTU)
+			}
+			if !strings.Contains(err.Error(), "--underlay-mtu must be greater than 0") {
+				t.Errorf("error should reject the underlay MTU: %v", err)
+			}
+		}
+	})
+
+	t.Run("compat fits the default underlay", func(t *testing.T) {
+		cfg, _ := generate(t, defaultPreset, false, "quic", 0, 1500, "node-a", true, "3.1")
+		if cfg.Obf == nil {
+			t.Fatal("central obf profile is nil")
+		}
+		if cfg.Obf.S4 != 0 {
+			t.Errorf("s4 = %d, want 0 in the compat profile", cfg.Obf.S4)
+		}
+	})
+
+	t.Run("compat overflows", func(t *testing.T) {
+		_, err := errorRun(1440, 1500, true, "3.1")
+		if err == nil {
+			t.Fatal("expected an error for a 1503-byte full-size packet in the compat profile, got nil")
+		}
+		if !strings.Contains(err.Error(), "too long") {
+			t.Errorf("error should explain the oversize packet: %v", err)
+		}
+	})
+}
+
+func TestGenerateRandomFitsTransportBudget(t *testing.T) {
+	t.Run("3.1", func(t *testing.T) {
+		for range 50 {
+			cfg, _ := generate(t, defaultPreset, true, "quic", 1420, 1500, "node-a", false, "3.1")
+			profile := cfg.Obf
+			if profile == nil {
+				t.Fatal("central obf profile is nil")
+			}
+			if profile.S1 != profile.S2 || profile.S2 != profile.S3 || profile.S3 != profile.S4 {
+				t.Fatalf("S prefixes are not uniform: %d/%d/%d/%d", profile.S1, profile.S2, profile.S3, profile.S4)
+			}
+			if profile.S4 < headerProtectionMinS || profile.S4 > 17 {
+				t.Fatalf("s4 = %d, want [%d, 17] for mtu 1420 on a 1500-byte underlay", profile.S4, headerProtectionMinS)
+			}
+			validateProfile(t, profile, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+		}
+	})
+	t.Run("2.0", func(t *testing.T) {
+		for range 30 {
+			cfg, _ := generate(t, defaultPreset, true, "quic", 1420, 1500, "node-a", false, "2.0")
+			if cfg.Obf == nil {
+				t.Fatal("central obf profile is nil")
+			}
+			if cfg.Obf.S4 > 17 {
+				t.Fatalf("s4 = %d, want at most 17 for mtu 1420 on a 1500-byte underlay", cfg.Obf.S4)
+			}
+			validateProfile(t, cfg.Obf, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+		}
+	})
+}
+
+func TestWithAWGVersionClampsS4ToTheBudget(t *testing.T) {
+	base := amnezigo.ServerObfuscationConfig{
+		Jc: 5, Jmin: 250, Jmax: 800,
+		S1: 8, S2: 30, S3: 40, S4: 20,
+		H1: amnezigo.HeaderRange{Min: 100, Max: 5000000},
+		H2: amnezigo.HeaderRange{Min: 10000000, Max: 200000000},
+		H3: amnezigo.HeaderRange{Min: 400000000, Max: 800000000},
+		H4: amnezigo.HeaderRange{Min: 1000000000, Max: 2100000000},
+	}
+	preset := amnezigo.Preset{ContentPadding: amnezigo.U16Range{Min: 2, Max: 8}}
+
+	for range 64 {
+		server, err := withAWGVersion(base, preset, amnezigo.AWG30, transportBudget{mtu: 1420, underlayMTU: 1500})
+		if err != nil {
+			t.Fatalf("withAWGVersion failed: %v", err)
+		}
+		for i, s := range [4]int{server.S1, server.S2, server.S3, server.S4} {
+			if s < headerProtectionMinS {
+				t.Errorf("s%d = %d, want at least %d", i+1, s, headerProtectionMinS)
+			}
+		}
+		if server.S4 < headerProtectionMinS || server.S4 > 17 {
+			t.Errorf("s4 = %d, want [%d, 17]", server.S4, headerProtectionMinS)
+		}
+		padded := amnezigo.PaddedSizes(server.S1, server.S2, server.S3, server.S4)
+		for i := range padded {
+			for j := i + 1; j < len(padded); j++ {
+				if padded[i] == padded[j] {
+					t.Fatalf("padded sizes are not pairwise distinct after clamping: %v", padded)
+				}
+			}
+		}
+		profile := profileFromServer(server)
+		if err := validateGenerated(&profile, server); err != nil {
+			t.Fatalf("validateGenerated rejected the clamped profile: %v", err)
+		}
 	}
 }
