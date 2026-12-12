@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -130,6 +131,14 @@ func (p *ObfProfile) Validate() error {
 		}
 		if len(key) != device.HeaderCipherKeySize {
 			return fmt.Errorf("header_protection_key must decode to %d bytes, got %d", device.HeaderCipherKeySize, len(key))
+		}
+		// The device reads a zero key as header protection switched off, so an
+		// all-zero key would leave the type word in plaintext while the config
+		// claims otherwise.
+		var hpk device.HeaderCipherKey
+		copy(hpk[:], key)
+		if hpk.IsZero() {
+			return errors.New("header_protection_key must not be all zeroes: the device treats a zero key as header protection switched off")
 		}
 		// Header protection runs a ChaCha20 pass over the first s bytes, so
 		// every S prefix must cover the nonce (amnezigo HPK001).

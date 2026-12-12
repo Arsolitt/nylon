@@ -349,6 +349,15 @@ func TestObfProfileValidateAWG31(t *testing.T) {
 		p.HeaderProtectionKey = "not base64!"
 		assert.ErrorContains(t, p.Validate(), "header_protection_key")
 	})
+	t.Run("header protection key that is all zeroes", func(t *testing.T) {
+		p := goldenObfProfile()
+		p.HeaderProtectionKey = base64.StdEncoding.EncodeToString(make([]byte, device.HeaderCipherKeySize))
+		err := p.Validate()
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "header_protection_key")
+			assert.Contains(t, err.Error(), "all zeroes")
+		}
+	})
 	t.Run("header protection key below the s nonce floor", func(t *testing.T) {
 		p := goldenObfProfile()
 		p.HeaderProtectionKey = key

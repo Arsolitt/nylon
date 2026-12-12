@@ -1,11 +1,13 @@
 package state
 
 import (
+	"encoding/base64"
 	"math"
 	"net/netip"
 	"strings"
 	"testing"
 
+	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -405,6 +407,13 @@ func TestCentralConfigValidator_ObfAWG31(t *testing.T) {
 	cfg.Obf.S3 = 15
 	assert.ErrorContains(t, CentralConfigValidator(cfg), "invalid obf profile")
 	assert.ErrorContains(t, CentralConfigValidator(cfg), "random_trailers")
+
+	cfg.Obf.S3 = 16
+	cfg.Obf.HeaderProtectionKey = base64.StdEncoding.EncodeToString(make([]byte, device.HeaderCipherKeySize))
+	err := CentralConfigValidator(cfg)
+	assert.ErrorContains(t, err, "invalid obf profile")
+	assert.ErrorContains(t, err, "header_protection_key")
+	assert.ErrorContains(t, err, "all zeroes")
 }
 
 func TestNodeConfigValidator_CentralKeyAndRole(t *testing.T) {

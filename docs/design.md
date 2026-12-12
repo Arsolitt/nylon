@@ -147,7 +147,7 @@ parsed with `HeaderCipherKey.FromHex` (exactly 64 hex characters; 64 zeros clear
 unsupported AWG 3.x timer knob`. nylon's own synthesis writes `jc/jmin/jmax/s1–s4/h1–h4/i1–i5` plus
 the four 3.x lines on every apply, because the UAPI setter merges omitted keys into the current
 device state: a reload that switches 3.1 → 2.0 clears HPK with 64 zeros, content padding with `0-0`
-and both booleans with `false` (`core/nylon_wireguard.go`, `obfDeviceIPC`).
+and both booleans with `false` (`core/nylon_wireguard.go`, `obfDeviceIPC`). An explicit all-zero key in the config is rejected at config load, so only this clear path emits 64 zeros.
 
 **UAPI surface exposed by nylon:** `jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5
 header_protection_key content_padding_addition random_trailers disable_cookies` plus the standard
