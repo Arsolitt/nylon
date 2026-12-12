@@ -16,10 +16,10 @@ Obfuscation changes the shape of handshake packets:
 
 AWG 3.1 adds four optional knobs on top of that surface:
 
-- **Header protection** — a shared 32-byte key XORs the head of every handshake packet with a ChaCha20 keystream, so even the message type word is unreadable without the key.
-- **Content padding addition** — every packet gains a random amount of extra padding drawn from a configured range, so sizes stop falling into fixed buckets.
-- **Random trailers** — a random number of bytes is appended to every packet.
-- **Cookie suppression** — the node stops sending cookie replies, removing WireGuard's under-load behaviour as an active-probing fingerprint.
+- **Header protection** — a shared 32-byte key XORs the head of every packet with a ChaCha20 keystream, so even the message type word is unreadable without the key.
+- **Content padding addition** — every transport packet gains a random amount of extra padding drawn from a configured range, so sizes stop falling into fixed buckets. It takes priority over random trailers for transport packets.
+- **Random trailers** — a random number of bytes is appended to handshake packets, and to transport packets as long as no content padding range is set.
+- **Cookie suppression** — the node stops sending cookie replies, removing WireGuard's under-load behaviour as an active-probing fingerprint. The cost is the one upstream documents: under load the node skips the whole under-load logic (MAC2 check, cookie replies and handshake rate limiting), so it loses protection against handshake flooding.
 
 Obfuscation does **not** change anything else: the cryptography, the key exchange, and routing are exactly the same as vanilla WireGuard. Only the byte layout of packets on the wire differs.
 

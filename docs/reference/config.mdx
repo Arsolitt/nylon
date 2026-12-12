@@ -168,8 +168,9 @@ dynamic_prefix_ranges:
 # identical on every node by construction, which the wire format requires.
 # Omit the whole block for vanilla WireGuard-compatible behavior.
 # The values below are examples; generate a profile with `nylon-genesis`.
-# Adding any of the optional AWG 3.x keys below switches that knob on; a
-# profile without them is exactly the 2.0 wire format.
+# The optional AWG 3.x keys below switch their knob on when set: the two
+# booleans need an explicit `true`. A profile without them is exactly the 2.0
+# wire format.
 obf:
   jc: 5
   jmin: 250 # must not exceed jmax
@@ -235,12 +236,12 @@ Two independent `obf` blocks exist. The mesh-wide profile sits at the top level 
 | `h1`-`h4` | map with `min`/`max` (uint32) | `min: 0`, `max: 0`  | `min` must not exceed `max` within a range; the four effective ranges must not overlap (an unset `0-0` range resolves to its slot's vanilla value `1-1`..`4-4`); rejected at config validation before apply |
 | `header_protection_key` | string (base64)    | omitted             | standard base64 of exactly 32 bytes; when set, every `s1`-`s4` must be at least 12 (the ChaCha20 nonce); presence enables header protection (AWG 3.0+) |
 | `content_padding_addition` | map with `min`/`max` (uint16) | omitted | `max` must not be less than `min`; both bounds must be set or both zero; presence enables extra packet padding (AWG 3.0+) |
-| `random_trailers` | bool                       | `false`             | `true` requires uniform `s1` == `s2` == `s3` == `s4`; presence enables random trailers (AWG 3.1) |
-| `disable_cookies` | bool                       | `false`             | no constraints; presence stops cookie replies and the under-load cookie path (AWG 3.1) |
+| `random_trailers` | bool                       | `false`             | `true` enables random trailers (AWG 3.1) and requires uniform `s1` == `s2` == `s3` == `s4` |
+| `disable_cookies` | bool                       | `false`             | `true` enables cookie suppression (AWG 3.1): no cookie replies, and the under-load check (MAC2, cookie replies, handshake rate limiting) is skipped, which drops protection against handshake flooding |
 
 Each `h1`-`h4` range maps to the AmneziaWG UAPI `min-max` form. Omitting the entire `obf` block, or leaving an individual `h` range unset (`0-0`), keeps the vanilla WireGuard-compatible header for that slot (`1-1`, `2-2`, `3-3`, `4-4` respectively); unset slots participate in the overlap check with those vanilla values. Ranges that `nylon-genesis` generates avoid WireGuard message type ids 1-4. The range constraints above run at config validation (startup, `nylon verify`, and every config apply), before the device is touched; if the device still rejects the profile at apply time, the failure is logged as a warning and WireGuard sync continues.
 
-The four AWG 3.x keys are optional and versioned by presence, not by a field: there is no `awg_version` key, and a profile that omits all four is exactly the 2.0 wire format. Each key is validated at config load, before any device apply: `header_protection_key` must decode from standard base64 to exactly 32 bytes (the base64 form is what `nylon-genesis` emits; the UAPI line carries the same key as 64 hex characters), `content_padding_addition` must not set a lone zero bound nor a `max` below its `min`, and `random_trailers: true` requires uniform `s1`-`s4` — with unequal padding the receiver's size-based classifier can read a trailer-carrying packet as an earlier message class and drop it, which is why this rule is an error here while upstream only warns. The five AWG 3.x timer-range knobs (`rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, `max_handshake_attempts`) are not fields at all and are rejected at the device UAPI boundary. Every knob is emitted with an explicit value on every apply, so switching a node back to a 2.0 profile clears header protection, content padding, trailers, and cookie suppression instead of leaving them switched on.
+The four AWG 3.x keys are optional and switched on by their value, not by a version field: there is no `awg_version` key, a profile that omits all four is exactly the 2.0 wire format, and the two boolean keys act on `true`. Each key is validated at config load, before any device apply: `header_protection_key` must decode from standard base64 to exactly 32 bytes (the base64 form is what `nylon-genesis` emits; the UAPI line carries the same key as 64 hex characters), `content_padding_addition` must not set a lone zero bound nor a `max` below its `min`, and `random_trailers: true` requires uniform `s1`-`s4` — with unequal padding the receiver's size-based classifier can read a trailer-carrying packet as an earlier message class and drop it, which is why this rule is an error here while upstream only warns. The five AWG 3.x timer-range knobs (`rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, `max_handshake_attempts`) are not fields at all and are rejected at the device UAPI boundary. Every knob is emitted with an explicit value on every apply, so switching a node back to a 2.0 profile clears header protection, content padding, trailers, and cookie suppression instead of leaving them switched on.
 
 ### routers[].obf (per-node, sender-local)
 

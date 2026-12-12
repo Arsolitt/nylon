@@ -103,7 +103,7 @@ the 2.0 behavior is the default when the key is never set:
   `if cip != nil`.
 - `device/receive.go:150–157` — with HPK unset, `typeHash` stays zeroed, so `applyHash` is the
   identity and classification reduces to the pure S/H machinery:
-  `device.DeterminePacketTypeAndPadding` (`device/receive.go:605–665`) matches each message class by
+  `device.DeterminePacketTypeAndPadding` (`device/receive.go:605–659`) matches each message class by
   exact `padding(S) + MessageSize`, widened to `size > expectedSize` when random trailers are on.
 - `device/uapi.go:857–865` — the `S%d must be at least %d to use header protection` constraint is
   enforced only `if !d.headerProtectionKey.IsZero()` (`HeaderCipherNonceSize = 12`,
@@ -161,20 +161,24 @@ Mechanics (from the ported code, not documentation claims):
   H range and pads by its S value; the receiver classifies with its own S/H
   (`DeterminePacketTypeAndPadding`). Mismatch = packets classified as `MessageUnknownType` and
   dropped.
-- **The header-protection key must agree too.** With HPK set, both sides XOR the head of a handshake
-  packet with a chacha20 keystream salted by the crypto padding, so a node without the key (or with
-  a different one) reads a garbage type word and drops the packet. HPK additionally requires every
-  `S1–S4` to cover the 12-byte nonce, which nylon's config validation enforces.
+- **The header-protection key must agree too.** With HPK set, both sides XOR the head of every
+  packet, handshake and transport alike, with a chacha20 keystream salted by the crypto padding, so
+  a node without the key (or with a different one) reads a garbage type word and drops the packet.
+  HPK additionally requires every `S1–S4` to cover the 12-byte nonce, which nylon's config
+  validation enforces.
 - **Random trailers must be enabled on both sides.** The sender appends a random number of bytes to
-  each packet (handshake trailers after the message; transport trailers as zeroes inside the
-  encrypted payload), and the receiver only accepts `size > expectedSize` when its own
-  `random_trailers` is on. Content padding addition is applied by the sender and clamped to the
-  peer's UDP window; upstream recommends setting it on both sides, and nylon's single central
-  profile does.
+  handshake packets and, when no content padding range is set, to transport packets (handshake
+  trailers after the message; transport trailers as zeroes inside the encrypted payload), and the
+  receiver only accepts `size > expectedSize` for its handshake classes when its own
+  `random_trailers` is on. Content padding addition is applied by the sender to transport packets
+  only and clamped to the peer's UDP window; upstream recommends setting it on both sides, and
+  nylon's single central profile does.
 - **Uniform `S1–S4` is mandatory with random trailers.** The classifier tests the message classes in
   order — initiation, response, cookie, transport — and reads the type word at that class's padding
-  offset whenever `size == expectedSize || randomTrailers && size > expectedSize`. A packet larger
-  than `S1 + 148` has to survive three random-word range tests before it reaches its own class.
+  offset whenever the size fits: exactly for the three handshake classes, or above the expected size
+  once random trailers are on; transport always matches at or above its expected size. A packet
+  larger than `S1 + 148` has to survive three random-word range tests before it reaches its own
+  class.
   Measured on polyamide's own `DeterminePacketTypeAndPadding` (200,000 random packets per case,
   2026-12-12): the `standard-1420` knobs (`s1=32 s2=28 s3=20 s4=16`) with trailers on classify 86.6%
   of 1500-byte and 86.6% of 200-byte transport packets correctly — about 13% of bulk traffic is
@@ -247,8 +251,9 @@ amnezigo is consumed **as a library** by the genesis tooling:
 - `GetPreset(name)` (`presets.go:224`) — presets: `standard-1420`, `home-balanced`,
   `lan-conservative`, `low-overhead`, `mobile-aggressive`, `stealth-paranoid`, `test-minimal`.
   `standard-1420` keeps its S/J/H values and MTU and gained `ContentPadding 2-8`,
-  `RandomTrailers: true` and `DisableCookies: true`; four presets changed S values, so only
-  `standard-1420` reproduces its previous output.
+  `RandomTrailers: true` and `DisableCookies: true`; `lan-conservative`, `stealth-paranoid`,
+  `low-overhead` and `test-minimal` changed S values, so only `standard-1420`, `home-balanced` and
+  `mobile-aggressive` reproduce their previous 2.0 output.
 - Protocol templates (`protocols.go:9–14`): `quic`, `dns`, `dtls`, `stun`, `sip`, `rtp` (+ `random`
   default) — drive per-peer CPS generation.
 - CPS builder and validators: `cps.go` (`buildAndValidateCPS`, `maxISize` formula),
