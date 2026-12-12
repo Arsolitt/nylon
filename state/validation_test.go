@@ -387,6 +387,26 @@ func TestNodeConfigValidator_MTU(t *testing.T) {
 	}
 }
 
+func TestCentralConfigValidator_ObfAWG31(t *testing.T) {
+	cfg := &CentralCfg{
+		Obf: &ObfProfile{
+			S1:             16,
+			S2:             16,
+			S3:             16,
+			S4:             16,
+			RandomTrailers: true,
+		},
+		Routers: []RouterCfg{{
+			NodeCfg: NodeCfg{Id: "router1", PubKey: GenerateKey().Pubkey()},
+		}},
+	}
+	assert.NoError(t, CentralConfigValidator(cfg))
+
+	cfg.Obf.S3 = 15
+	assert.ErrorContains(t, CentralConfigValidator(cfg), "invalid obf profile")
+	assert.ErrorContains(t, CentralConfigValidator(cfg), "random_trailers")
+}
+
 func TestNodeConfigValidator_CentralKeyAndRole(t *testing.T) {
 	key := GenerateKey()
 	other := GenerateKey()
