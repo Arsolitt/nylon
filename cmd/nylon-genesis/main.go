@@ -239,8 +239,9 @@ const randomProfileAttempts = 64
 // the preset path (validateGenerated, then validatePeerI per peer); the first
 // fully valid attempt wins, and an invalid attempt is redrawn rather than
 // surfaced, because a padded-size collision is an artifact of a single random
-// draw and not a property of the inputs. An MTU that cannot hold a real
-// I-chain is independent of the draw, so it fails without redrawing.
+// draw and not a property of the inputs. The MTU budget depends on the drawn
+// S1, so it is validated per attempt like the rest and a borderline MTU is
+// retried with the next draw.
 func generateRandomProfile(version amnezigo.AWGVersion, preset amnezigo.Preset, protocol string, mtu int, peers []string) (state.ObfProfile, amnezigo.ServerObfuscationConfig, map[string]*state.ObfPeerParams, error) {
 	var lastErr error
 	for range randomProfileAttempts {
@@ -252,7 +253,8 @@ func generateRandomProfile(version amnezigo.AWGVersion, preset amnezigo.Preset, 
 		}
 		profile := profileFromServer(server)
 		if err := validateMTUBudget(mtu, int(profile.S1)); err != nil {
-			return state.ObfProfile{}, amnezigo.ServerObfuscationConfig{}, nil, err
+			lastErr = err
+			continue
 		}
 		if err := validateGenerated(&profile, server); err != nil {
 			lastErr = err

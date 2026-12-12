@@ -544,6 +544,15 @@ func TestGenerateRejectsTinyMTU(t *testing.T) {
 	}
 }
 
+func TestGenerateAWG30RandomBorderlineMTU(t *testing.T) {
+	// The draw is random, so 12 runs are needed to hit a drawn S1 that breaks
+	// the MTU budget and exercise the per-attempt redraw.
+	for range 12 {
+		cfg, _ := generate(t, defaultPreset, true, "quic", 240, "node-a", false, "3.0")
+		validateProfile(t, cfg.Obf, []*state.ObfPeerParams{cfg.Routers[0].Obf})
+	}
+}
+
 func TestGenerateDefaultMTUProducesNonFallbackChains(t *testing.T) {
 	// mtu 0 selects the preset default; the chains must still be real.
 	cfg, _ := generate(t, defaultPreset, false, "quic", 0, "node-a,node-b", false, "3.1")
