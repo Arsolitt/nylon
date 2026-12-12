@@ -74,6 +74,18 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 		}
 		buf.WriteByte('\n')
 	}
+	boolf := func(prefix string, val bool) {
+		buf.Grow(3 + len(prefix))
+		buf.WriteString(prefix)
+		buf.WriteByte('=')
+		if val {
+			buf.WriteByte('1')
+		} else {
+			buf.WriteByte('0')
+		}
+		buf.WriteByte('\n')
+
+	}
 
 	func() {
 		// lock required resources
@@ -86,6 +98,9 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 
 		device.peers.RLock()
 		defer device.peers.RUnlock()
+
+		device.headerProtection.RLock()
+		defer device.headerProtection.RUnlock()
 
 		// serialize device related values
 
@@ -150,6 +165,17 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
 				sendf("i%d=%s", i+1, ipacket.Spec)
 			}
 		}
+
+		if !device.headerProtection.key.IsZero() {
+			keyf("header_protection_key", (*[32]byte)(&device.headerProtection.key))
+		}
+
+		if addition := device.contentPaddingAddition.Load(); !addition.IsZero() {
+			sendf("content_padding_addition=%s", addition.ToString())
+		}
+
+		boolf("random_trailers", device.randomTrailers.Load())
+		boolf("disable_cookies", device.disableCookies.Load())
 
 		for _, peer := range device.peers.keyMap {
 			// Serialize peer state.
@@ -312,8 +338,7 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) 
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse jc: %w", err)
 		}
 
-		device.Log.Verbosef("UAPI: Updating junk count")
-		device.junk.count.Store(uint32(jc))
+		ipcDev.junk.count = uint32(jc)
 
 	case "jmin":
 		jmin, err := strconv.ParseUint(value, 10, 32)
@@ -321,8 +346,7 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) 
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse jmin: %w", err)
 		}
 
-		device.Log.Verbosef("UAPI: Updating junk min")
-		device.junk.min.Store(uint32(jmin))
+		ipcDev.junk.min = uint32(jmin)
 
 	case "jmax":
 		jmax, err := strconv.ParseUint(value, 10, 32)
@@ -330,8 +354,7 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) 
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse jmax: %w", err)
 		}
 
-		device.Log.Verbosef("UAPI: Updating junk max")
-		device.junk.max.Store(uint32(jmax))
+		ipcDev.junk.max = uint32(jmax)
 
 	case "s1":
 		padding, err := strconv.ParseUint(value, 10, 16)
@@ -424,16 +447,45 @@ func (device *Device) handleDeviceLine(ipcDev *ipcSetDevice, key, value string) 
 		}
 		device.ipackets[4].Store(chain)
 
-	case "header_protection_key",
-		"content_padding_addition",
-		"random_trailers",
-		"disable_cookies",
-		"rekey_after_time",
+	case "header_protection_key":
+		var key HeaderCipherKey
+		err := key.FromHex(value)
+		if err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set header_protection_key: %w", err)
+		}
+		ipcDev.headerProtectionKey = key
+
+	case "content_padding_addition":
+		var rang UintRange
+		if err := rang.FromString(value); err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse content_padding_addition: %w", err)
+		}
+
+		device.Log.Verbosef("UAPI: Updating content padding addition")
+		device.contentPaddingAddition.Store(rang)
+
+	case "random_trailers":
+		val, err := strconv.ParseBool(value)
+		if err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse random trailers: %w", err)
+		}
+		device.Log.Verbosef("UAPI: Updating random trailers")
+		device.randomTrailers.Store(val)
+
+	case "disable_cookies":
+		val, err := strconv.ParseBool(value)
+		if err != nil {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to parse disable cookies: %w", err)
+		}
+		device.Log.Verbosef("UAPI: Updating disable cookies")
+		device.disableCookies.Store(val)
+
+	case "rekey_after_time",
 		"rekey_timeout",
 		"reject_after_time",
 		"keepalive_timeout",
 		"max_handshake_attempts":
-		return ipcErrorf(ipc.IpcErrorInvalid, "UAPI knob %q is AWG 3.x-only and unsupported by this AWG 2.0 build", key)
+		return ipcErrorf(ipc.IpcErrorInvalid, "UAPI knob %q is an unsupported AWG 3.x timer knob", key)
 
 	default:
 		return ipcErrorf(ipc.IpcErrorInvalid, "invalid UAPI device key: %v", key)
@@ -683,9 +735,18 @@ type ipcSetDevice struct {
 		cookie    uint32
 		transport uint32
 	}
+	junk struct {
+		min   uint32
+		max   uint32
+		count uint32
+	}
+	headerProtectionKey HeaderCipherKey
 }
 
 func (d *ipcSetDevice) fromDevice(device *Device) {
+	device.headerProtection.RLock()
+	defer device.headerProtection.RUnlock()
+
 	d.headers.init = device.headers.init.Load()
 	d.headers.response = device.headers.response.Load()
 	d.headers.cookie = device.headers.cookie.Load()
@@ -695,9 +756,18 @@ func (d *ipcSetDevice) fromDevice(device *Device) {
 	d.paddings.response = device.paddings.response.Load()
 	d.paddings.cookie = device.paddings.cookie.Load()
 	d.paddings.transport = device.paddings.transport.Load()
+
+	d.junk.min = device.junk.min.Load()
+	d.junk.max = device.junk.max.Load()
+	d.junk.count = device.junk.count.Load()
+
+	d.headerProtectionKey = device.headerProtection.key
 }
 
 func (d *ipcSetDevice) mergeWithDevice(device *Device) error {
+	device.headerProtection.Lock()
+	defer device.headerProtection.Unlock()
+
 	headers := []UintRange{d.headers.init, d.headers.response, d.headers.cookie, d.headers.transport}
 	for i := range headers {
 		for j := i + 1; j < len(headers); j++ {
@@ -722,6 +792,15 @@ func (d *ipcSetDevice) mergeWithDevice(device *Device) error {
 	device.Log.Verbosef("UAPI: Updating h4 padding")
 	device.headers.transport.Store(d.headers.transport)
 
+	if !d.headerProtectionKey.IsZero() {
+		paddings := []uint32{d.paddings.init, d.paddings.response, d.paddings.cookie, d.paddings.transport}
+		for i, padding := range paddings {
+			if padding < HeaderCipherNonceSize {
+				return fmt.Errorf("S%d must be at least %d to use header protection, got %d", i+1, HeaderCipherNonceSize, padding)
+			}
+		}
+	}
+
 	device.Log.Verbosef("UAPI: Updating s1 padding")
 	device.paddings.init.Store(d.paddings.init)
 
@@ -733,6 +812,22 @@ func (d *ipcSetDevice) mergeWithDevice(device *Device) error {
 
 	device.Log.Verbosef("UAPI: Updating s4 padding")
 	device.paddings.transport.Store(d.paddings.transport)
+
+	if d.junk.min > d.junk.max {
+		return fmt.Errorf("jmin (%d) must not be greater than jmax (%d)", d.junk.min, d.junk.max)
+	}
+
+	device.Log.Verbosef("UAPI: Updating junk min")
+	device.junk.min.Store(d.junk.min)
+
+	device.Log.Verbosef("UAPI: Updating junk max")
+	device.junk.max.Store(d.junk.max)
+
+	device.Log.Verbosef("UAPI: Updating junk count")
+	device.junk.count.Store(d.junk.count)
+
+	device.Log.Verbosef("UAPI: Updating header protection key")
+	device.headerProtection.key = d.headerProtectionKey
 
 	return nil
 }
