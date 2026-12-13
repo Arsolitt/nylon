@@ -396,14 +396,6 @@ func (peer *Peer) GetEndpoints() []conn.Endpoint {
 	return slices.Clone(peer.endpoints.val)
 }
 
-func (peer *Peer) CleanEndpoints() {
-	peer.handshake.mutex.Lock()
-	defer peer.handshake.mutex.Unlock()
-	if len(peer.endpoints.val) > 1 {
-		peer.endpoints.val = peer.endpoints.val[:1]
-	}
-}
-
 func (peer *Peer) SetPreferRoaming(val bool) {
 	peer.endpoints.Lock()
 	defer peer.endpoints.Unlock()

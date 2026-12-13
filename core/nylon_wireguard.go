@@ -299,12 +299,13 @@ func (n *Nylon) SyncWireGuard() error {
 		}
 		if n.IsClient(peer) {
 			wgPeer.SetPreferRoaming(true)
-			// A device peer is reused by public key across reloads: a peer that
-			// changes role from router to client must give its list back, or
-			// passive roaming stays silent until a restart. The device may
-			// rewrite a client's list, so the cached one is dropped with it.
+			// A device peer is reused by public key across reloads. One that
+			// stops being a router hands its list back: roaming may write it
+			// again, and the controller's list goes with its cache.
 			wgPeer.UnpinEndpoints()
-			n.forgetPeerEndpoints(peer, nil)
+			if n.forgetPeerEndpoints(peer, nil) {
+				wgPeer.SetEndpoints(nil)
+			}
 		} else {
 			// Router lists belong to the controller: a quarantined neighbour's
 			// list can be left empty, and inbound roaming must not refill it.
@@ -405,15 +406,19 @@ func (n *Nylon) syncPeerEndpoints(peer state.NodeId, now time.Time) {
 }
 
 // forgetPeerEndpoints drops the cached list of a peer whose device peer is
-// gone or replaced, and lets the planner apply the hot set again. It tolerates
-// fixtures that build a Nylon literal without a map or a planner.
-func (n *Nylon) forgetPeerEndpoints(peer state.NodeId, neigh *state.Neighbour) {
+// gone or replaced, and lets the planner apply the hot set again. It reports
+// whether a cached list existed, and tolerates fixtures that build a Nylon
+// literal without a map or a planner.
+func (n *Nylon) forgetPeerEndpoints(peer state.NodeId, neigh *state.Neighbour) bool {
+	cached := false
 	if n.peerEndpoints != nil {
+		_, cached = n.peerEndpoints[peer]
 		delete(n.peerEndpoints, peer)
 	}
 	if neigh != nil && n.LinkPlanner != nil {
 		n.LinkPlanner.ForgetApplied(neigh)
 	}
+	return cached
 }
 
 // endpointEntry returns the cache entry of a peer, creating it and recording

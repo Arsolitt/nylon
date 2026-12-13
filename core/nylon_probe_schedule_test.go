@@ -323,6 +323,9 @@ func TestTickQuarantinesSilentLink(t *testing.T) {
 // waiting out its backoff.
 func TestTickUnquarantinesLinkWhoseAddressMoved(t *testing.T) {
 	tun := tickTunables()
+	// The control link's first retry then falls ten or more seconds after its
+	// quarantine, outside the three-tick window whatever the planner draws.
+	tun.ProbeRecoveryDelay = 10 * time.Second
 	f := tickNew(t, tun)
 
 	moved := f.link("203.0.113.120:4000", 10*time.Millisecond)
@@ -505,7 +508,8 @@ func TestSyncWireGuardUnpinsPeerThatBecameClient(t *testing.T) {
 	f := tickNew(t, tun)
 
 	hot := f.link("203.0.113.140:1000", 10*time.Millisecond)
-	f.neigh.Eps = []state.Endpoint{hot}
+	spare := f.link("203.0.113.141:1000", 20*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{hot, spare}
 	if err := f.n.SyncWireGuard(); err != nil {
 		t.Fatalf("sync wireguard: %v", err)
 	}
@@ -515,8 +519,8 @@ func TestSyncWireGuardUnpinsPeerThatBecameClient(t *testing.T) {
 		t.Fatalf("parse learned endpoint: %v", err)
 	}
 	f.wg.SetEndpointFromPacket(learned)
-	if got := f.wg.GetEndpoints(); len(got) != 1 || got[0].DstIPPort() != netip.MustParseAddrPort("203.0.113.140:1000") {
-		t.Fatalf("endpoints = %v while the router peer is pinned, want the hot link kept", f.endpoints())
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.140:1000"), tickAddr("203.0.113.141:1000")}) {
+		t.Fatalf("endpoints = %v while the router peer is pinned, want both hot links kept", got)
 	}
 
 	// Reload: the peer is now a client, so the device owns its list again.
@@ -527,6 +531,11 @@ func TestSyncWireGuardUnpinsPeerThatBecameClient(t *testing.T) {
 	}
 	if err := f.n.SyncWireGuard(); err != nil {
 		t.Fatalf("sync wireguard after the role change: %v", err)
+	}
+
+	// The controller's list is not left behind on a peer the device owns now.
+	if got := f.wg.GetEndpoints(); len(got) != 0 {
+		t.Fatalf("endpoints = %v after the role change, want the controller's list dropped", got)
 	}
 
 	f.wg.SetEndpointFromPacket(learned)

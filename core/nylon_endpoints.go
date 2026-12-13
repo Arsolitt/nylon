@@ -333,9 +333,9 @@ func (n *Nylon) probeTick() error {
 	for _, neigh := range n.RouterState.Neighbours {
 		n.LinkPlanner.QuarantineSilent(neigh, &n.RouterTunables, now)
 	}
-	// After the quarantine pass, never before it: a released link is still
-	// silent by its last-heard record and would be quarantined again in the
-	// same tick. The link is cold once released, so DueProbes bursts it now.
+	// After the quarantine pass, so a link the pass has just quarantined is
+	// released on the same tick. A released link counts as never heard, so the
+	// next pass leaves it alone and DueProbes treats it as a cold candidate.
 	n.unquarantineMovedLinks()
 	if err := n.syncWireGuardEndpoints(); err != nil {
 		return err
