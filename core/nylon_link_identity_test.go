@@ -198,28 +198,3 @@ func TestHandleProbePongMatchesByLocalPort(t *testing.T) {
 		t.Fatal("pong for another local port overwrote the primary link endpoint")
 	}
 }
-
-func TestProbeNewExpandsEndpointRanges(t *testing.T) {
-	const rangeEndpoints = "203.0.113.7:45300-45302"
-	n, neigh := lidNylon(t, state.PortSpec{57175})
-	n.CentralCfg.Routers[1].Endpoints = []string{rangeEndpoints}
-
-	if err := n.probeNew(); err != nil {
-		t.Fatalf("probeNew: %v", err)
-	}
-
-	if got, want := len(neigh.Eps), 3; got != want {
-		t.Fatalf("links = %d, want one per port in the range (%d)", got, want)
-	}
-	for _, port := range []uint16{45300, 45301, 45302} {
-		nep := lidLinks(t, neigh.Eps, netip.AddrPortFrom(netip.MustParseAddr("203.0.113.7"), port).String(), 0)
-		if nep.IsRemote() {
-			t.Fatalf("link for port %d is remote-initiated, want a configured link", port)
-		}
-	}
-	for _, link := range neigh.Eps {
-		if got := link.AsNylonEndpoint().Address; got == rangeEndpoints {
-			t.Fatalf("link address is still the range string %q", got)
-		}
-	}
-}

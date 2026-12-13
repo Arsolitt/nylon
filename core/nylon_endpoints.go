@@ -25,6 +25,10 @@ func (n *Nylon) sendEndpointProbes(peer state.NodeId, timeout time.Duration) ([]
 	if neigh == nil {
 		return nil, fmt.Errorf("peer %q is not a neighbour", peer)
 	}
+	now := time.Now()
+	if n.LinkPlanner != nil {
+		now = n.LinkPlanner.Now()
+	}
 	eps := slices.Clone(neigh.Eps)
 	slices.SortFunc(eps, func(a, b state.Endpoint) int {
 		an, bn := a.AsNylonEndpoint(), b.AsNylonEndpoint()
@@ -32,7 +36,11 @@ func (n *Nylon) sendEndpointProbes(peer state.NodeId, timeout time.Duration) ([]
 	})
 	probes := make([]Future[*protocol.EndpointProbeResult], 0, len(eps))
 	for _, ep := range eps {
-		result, _ := n.sendEndpointProbe(neigh.Id, ep.AsNylonEndpoint(), timeout)
+		nep := ep.AsNylonEndpoint()
+		if nep.IsQuarantined() && nep.RetryAt().After(now) {
+			continue
+		}
+		result, _ := n.sendEndpointProbe(neigh.Id, nep, timeout)
 		probes = append(probes, result)
 	}
 	return probes, nil
@@ -191,6 +199,7 @@ func handleProbePing(n *Nylon, node state.NodeId, wgEndpoint conn.Endpoint) {
 				if wasInactive {
 					ComputeRoutes(n.RouterState, n)
 					n.UpdateNeighbour(node)
+					n.syncEndpointsAfterRecovery()
 				}
 
 				if n.DBG_log_probe {
@@ -230,6 +239,7 @@ func handleProbePing(n *Nylon, node state.NodeId, wgEndpoint conn.Endpoint) {
 		// push route update to improve convergence time
 		ComputeRoutes(n.RouterState, n)
 		n.UpdateNeighbour(node)
+		n.syncEndpointsAfterRecovery()
 		return
 	}
 }
@@ -258,6 +268,7 @@ func handleProbePong(n *Nylon, node state.NodeId, token uint64, ep conn.Endpoint
 				if n.DBG_log_probe {
 					n.Log.Debug("probe back", "peer", node, "ping", latency)
 				}
+				wasInactive := !dpLink.IsActive()
 				dpLink.Renew()
 				dpLink.UpdatePing(latency)
 				if nep := dpLink.AsNylonEndpoint(); nep != nil {
@@ -268,6 +279,9 @@ func handleProbePong(n *Nylon, node state.NodeId, token uint64, ep conn.Endpoint
 				dpLink.WgEndpoint = ep
 
 				ComputeRoutes(n.RouterState, n)
+				if wasInactive {
+					n.syncEndpointsAfterRecovery()
+				}
 				return
 			}
 		}
@@ -275,56 +289,93 @@ func handleProbePong(n *Nylon, node state.NodeId, token uint64, ep conn.Endpoint
 	n.Log.Warn("probe came back and couldn't find link", "from", ep.DstToString(), "node", node)
 }
 
-func (n *Nylon) probeLinks(active bool) error {
-	// probe links
+// syncEndpointsAfterRecovery applies the peer lists once a link revives, so the
+// hot set replaces any cold burst at once. A device failure leaves the previous
+// list in place; the periodic tick retries it.
+func (n *Nylon) syncEndpointsAfterRecovery() {
+	if err := n.syncWireGuardEndpoints(); err != nil {
+		n.Log.Debug("failed to sync endpoints after link recovery", "error", err)
+	}
+}
+
+// probeTickDivisor splits ProbeDelay into the cadence of probeTick: quarantine
+// and the peer endpoint lists move promptly, while the planner still probes a
+// link at most once per ProbeDelay.
+const probeTickDivisor = 8
+
+// probeTick drives the probe schedule: quarantine the links that went silent,
+// apply the resulting hot lists, then send the probes the planner considers
+// due. Applying first matters because a probe only starts a handshake to an
+// endpoint the peer already holds while it has no session.
+func (n *Nylon) probeTick() error {
+	if n.Device == nil || n.LinkPlanner == nil || n.RouterState == nil {
+		return nil
+	}
+	now := n.LinkPlanner.Now()
 	for _, neigh := range n.RouterState.Neighbours {
-		for _, ep := range neigh.Eps {
-			if ep.IsActive() == active {
-				_, err := n.sendEndpointProbe(neigh.Id, ep.AsNylonEndpoint(), n.ProbeTimeout)
-				if err != nil {
-					n.Log.Debug("probe failed", "error", err)
+		n.LinkPlanner.QuarantineSilent(neigh, &n.RouterTunables, now)
+	}
+	if err := n.syncWireGuardEndpoints(); err != nil {
+		return err
+	}
+	for _, neigh := range n.RouterState.Neighbours {
+		due := n.LinkPlanner.DueProbes(neigh, &n.RouterTunables, now)
+		if n.hotEmpty[neigh.Id] {
+			// Only a fresh burst replaces the stored one: between burst windows
+			// the candidates already applied stay the target of the handshakes.
+			burst := make([]state.Endpoint, 0, len(due))
+			for _, ep := range due {
+				if nep := ep.AsNylonEndpoint(); nep != nil && !nep.IsQuarantined() {
+					burst = append(burst, ep)
 				}
+			}
+			if len(burst) > 0 && n.setColdBootstrap(neigh.Id, burst) {
+				n.syncPeerEndpoints(neigh.Id, now)
+			}
+		}
+		for _, ep := range due {
+			if _, err := n.sendEndpointProbe(neigh.Id, ep.AsNylonEndpoint(), n.ProbeTimeout); err != nil {
+				n.Log.Debug("probe failed", "error", err)
 			}
 		}
 	}
 	return nil
 }
 
-func (n *Nylon) probeNew() error {
-	// probe for new dp links
-	for _, peer := range n.GetPeers(n.Id) {
-		if !n.IsRouter(peer) {
-			continue
+// setColdBootstrap records the cold candidates of a neighbour with no hot link
+// and reports whether the burst changed. An empty burst leaves the peer's
+// endpoint list empty: a quarantined link gets no traffic at all.
+func (n *Nylon) setColdBootstrap(peer state.NodeId, burst []state.Endpoint) bool {
+	prev := n.coldBootstrap[peer]
+	if len(burst) == 0 {
+		if prev == nil {
+			return false
 		}
-		neigh := n.RouterState.GetNeighbour(peer)
-		if neigh == nil {
-			continue
-		}
-		cfg := n.GetRouter(peer)
-		endpoints, err := state.ExpandEndpoints(cfg.Endpoints)
-		if err != nil {
-			n.Log.Debug("failed to expand endpoints", "peer", peer, "error", err)
-			continue
-		}
-		for _, address := range endpoints {
-			idx := slices.IndexFunc(neigh.Eps, func(link state.Endpoint) bool {
-				nep := link.AsNylonEndpoint()
-				return !link.IsRemote() && nep.Address == address && nep.LocalPort == 0
-			})
-			if idx == -1 {
-				// add the link to the neighbour
-				dpl := state.NewEndpoint(address, false, nil, &n.RouterTunables)
-				neigh.Eps = append(neigh.Eps, dpl)
-				idx = len(neigh.Eps) - 1
-			}
-			dpl := neigh.Eps[idx].AsNylonEndpoint()
-			if _, err := n.EndpointResolver.Get(dpl.Address); err != nil {
-				continue
-			}
-			if err := n.Probe(peer, dpl); err != nil {
-				n.Log.Debug("discovery probe failed", "peer", peer, "address", dpl.Address, "error", err)
-			}
+		delete(n.coldBootstrap, peer)
+		return true
+	}
+	if sameLinkSet(prev, burst) {
+		return false
+	}
+	if n.coldBootstrap == nil {
+		n.coldBootstrap = make(map[state.NodeId][]state.Endpoint)
+	}
+	n.coldBootstrap[peer] = burst
+	return true
+}
+
+// sameLinkSet reports whether two link lists hold the same links in any order.
+func sameLinkSet(a, b []state.Endpoint) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, link := range a {
+		key := link.AsNylonEndpoint().LinkKey()
+		if !slices.ContainsFunc(b, func(candidate state.Endpoint) bool {
+			return candidate.AsNylonEndpoint().LinkKey() == key
+		}) {
+			return false
 		}
 	}
-	return nil
+	return true
 }

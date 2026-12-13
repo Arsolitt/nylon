@@ -2,12 +2,12 @@ package core
 
 import (
 	"bufio"
-	"cmp"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/encodeous/nylon/polyamide/conn"
 	"github.com/encodeous/nylon/polyamide/device"
@@ -328,39 +328,106 @@ func (n *Nylon) SyncWireGuard() error {
 }
 
 func (n *Nylon) syncWireGuardEndpoints() error {
-	if n.Device == nil {
+	if n.Device == nil || n.RouterState == nil || n.LinkPlanner == nil {
 		return nil
 	}
-	dev := n.Device
-
-	// configure endpoints
+	now := n.LinkPlanner.Now()
 	for _, peer := range slices.Sorted(slices.Values(n.GetPeers(n.Id))) {
 		if n.IsClient(peer) {
 			continue
 		}
-		pcfg := n.GetRouter(peer)
-		nhNeigh := n.RouterState.GetNeighbour(peer)
-		eps := make([]conn.Endpoint, 0)
+		n.syncPeerEndpoints(peer, now)
+	}
+	return nil
+}
 
-		if nhNeigh != nil {
-			links := slices.Clone(nhNeigh.Eps)
-			slices.SortStableFunc(links, func(a, b state.Endpoint) int {
-				return cmp.Compare(a.Metric(), b.Metric())
-			})
-			for _, ep := range links {
-				nep, err := ep.AsNylonEndpoint().GetWgEndpoint(n.Device, n.EndpointResolver)
-				if err != nil {
-					continue
-				}
-				eps = append(eps, nep)
-			}
-		}
-
-		wgPeer := dev.LookupPeer(device.NoisePublicKey(pcfg.PubKey))
-		if wgPeer != nil {
-			wgPeer.SetEndpoints(eps)
-		}
+// syncPeerEndpoints hands the peer the planner's hot links, head first, or the
+// current cold burst while it has no hot link. Both are compared against what
+// the device already has, so an unchanged tick does not touch it.
+func (n *Nylon) syncPeerEndpoints(peer state.NodeId, now time.Time) {
+	wgPeer := n.Device.LookupPeer(device.NoisePublicKey(n.GetRouter(peer).PubKey))
+	if wgPeer == nil {
+		return
+	}
+	neigh := n.RouterState.GetNeighbour(peer)
+	if neigh == nil {
+		delete(n.coldBootstrap, peer)
+		n.setHotEmpty(peer, true)
+		n.applyPeerEndpoints(peer, wgPeer, nil)
+		return
 	}
 
-	return nil
+	// Always let the planner evaluate the hot set, even when it stays empty:
+	// it is what keeps Plan.applied in step with the device, so a link that
+	// recovers after every hot link died still gets applied.
+	applied := n.LinkPlanner.ApplyHotLinks(neigh, &n.RouterTunables, now, func(links []state.Endpoint) {
+		if len(links) > 0 {
+			delete(n.coldBootstrap, peer)
+			n.setHotEmpty(peer, false)
+			n.applyPeerEndpoints(peer, wgPeer, links)
+			return
+		}
+		n.setHotEmpty(peer, true)
+		n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, n.coldBootstrap[peer]))
+	})
+	if !applied && n.hotEmpty[peer] {
+		n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, n.coldBootstrap[peer]))
+	}
+}
+
+// applyPeerEndpoints resolves links and calls SetEndpoints only when the list
+// of resolvable links differs from the one the peer already has. A link that
+// does not resolve is retried on the next call instead of being cached.
+func (n *Nylon) applyPeerEndpoints(peer state.NodeId, wgPeer *device.Peer, links []state.Endpoint) {
+	keys := make([]state.LinkKey, 0, len(links))
+	endpoints := make([]conn.Endpoint, 0, len(links))
+	for _, link := range links {
+		nep, err := link.AsNylonEndpoint().GetWgEndpoint(n.Device, n.EndpointResolver)
+		if err != nil {
+			continue
+		}
+		keys = append(keys, link.AsNylonEndpoint().LinkKey())
+		endpoints = append(endpoints, nep)
+	}
+	if len(endpoints) == len(links) {
+		if prev, ok := n.wgEndpointKeys[peer]; ok && slices.Equal(prev, keys) {
+			return
+		}
+	}
+	if n.wgEndpointKeys == nil {
+		n.wgEndpointKeys = make(map[state.NodeId][]state.LinkKey)
+	}
+	n.wgEndpointKeys[peer] = keys
+	wgPeer.SetEndpoints(endpoints)
+}
+
+// setHotEmpty records whether the planner currently hands a peer no hot link,
+// so probeTick knows a cold burst is what drives its handshake initiations.
+func (n *Nylon) setHotEmpty(peer state.NodeId, empty bool) {
+	if n.hotEmpty == nil {
+		n.hotEmpty = make(map[state.NodeId]bool)
+	}
+	n.hotEmpty[peer] = empty
+}
+
+// coldBootstrapLinks keeps the burst only while its links still exist and are
+// not quarantined: a quarantined link must see no traffic at all.
+func coldBootstrapLinks(neigh *state.Neighbour, burst []state.Endpoint) []state.Endpoint {
+	if len(burst) == 0 {
+		return nil
+	}
+	kept := make([]state.Endpoint, 0, len(burst))
+	for _, link := range burst {
+		nep := link.AsNylonEndpoint()
+		if nep == nil || nep.IsQuarantined() {
+			continue
+		}
+		if !slices.ContainsFunc(neigh.Eps, func(candidate state.Endpoint) bool {
+			return candidate.AsNylonEndpoint().LinkKey() == nep.LinkKey()
+		}) {
+			continue
+		}
+		kept = append(kept, link)
+	}
+	return kept
 }

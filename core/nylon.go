@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -31,7 +32,14 @@ type Nylon struct {
 
 	// state
 	state.ConfigState
-	RouterState        *state.RouterState
+	RouterState *state.RouterState
+	// LinkPlanner drives probing, quarantine and the hot link lists handed to
+	// the WireGuard peers; the maps below cache what the device was last given,
+	// so a tick with no change touches neither the device nor the resolver.
+	LinkPlanner        *state.LinkPlanner
+	wgEndpointKeys     map[state.NodeId][]state.LinkKey
+	coldBootstrap      map[state.NodeId][]state.Endpoint
+	hotEmpty           map[state.NodeId]bool
 	AppliedSystem      AppliedSystemState
 	PingBuf            *ttlcache.Cache[uint64, EpPing]
 	PeerMap            atomic.Pointer[map[state.NyPublicKey]state.NodeId]
@@ -122,6 +130,10 @@ func NewNylon(ccfg state.CentralCfg, ncfg state.LocalCfg, logger *slog.Logger, c
 		ncfg.InterfaceName = "nylon"
 	}
 
+	// The exploration order of the probe schedule is seeded-random per node.
+	plannerSeed := fnv.New64a()
+	_, _ = plannerSeed.Write([]byte(ncfg.Id))
+
 	n := &Nylon{
 		Trace:          &NylonTrace{},
 		RouterTunables: rt,
@@ -138,6 +150,7 @@ func NewNylon(ccfg state.CentralCfg, ncfg state.LocalCfg, logger *slog.Logger, c
 		AuxConfig:        aux,
 		DNSResolver:      dnsResolver,
 		EndpointResolver: state.NewEndpointResolver(dnsResolver),
+		LinkPlanner:      state.NewLinkPlanner(plannerSeed.Sum64(), time.Now),
 	}
 
 	// OS-level reconciliation runs on its own goroutine; dispatch only hands it
@@ -208,10 +221,10 @@ func (n *Nylon) Init() error {
 		return err
 	}
 
-	// endpoint probing
+	// probe schedule and peer endpoint lists
 	n.RepeatTask(func() error {
-		return n.probeLinks(true)
-	}, n.ProbeDelay)
+		return n.probeTick()
+	}, max(n.ProbeDelay/probeTickDivisor, time.Millisecond))
 	n.RepeatTask(func() error {
 		// refresh dynamic endpoints
 		seen := make(map[string]struct{})
@@ -232,13 +245,6 @@ func (n *Nylon) Init() error {
 		}
 		return nil
 	}, n.EndpointResolveDelay)
-	n.RepeatTask(func() error {
-		return n.probeLinks(false)
-	}, n.ProbeRecoveryDelay)
-	n.RepeatTask(func() error {
-		return n.probeNew()
-	}, n.ProbeDiscoveryDelay)
-
 	n.reconcileAdvertisedPrefixes(&n.CentralCfg)
 
 	err = n.initPassiveClient()

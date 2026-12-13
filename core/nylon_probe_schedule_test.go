@@ -1,0 +1,481 @@
+package core
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/encodeous/nylon/polyamide/conn/bindtest"
+	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/nylon/polyamide/tun/tuntest"
+	"github.com/encodeous/nylon/state"
+	"github.com/jellydator/ttlcache/v3"
+)
+
+const (
+	tickSelf = state.NodeId("tick-self")
+	tickPeer = state.NodeId("tick-peer")
+	// tickDeadMargin clears LinkDeadThreshold by more than the fixture setup
+	// takes, so a link is unambiguously silent without sleeping.
+	tickDeadMargin = time.Second
+)
+
+var (
+	tickSelfKey = state.NyPrivateKey{11}
+	tickPeerKey = state.NyPrivateKey{12}
+)
+
+// tickClock is the injected clock of the fixture planner. Tests move it freely
+// so a link goes silent without waiting for wall time.
+type tickClock struct {
+	now time.Time
+}
+
+func (c *tickClock) Now() time.Time { return c.now }
+
+type tickFixture struct {
+	t     *testing.T
+	n     *Nylon
+	neigh *state.Neighbour
+	clock *tickClock
+	wg    *device.Peer
+}
+
+// tickTunables returns the default tunables with the probe timer disabled, so
+// a test observes the probes it sends instead of their timeouts.
+func tickTunables() state.RouterTunables {
+	tun := state.DefaultRouterTunables()
+	tun.ProbeTimeout = 0
+	return tun
+}
+
+func tickNew(t *testing.T, tun state.RouterTunables) *tickFixture {
+	t.Helper()
+	clock := &tickClock{now: time.Now()}
+	binds := bindtest.NewChannelBind2()
+	dev := device.NewDevice(tuntest.NewChannelTUN().TUN(), binds[1], device.NewLogger(device.LogLevelSilent, "tick-test: "))
+	t.Cleanup(dev.Close)
+	if err := dev.Up(); err != nil {
+		t.Fatalf("device up: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	neigh := &state.Neighbour{Id: tickPeer, Routes: make(map[netip.Prefix]state.NeighRoute)}
+	n := &Nylon{
+		RouterTunables: tun,
+		ConfigState: state.ConfigState{
+			CentralCfg: state.CentralCfg{
+				Routers: []state.RouterCfg{
+					{NodeCfg: state.NodeCfg{Id: tickSelf, PubKey: tickSelfKey.Pubkey()}},
+					{NodeCfg: state.NodeCfg{Id: tickPeer, PubKey: tickPeerKey.Pubkey()}},
+				},
+				Graph: []string{"tick-self, tick-peer"},
+			},
+			LocalCfg: state.LocalCfg{Id: tickSelf, Key: tickSelfKey, Port: state.PortSpec{57175}},
+		},
+		RouterState: &state.RouterState{
+			Id:         tickSelf,
+			SelfSeqno:  make(map[netip.Prefix]uint16),
+			Routes:     make(map[netip.Prefix]state.SelRoute),
+			Sources:    make(map[state.Source]state.FD),
+			Advertised: make(map[netip.Prefix]state.Advertisement),
+			Neighbours: []*state.Neighbour{neigh},
+		},
+		EndpointResolver: state.NewEndpointResolver(nil),
+		Device:           dev,
+		DispatchChannel:  make(chan func() error, 8),
+		Log:              logger,
+		PingBuf:          ttlcache.New[uint64, EpPing](ttlcache.WithDisableTouchOnHit[uint64, EpPing]()),
+		LinkPlanner:      state.NewLinkPlanner(1, clock.Now),
+	}
+	n.RouterState.RouterTunables = &n.RouterTunables
+
+	wg, err := dev.NewPeer(device.NoisePublicKey(tickPeerKey.Pubkey()))
+	if err != nil {
+		t.Fatalf("new peer: %v", err)
+	}
+	wg.Start()
+	return &tickFixture{t: t, n: n, neigh: neigh, clock: clock, wg: wg}
+}
+
+// link builds a link that was heard now and carries a fixed smoothed RTT,
+// which fixes its metric.
+func (f *tickFixture) link(address string, rtt time.Duration) *state.NylonEndpoint {
+	ep := state.NewEndpoint(address, false, nil, &f.n.RouterTunables)
+	ep.Renew()
+	for i := 0; i <= f.n.MinimumConfidenceWindow; i++ {
+		ep.UpdatePing(rtt)
+	}
+	return ep
+}
+
+// cold builds a link that was never heard, which makes it a discovery
+// candidate rather than a quarantined one.
+func (f *tickFixture) cold(address string) *state.NylonEndpoint {
+	return state.NewEndpoint(address, false, nil, &f.n.RouterTunables)
+}
+
+func (f *tickFixture) advance(d time.Duration) {
+	f.clock.now = f.clock.now.Add(d)
+}
+
+func (f *tickFixture) tick() {
+	f.t.Helper()
+	if err := f.n.probeTick(); err != nil {
+		f.t.Fatalf("probe tick: %v", err)
+	}
+}
+
+func (f *tickFixture) sync() {
+	f.t.Helper()
+	if err := f.n.syncWireGuardEndpoints(); err != nil {
+		f.t.Fatalf("sync endpoints: %v", err)
+	}
+}
+
+// endpoints renders the device's endpoint list as address/local-port pairs.
+func (f *tickFixture) endpoints() []string {
+	eps := f.wg.GetEndpoints()
+	out := make([]string, 0, len(eps))
+	for _, ep := range eps {
+		out = append(out, fmt.Sprintf("%s/%d", ep.DstIPPort(), ep.LocalPort()))
+	}
+	return out
+}
+
+func tickAddr(address string) string {
+	return fmt.Sprintf("%s/0", address)
+}
+
+// tickQuarantineOnly quarantines one link at a time past the dead threshold
+// without touching the others: the planner only iterates the neighbour it is
+// given, so a throwaway neighbour selects the victim.
+func (f *tickFixture) tickQuarantineOnly(link *state.NylonEndpoint) {
+	f.t.Helper()
+	base := f.clock.now
+	f.clock.now = base.Add(f.n.LinkDeadThreshold + tickDeadMargin)
+	victim := &state.Neighbour{Id: tickPeer, Eps: []state.Endpoint{link}}
+	if !f.n.LinkPlanner.QuarantineSilent(victim, &f.n.RouterTunables, f.clock.now) {
+		f.t.Fatal("the silent link was not quarantined")
+	}
+	f.clock.now = base
+	if !link.RetryAt().After(base) {
+		f.t.Fatalf("retry %s is not in the future of %s", link.RetryAt(), base)
+	}
+}
+
+func TestTickProbesDueHotLinks(t *testing.T) {
+	tun := tickTunables()
+	tun.ProbeHotLinks = 4
+	f := tickNew(t, tun)
+
+	hot := f.link("203.0.113.10:1000", 10*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{hot}
+
+	// The first tick spreads the probe offsets; the next ProbeDelay window
+	// probes the hot link exactly once.
+	f.tick()
+	f.advance(tun.ProbeDelay)
+	before := f.n.PingBuf.Len()
+	f.tick()
+	if got := f.n.PingBuf.Len() - before; got != 1 {
+		t.Fatalf("tick probed %d links, want only the due hot link", got)
+	}
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.10:1000")}) {
+		t.Fatalf("endpoints = %v, want only the hot link", got)
+	}
+}
+
+func TestTickProbesDueRetriesOnly(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	due := f.link("203.0.113.11:1000", 10*time.Millisecond)
+	later := f.link("203.0.113.12:1000", 20*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{due, later}
+
+	// Quarantine the two links three seconds apart, so the first retry is due
+	// strictly before the second one can be.
+	base := f.clock.now
+	quarantine := func(link *state.NylonEndpoint, at time.Time) {
+		t.Helper()
+		f.clock.now = at
+		victim := &state.Neighbour{Id: tickPeer, Eps: []state.Endpoint{link}}
+		if !f.n.LinkPlanner.QuarantineSilent(victim, &f.n.RouterTunables, at) {
+			t.Fatal("the silent link was not quarantined")
+		}
+	}
+	quarantine(due, base.Add(tun.LinkDeadThreshold+tickDeadMargin))
+	quarantine(later, base.Add(tun.LinkDeadThreshold+tickDeadMargin+3*time.Second))
+	if !later.RetryAt().After(due.RetryAt()) {
+		t.Fatalf("retries do not straddle the tick: due %s, later %s", due.RetryAt(), later.RetryAt())
+	}
+
+	f.clock.now = due.RetryAt()
+	before := f.n.PingBuf.Len()
+	f.tick()
+	if got := f.n.PingBuf.Len() - before; got != 1 {
+		t.Fatalf("tick probed %d links, want only the due retry", got)
+	}
+}
+
+func TestTickRotatesColdBurst(t *testing.T) {
+	tun := tickTunables()
+	tun.ProbeHotLinks = 3
+	f := tickNew(t, tun)
+
+	addresses := []string{
+		"203.0.113.20:1000",
+		"203.0.113.21:1000",
+		"203.0.113.22:1000",
+		"203.0.113.23:1000",
+		"203.0.113.24:1000",
+	}
+	f.neigh.Eps = make([]state.Endpoint, 0, len(addresses))
+	for _, address := range addresses {
+		f.neigh.Eps = append(f.neigh.Eps, f.cold(address))
+	}
+
+	before := f.n.PingBuf.Len()
+	f.tick()
+	first := f.endpoints()
+	if got := f.n.PingBuf.Len() - before; got != tun.ProbeHotLinks {
+		t.Fatalf("first burst probed %d cold links, want %d", got, tun.ProbeHotLinks)
+	}
+	if len(first) != tun.ProbeHotLinks {
+		t.Fatalf("first burst lists %d endpoints, want %d", len(first), tun.ProbeHotLinks)
+	}
+
+	// A tick inside the burst window keeps the applied candidates.
+	f.advance(tun.ProbeDelay / 2)
+	before = f.n.PingBuf.Len()
+	f.tick()
+	if got := f.endpoints(); !slices.Equal(got, first) {
+		t.Fatalf("endpoints = %v inside the burst window, want %v kept", got, first)
+	}
+	if got := f.n.PingBuf.Len() - before; got != 0 {
+		t.Fatalf("mid-window tick probed %d links, want none", got)
+	}
+
+	f.advance(tun.ProbeDelay / 2)
+	before = f.n.PingBuf.Len()
+	f.tick()
+	second := f.endpoints()
+	if got := f.n.PingBuf.Len() - before; got != tun.ProbeHotLinks {
+		t.Fatalf("second burst probed %d cold links, want %d", got, tun.ProbeHotLinks)
+	}
+	if len(second) != tun.ProbeHotLinks {
+		t.Fatalf("second burst lists %d endpoints, want %d", len(second), tun.ProbeHotLinks)
+	}
+	if slices.Equal(first, second) {
+		t.Fatalf("cold burst stayed on the same candidates: %v", first)
+	}
+	covered := make(map[string]struct{}, len(first)+len(second))
+	for _, got := range append(slices.Clone(first), second...) {
+		covered[got] = struct{}{}
+	}
+	if len(covered) != len(addresses) {
+		t.Fatalf("two bursts covered %d of %d candidates: %v", len(covered), len(addresses), covered)
+	}
+}
+
+func TestTickQuarantinesSilentLink(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	link := f.link("203.0.113.30:1000", 10*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{link}
+	f.tick()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.30:1000")}) {
+		t.Fatalf("endpoints = %v, want the heard link", got)
+	}
+
+	f.advance(tun.LinkDeadThreshold + tickDeadMargin)
+	before := f.n.PingBuf.Len()
+	f.tick()
+	if got := f.endpoints(); len(got) != 0 {
+		t.Fatalf("endpoints = %v after the link went silent, want none", got)
+	}
+	if got := f.n.PingBuf.Len() - before; got != 0 {
+		t.Fatalf("the quarantined link was probed %d times before its retry", got)
+	}
+
+	f.clock.now = link.RetryAt()
+	before = f.n.PingBuf.Len()
+	f.tick()
+	if got := f.n.PingBuf.Len() - before; got != 1 {
+		t.Fatalf("the retry probed %d links, want one", got)
+	}
+	if got := f.endpoints(); len(got) != 0 {
+		t.Fatalf("endpoints = %v while the only link is quarantined, want none", got)
+	}
+}
+
+func TestTickColdFallbackAndRecovery(t *testing.T) {
+	tun := tickTunables()
+	tun.ProbeHotLinks = 1
+	f := tickNew(t, tun)
+
+	primary := f.link("203.0.113.40:1000", 10*time.Millisecond)
+	cold := f.cold("203.0.113.41:1000")
+	f.neigh.Eps = []state.Endpoint{primary, cold}
+	f.tick()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.40:1000")}) {
+		t.Fatalf("endpoints = %v, want the heard link", got)
+	}
+
+	base := f.clock.now
+	f.advance(tun.LinkDeadThreshold + tickDeadMargin)
+	f.tick()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.41:1000")}) {
+		t.Fatalf("endpoints = %v with the head gone, want the cold burst", got)
+	}
+
+	f.clock.now = base
+	primary.Renew()
+	f.tick()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.40:1000")}) {
+		t.Fatalf("endpoints = %v after the head recovered, want it back", got)
+	}
+}
+
+func TestSyncStickyHead(t *testing.T) {
+	tun := tickTunables()
+	tun.ProbeHotLinks = 2
+	tun.RouteSwitchHold = 300 * time.Millisecond
+	f := tickNew(t, tun)
+
+	head := f.link("203.0.113.50:1000", 10*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{head}
+	f.sync()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.50:1000")}) {
+		t.Fatalf("endpoints = %v, want the head", got)
+	}
+
+	// A challenger inside the deadband never displaces the head.
+	deadband := f.link("203.0.113.51:1000", 9500*time.Microsecond)
+	f.neigh.Eps = append(f.neigh.Eps, deadband)
+	f.sync()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.50:1000"), tickAddr("203.0.113.51:1000")}) {
+		t.Fatalf("endpoints = %v, want the head before the deadband challenger", got)
+	}
+	f.advance(tun.RouteSwitchHold)
+	f.sync()
+	if got := f.endpoints(); got[0] != tickAddr("203.0.113.50:1000") {
+		t.Fatalf("deadband challenger displaced the head: %v", got)
+	}
+
+	// A superior challenger takes over only once its window is sustained.
+	superior := f.link("203.0.113.52:1000", 5*time.Millisecond)
+	f.neigh.Eps = append(f.neigh.Eps, superior)
+	f.sync()
+	if got := f.endpoints(); len(got) != tun.ProbeHotLinks || got[0] != tickAddr("203.0.113.50:1000") {
+		t.Fatalf("endpoints = %v, want the head plus at most %d links", got, tun.ProbeHotLinks)
+	}
+	f.advance(tun.RouteSwitchHold - time.Nanosecond)
+	f.sync()
+	if got := f.endpoints(); got[0] != tickAddr("203.0.113.50:1000") {
+		t.Fatalf("superior challenger displaced the head before the hold: %v", got)
+	}
+	f.advance(time.Nanosecond)
+	f.sync()
+	if got := f.endpoints(); len(got) != tun.ProbeHotLinks || got[0] != tickAddr("203.0.113.52:1000") {
+		t.Fatalf("endpoints = %v, want the superior link to head the list after the hold", got)
+	}
+}
+
+func TestSyncLeavesUnchangedEndpoints(t *testing.T) {
+	tun := tickTunables()
+	tun.ProbeHotLinks = 2
+	f := tickNew(t, tun)
+
+	fast := f.link("203.0.113.60:1000", 10*time.Millisecond)
+	slow := f.link("203.0.113.61:1000", 20*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{fast, slow}
+	f.sync()
+	first := f.endpoints()
+	keys := slices.Clone(f.n.wgEndpointKeys[tickPeer])
+
+	f.sync()
+	f.sync()
+	if got := f.endpoints(); !slices.Equal(got, first) {
+		t.Fatalf("endpoints = %v after an unchanged sync, want %v", got, first)
+	}
+	if got := f.n.wgEndpointKeys[tickPeer]; !slices.Equal(got, keys) {
+		t.Fatalf("applied keys = %v after an unchanged sync, want %v", got, keys)
+	}
+}
+
+func TestSendEndpointProbesSkipsQuarantined(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	quarantined := f.link("203.0.113.70:1000", 10*time.Millisecond)
+	live := f.link("203.0.113.71:1000", 20*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{quarantined, live}
+	f.tickQuarantineOnly(quarantined)
+
+	probes, err := f.n.sendEndpointProbes(tickPeer, 0)
+	if err != nil {
+		t.Fatalf("send endpoint probes: %v", err)
+	}
+	if got := len(probes); got != 1 {
+		t.Fatalf("probed %d links, want the one that is not quarantined", got)
+	}
+
+	f.clock.now = quarantined.RetryAt()
+	probes, err = f.n.sendEndpointProbes(tickPeer, 0)
+	if err != nil {
+		t.Fatalf("send endpoint probes: %v", err)
+	}
+	if got := len(probes); got != 2 {
+		t.Fatalf("probed %d links, want both once the retry is due", got)
+	}
+}
+
+// TestSyncRecoversHeadFromColdFallback pins the schedule's state machine: a
+// dead head leaves the endpoint list, a cold link stands in for it, and the
+// recovered head must be applied again rather than suppressed as unchanged.
+func TestSyncRecoversHeadFromColdFallback(t *testing.T) {
+	tun := tickTunables()
+	tun.ProbeHotLinks = 1
+	f := tickNew(t, tun)
+
+	head := f.link("203.0.113.80:1000", 10*time.Millisecond)
+	cold := f.cold("203.0.113.81:1000")
+	f.neigh.Eps = []state.Endpoint{head, cold}
+	f.sync()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.80:1000")}) {
+		t.Fatalf("endpoints = %v, want the head", got)
+	}
+
+	// The head dies; the hot set is emptied and applied before any burst.
+	base := f.clock.now
+	f.clock.now = base.Add(tun.LinkDeadThreshold + tickDeadMargin)
+	victim := &state.Neighbour{Id: tickPeer, Eps: []state.Endpoint{head}}
+	if !f.n.LinkPlanner.QuarantineSilent(victim, &f.n.RouterTunables, f.clock.now) {
+		t.Fatal("the silent head was not quarantined")
+	}
+	f.sync()
+	if got := f.endpoints(); len(got) != 0 {
+		t.Fatalf("endpoints = %v with the head gone and no burst, want none", got)
+	}
+
+	// A cold burst takes its place while the hot set stays empty.
+	f.n.setColdBootstrap(tickPeer, []state.Endpoint{cold})
+	f.sync()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.81:1000")}) {
+		t.Fatalf("endpoints = %v with the head dead, want the cold burst", got)
+	}
+
+	// The head returns and must replace the burst.
+	f.clock.now = base
+	head.Renew()
+	f.sync()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.80:1000")}) {
+		t.Fatalf("endpoints = %v after the head recovered, want it back", got)
+	}
+}
