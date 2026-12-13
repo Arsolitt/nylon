@@ -19,9 +19,11 @@ import (
 const (
 	tickSelf = state.NodeId("tick-self")
 	tickPeer = state.NodeId("tick-peer")
-	// tickDeadMargin clears LinkDeadThreshold by more than the fixture setup
-	// takes, so a link is unambiguously silent without sleeping.
-	tickDeadMargin = time.Second
+	// tickDeadMargin clears LinkDeadThreshold by a wide margin: a link created
+	// up to 30 s after the fixture clock was taken is still unambiguously
+	// silent after LinkDeadThreshold + tickDeadMargin, so a stalled runner
+	// cannot flip a timing-sensitive test.
+	tickDeadMargin = 30 * time.Second
 )
 
 var (
@@ -397,15 +399,68 @@ func TestSyncLeavesUnchangedEndpoints(t *testing.T) {
 	f.neigh.Eps = []state.Endpoint{fast, slow}
 	f.sync()
 	first := f.endpoints()
-	keys := slices.Clone(f.n.wgEndpointKeys[tickPeer])
+	keys := slices.Clone(f.n.peerEndpoints[tickPeer].keys)
 
 	f.sync()
 	f.sync()
 	if got := f.endpoints(); !slices.Equal(got, first) {
 		t.Fatalf("endpoints = %v after an unchanged sync, want %v", got, first)
 	}
-	if got := f.n.wgEndpointKeys[tickPeer]; !slices.Equal(got, keys) {
+	if got := f.n.peerEndpoints[tickPeer].keys; !slices.Equal(got, keys) {
 		t.Fatalf("applied keys = %v after an unchanged sync, want %v", got, keys)
+	}
+}
+
+// TestSyncAppliesHotSetToRecreatedPeer pins the pubkey-rotation path: a fresh
+// device peer for the same node starts empty, and the planner's applied set
+// must not keep the hot link from reaching it.
+func TestSyncAppliesHotSetToRecreatedPeer(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	hot := f.link("203.0.113.100:1000", 10*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{hot}
+	f.sync()
+	want := []string{tickAddr("203.0.113.100:1000")}
+	if got := f.endpoints(); !slices.Equal(got, want) {
+		t.Fatalf("endpoints = %v, want the hot link", got)
+	}
+
+	// Recreate the peer for the same public key, as a device rebuild does.
+	f.n.Device.RemovePeer(device.NoisePublicKey(tickPeerKey.Pubkey()))
+	wg, err := f.n.Device.NewPeer(device.NoisePublicKey(tickPeerKey.Pubkey()))
+	if err != nil {
+		t.Fatalf("recreate peer: %v", err)
+	}
+	wg.Start()
+	f.wg = wg
+
+	f.sync()
+	if got := f.endpoints(); !slices.Equal(got, want) {
+		t.Fatalf("endpoints = %v after the peer was recreated, want the hot link again", got)
+	}
+}
+
+// TestReconcileForgetsRemovedNeighbour proves a reload that drops a neighbour
+// also drops its cached endpoint list.
+func TestReconcileForgetsRemovedNeighbour(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	f.neigh.Eps = []state.Endpoint{f.link("203.0.113.110:1000", 10*time.Millisecond)}
+	f.sync()
+	if f.n.peerEndpoints[tickPeer] == nil {
+		t.Fatal("the synced neighbour has no endpoint cache entry")
+	}
+
+	next := &state.CentralCfg{
+		Routers: []state.RouterCfg{{NodeCfg: state.NodeCfg{Id: tickSelf, PubKey: tickSelfKey.Pubkey()}}},
+	}
+	if err := f.n.reconcileRouterState(next); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if entry := f.n.peerEndpoints[tickPeer]; entry != nil {
+		t.Fatalf("removed neighbour kept its endpoint cache entry: %+v", entry)
 	}
 }
 

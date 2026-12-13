@@ -299,6 +299,10 @@ func (n *Nylon) SyncWireGuard() error {
 		}
 		if n.IsClient(peer) {
 			wgPeer.SetPreferRoaming(true)
+		} else {
+			// Router lists belong to the controller: a quarantined neighbour's
+			// list can be left empty, and inbound roaming must not refill it.
+			wgPeer.PinEndpoints()
 		}
 	}
 
@@ -346,13 +350,21 @@ func (n *Nylon) syncWireGuardEndpoints() error {
 // the device already has, so an unchanged tick does not touch it.
 func (n *Nylon) syncPeerEndpoints(peer state.NodeId, now time.Time) {
 	wgPeer := n.Device.LookupPeer(device.NoisePublicKey(n.GetRouter(peer).PubKey))
+	neigh := n.RouterState.GetNeighbour(peer)
 	if wgPeer == nil {
+		n.forgetPeerEndpoints(peer, neigh)
 		return
 	}
-	neigh := n.RouterState.GetNeighbour(peer)
+	if cached := n.peerEndpoints[peer]; cached != nil && cached.peer != nil && cached.peer != wgPeer {
+		// The device peer was recreated: its list is empty, and the planner
+		// still believes the old one is applied. Forget both so the hot set is
+		// handed to the new identity.
+		n.forgetPeerEndpoints(peer, neigh)
+	}
+	entry, _ := n.endpointEntry(peer, wgPeer)
 	if neigh == nil {
-		delete(n.coldBootstrap, peer)
-		n.setHotEmpty(peer, true)
+		entry.cold = nil
+		entry.hotEmpty = true
 		n.applyPeerEndpoints(peer, wgPeer, nil)
 		return
 	}
@@ -362,17 +374,46 @@ func (n *Nylon) syncPeerEndpoints(peer state.NodeId, now time.Time) {
 	// recovers after every hot link died still gets applied.
 	applied := n.LinkPlanner.ApplyHotLinks(neigh, &n.RouterTunables, now, func(links []state.Endpoint) {
 		if len(links) > 0 {
-			delete(n.coldBootstrap, peer)
-			n.setHotEmpty(peer, false)
+			entry.cold = nil
+			entry.hotEmpty = false
 			n.applyPeerEndpoints(peer, wgPeer, links)
 			return
 		}
-		n.setHotEmpty(peer, true)
-		n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, n.coldBootstrap[peer]))
+		entry.hotEmpty = true
+		n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, entry.cold))
 	})
-	if !applied && n.hotEmpty[peer] {
-		n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, n.coldBootstrap[peer]))
+	if !applied && entry.hotEmpty {
+		n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, entry.cold))
 	}
+}
+
+// forgetPeerEndpoints drops the cached list of a peer whose device peer is
+// gone or replaced, and lets the planner apply the hot set again. It tolerates
+// fixtures that build a Nylon literal without a map or a planner.
+func (n *Nylon) forgetPeerEndpoints(peer state.NodeId, neigh *state.Neighbour) {
+	if n.peerEndpoints != nil {
+		delete(n.peerEndpoints, peer)
+	}
+	if neigh != nil && n.LinkPlanner != nil {
+		n.LinkPlanner.ForgetApplied(neigh)
+	}
+}
+
+// endpointEntry returns the cache entry of a peer, creating it and recording
+// the device peer it belongs to. created reports a fresh entry, whose list has
+// never been handed to the device peer.
+func (n *Nylon) endpointEntry(peer state.NodeId, wgPeer *device.Peer) (entry *peerEndpointList, created bool) {
+	if n.peerEndpoints == nil {
+		n.peerEndpoints = make(map[state.NodeId]*peerEndpointList)
+	}
+	entry = n.peerEndpoints[peer]
+	if entry == nil {
+		entry = &peerEndpointList{}
+		n.peerEndpoints[peer] = entry
+		created = true
+	}
+	entry.peer = wgPeer
+	return entry, created
 }
 
 // applyPeerEndpoints resolves links and calls SetEndpoints only when the list
@@ -389,25 +430,12 @@ func (n *Nylon) applyPeerEndpoints(peer state.NodeId, wgPeer *device.Peer, links
 		keys = append(keys, link.AsNylonEndpoint().LinkKey())
 		endpoints = append(endpoints, nep)
 	}
-	if len(endpoints) == len(links) {
-		if prev, ok := n.wgEndpointKeys[peer]; ok && slices.Equal(prev, keys) {
-			return
-		}
+	entry, created := n.endpointEntry(peer, wgPeer)
+	if !created && len(endpoints) == len(links) && slices.Equal(entry.keys, keys) {
+		return
 	}
-	if n.wgEndpointKeys == nil {
-		n.wgEndpointKeys = make(map[state.NodeId][]state.LinkKey)
-	}
-	n.wgEndpointKeys[peer] = keys
+	entry.keys = keys
 	wgPeer.SetEndpoints(endpoints)
-}
-
-// setHotEmpty records whether the planner currently hands a peer no hot link,
-// so probeTick knows a cold burst is what drives its handshake initiations.
-func (n *Nylon) setHotEmpty(peer state.NodeId, empty bool) {
-	if n.hotEmpty == nil {
-		n.hotEmpty = make(map[state.NodeId]bool)
-	}
-	n.hotEmpty[peer] = empty
 }
 
 // coldBootstrapLinks keeps the burst only while its links still exist and are

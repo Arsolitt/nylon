@@ -88,6 +88,8 @@ All metric names start with `nylon_`.
 | `nylon_endpoint_active` | Gauge | `peer`, `endpoint`, `local_port` | `1` when the endpoint is active, otherwise `0`. |
 | `nylon_endpoint_metric` | Gauge | `peer`, `endpoint`, `local_port` | Current Babel endpoint metric: quantised RTT in microseconds multiplied by the packet-loss factor. |
 | `nylon_endpoint_rtt_seconds` | Gauge | `peer`, `endpoint`, `local_port` | Filtered endpoint round-trip time in seconds. |
+| `nylon_endpoint_probe_success` | Gauge | `peer`, `endpoint`, `local_port` | EWMA success ratio of endpoint liveness probes. |
+| `nylon_endpoint_probe_timeouts_total` | Counter | `peer`, `endpoint`, `local_port` | Total timed-out endpoint liveness probes. |
 | `nylon_route_metric` | Gauge | `prefix`, `router`, `next_hop` | Metric of a selected Babel route. |
 | `nylon_route_switch_total` | Counter | `prefix` | Committed next-hop changes for a selected Babel route. |
 | `nylon_route_switch_delta_bucket` | Counter | `prefix`, `le` | Committed route switches by metric delta (old-new, microseconds), cumulative buckets. Switches from an infinite (lost) old metric are excluded. |

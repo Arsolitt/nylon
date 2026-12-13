@@ -46,11 +46,6 @@ func (n *Nylon) sendEndpointProbes(peer state.NodeId, timeout time.Duration) ([]
 	return probes, nil
 }
 
-func (n *Nylon) Probe(node state.NodeId, ep *state.NylonEndpoint) error {
-	_, err := n.sendEndpointProbe(node, ep, 0)
-	return err
-}
-
 // probeBufTTL keeps the leak-safety TTL of a probe token ahead of the
 // probe timer: the AfterFunc deletes the token at exactly `timeout`, so the
 // cache TTL only needs to outlive it. Fire-and-forget probes (timeout 0)
@@ -343,7 +338,7 @@ func (n *Nylon) probeTick() error {
 	}
 	for _, neigh := range n.RouterState.Neighbours {
 		due := n.LinkPlanner.DueProbes(neigh, &n.RouterTunables, now)
-		if n.hotEmpty[neigh.Id] {
+		if n.peerHotEmpty(neigh.Id) {
 			// Only a fresh burst replaces the stored one: between burst windows
 			// the candidates already applied stay the target of the handshakes.
 			burst := make([]state.Endpoint, 0, len(due))
@@ -369,22 +364,37 @@ func (n *Nylon) probeTick() error {
 // and reports whether the burst changed. An empty burst leaves the peer's
 // endpoint list empty: a quarantined link gets no traffic at all.
 func (n *Nylon) setColdBootstrap(peer state.NodeId, burst []state.Endpoint) bool {
-	prev := n.coldBootstrap[peer]
+	entry := n.peerEndpoints[peer]
+	var prev []state.Endpoint
+	if entry != nil {
+		prev = entry.cold
+	}
 	if len(burst) == 0 {
-		if prev == nil {
+		if len(prev) == 0 {
 			return false
 		}
-		delete(n.coldBootstrap, peer)
+		entry.cold = nil
 		return true
 	}
 	if sameLinkSet(prev, burst) {
 		return false
 	}
-	if n.coldBootstrap == nil {
-		n.coldBootstrap = make(map[state.NodeId][]state.Endpoint)
+	if entry == nil {
+		if n.peerEndpoints == nil {
+			n.peerEndpoints = make(map[state.NodeId]*peerEndpointList)
+		}
+		entry = &peerEndpointList{}
+		n.peerEndpoints[peer] = entry
 	}
-	n.coldBootstrap[peer] = burst
+	entry.cold = burst
 	return true
+}
+
+// peerHotEmpty reports whether the list last applied to a peer is a cold burst
+// rather than the hot set, which makes probeTick its source of candidates.
+func (n *Nylon) peerHotEmpty(peer state.NodeId) bool {
+	entry := n.peerEndpoints[peer]
+	return entry != nil && entry.hotEmpty
 }
 
 // sameLinkSet reports whether two link lists hold the same links in any order.

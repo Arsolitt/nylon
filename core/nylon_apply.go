@@ -97,6 +97,7 @@ func (n *Nylon) reconcileRouterState(next *state.CentralCfg) error {
 		if !ok {
 			// remove old neighbours
 			delete(n.router.IO, neigh.Id)
+			n.forgetPeerEndpoints(neigh.Id, neigh)
 			continue
 		}
 		// configure existing neighbours

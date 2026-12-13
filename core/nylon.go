@@ -34,12 +34,11 @@ type Nylon struct {
 	state.ConfigState
 	RouterState *state.RouterState
 	// LinkPlanner drives probing, quarantine and the hot link lists handed to
-	// the WireGuard peers; the maps below cache what the device was last given,
-	// so a tick with no change touches neither the device nor the resolver.
+	// the WireGuard peers; peerEndpoints caches what the device was last given
+	// per neighbour, so a tick with no change touches neither the device nor
+	// the resolver.
 	LinkPlanner        *state.LinkPlanner
-	wgEndpointKeys     map[state.NodeId][]state.LinkKey
-	coldBootstrap      map[state.NodeId][]state.Endpoint
-	hotEmpty           map[state.NodeId]bool
+	peerEndpoints      map[state.NodeId]*peerEndpointList
 	AppliedSystem      AppliedSystemState
 	PingBuf            *ttlcache.Cache[uint64, EpPing]
 	PeerMap            atomic.Pointer[map[state.NyPublicKey]state.NodeId]
@@ -99,6 +98,16 @@ type Nylon struct {
 	cleanupOnce sync.Once
 	// readyLast tracks the previous readiness state for transition logging.
 	readyLast atomic.Bool
+}
+
+// peerEndpointList is the endpoint state last applied to one neighbour's
+// device peer. peer identifies the device peer the keys were applied to, so a
+// recreated peer (pubkey rotation) is noticed and given the list again.
+type peerEndpointList struct {
+	peer     *device.Peer
+	keys     []state.LinkKey
+	cold     []state.Endpoint
+	hotEmpty bool
 }
 
 type AppliedSystemState struct {

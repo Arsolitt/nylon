@@ -32,6 +32,7 @@ type Peer struct {
 		val            []conn.Endpoint
 		clearSrcOnTx   bool // signal to val.ClearSrc() prior to next packet transmission
 		disableRoaming bool
+		pinned         bool // the list belongs to the controller; roaming never writes it
 		lastInitIndex  int
 		preferRoaming  bool // the endpoint from roaming will be set as the first index
 	}
@@ -177,6 +178,7 @@ func (peer *Peer) SendBuffers(buffers [][]byte, eps []conn.Endpoint) error {
 	prevEp := epAt(0)
 
 	var anyError error
+	var sentPackets, sentBytes uint64
 	for i := 0; i <= len(buffers); i++ {
 		if i == len(buffers) || epAt(i) != prevEp {
 			// send batch from prevIdx to i-1
@@ -192,9 +194,14 @@ func (peer *Peer) SendBuffers(buffers [][]byte, eps []conn.Endpoint) error {
 				}
 			}
 			if prevEp != nil {
-				err := peer.device.net.bind.Send(buffers[prevIdx:i], prevEp)
+				batch := buffers[prevIdx:i]
+				err := peer.device.net.bind.Send(batch, prevEp)
 				if err != nil {
 					anyError = err
+				}
+				sentPackets += uint64(len(batch))
+				for _, b := range batch {
+					sentBytes += uint64(len(b))
 				}
 			}
 			prevIdx = i
@@ -204,13 +211,9 @@ func (peer *Peer) SendBuffers(buffers [][]byte, eps []conn.Endpoint) error {
 		}
 	}
 
-	var totalLen uint64
-	for _, b := range buffers {
-		totalLen += uint64(len(b))
-	}
-	perf.SentPacketPerSecond.Add(float64(len(buffers)))
-	perf.SentBytesPerSecond.Add(float64(totalLen))
-	peer.txBytes.Add(totalLen)
+	perf.SentPacketPerSecond.Add(float64(sentPackets))
+	perf.SentBytesPerSecond.Add(float64(sentBytes))
+	peer.txBytes.Add(sentBytes)
 	return anyError
 }
 
@@ -362,7 +365,7 @@ func (peer *Peer) Stop() {
 func (peer *Peer) SetEndpointFromPacket(endpoint conn.Endpoint) {
 	peer.endpoints.Lock()
 	defer peer.endpoints.Unlock()
-	if peer.endpoints.disableRoaming {
+	if peer.endpoints.disableRoaming || peer.endpoints.pinned {
 		return
 	}
 	peer.endpoints.clearSrcOnTx = false
@@ -405,6 +408,16 @@ func (peer *Peer) SetPreferRoaming(val bool) {
 	peer.endpoints.Lock()
 	defer peer.endpoints.Unlock()
 	peer.endpoints.preferRoaming = val
+}
+
+// PinEndpoints hands the endpoint list to the controller: an endpoint learned
+// from a received packet no longer joins or replaces the list, so the list can
+// be left empty to stop every default-addressed send to the peer. The setting
+// survives a UAPI reconfiguration, which only touches roaming.
+func (peer *Peer) PinEndpoints() {
+	peer.endpoints.Lock()
+	defer peer.endpoints.Unlock()
+	peer.endpoints.pinned = true
 }
 
 func (peer *Peer) GetPreferRoaming() bool {

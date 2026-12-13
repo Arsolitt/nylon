@@ -201,6 +201,15 @@ func (p *LinkPlanner) ApplyHotLinks(neigh *Neighbour, t *RouterTunables, now tim
 	return true
 }
 
+// ForgetApplied makes the next ApplyHotLinks call apply the hot set again even
+// when it is identical to the last one. Callers use it when the device peer the
+// list was applied to is replaced; head stickiness is untouched.
+func (p *LinkPlanner) ForgetApplied(neigh *Neighbour) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	neigh.Plan.hasApplied = false
+}
+
 type evalLink struct {
 	ep          Endpoint
 	key         LinkKey

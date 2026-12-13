@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/encodeous/nylon/perf"
 	"github.com/encodeous/nylon/polyamide/conn"
 	"github.com/encodeous/nylon/polyamide/tun/tuntest"
 )
@@ -260,9 +262,7 @@ func TestMPStagedExplicitEndpointAfterQuarantine(t *testing.T) {
 	peer := peers[0]
 	// A quarantined link list is owned by the controller: nothing learned from
 	// the wire may repopulate it.
-	peer.endpoints.Lock()
-	peer.endpoints.disableRoaming = true
-	peer.endpoints.Unlock()
+	peer.PinEndpoints()
 	peer.SetEndpoints(nil)
 
 	ep, err := pair[0].dev.Bind().ParseEndpoint(fmt.Sprintf("127.0.0.1:%d", pair[1].dev.net.port))
@@ -292,6 +292,222 @@ func TestMPStagedExplicitEndpointAfterQuarantine(t *testing.T) {
 
 	if got := len(peers[0].GetEndpoints()); got != 0 {
 		t.Fatalf("first device repopulated its endpoint list with %d entries", got)
+	}
+}
+
+// TestMPPinnedEndpointsIgnoreWire pins the controller-owned list of one device
+// and drives a handshake and data through it from the other. Without the pin,
+// SetEndpointFromPacket would append the source of the authenticated packets
+// to the empty list.
+func TestMPPinnedEndpointsIgnoreWire(t *testing.T) {
+	goroutineLeakCheck(t)
+
+	pair := genTestPair(t, true)
+	peer := pair[0].dev.GetPeers()[0]
+	peer.PinEndpoints()
+	peer.SetEndpoints(nil)
+
+	pair.Send(t, Ping, nil)
+
+	if got := peer.GetEndpoints(); len(got) != 0 {
+		t.Fatalf("the pinned peer learned %d endpoints from the wire: %v", len(got), got)
+	}
+}
+
+// TestMPSendBuffersCountsOnlySent checks that a batch the device refuses to
+// send costs nothing, while an explicitly addressed batch is accounted.
+func TestMPSendBuffersCountsOnlySent(t *testing.T) {
+	goroutineLeakCheck(t)
+
+	received, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { received.Close() })
+
+	cfg, _ := genConfigs(t)
+	dev := NewDevice(tuntest.NewChannelTUN().TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, "mpcount: "))
+	t.Cleanup(dev.Close)
+	if err := dev.IpcSet(cfg[0]); err != nil {
+		t.Fatalf("configure device: %v", err)
+	}
+	if err := dev.Up(); err != nil {
+		t.Fatalf("bring up device: %v", err)
+	}
+
+	peer := dev.GetPeers()[0]
+	peer.SetEndpoints(nil)
+
+	counter := func(m interface{ String() string }, name string) float64 {
+		v, err := strconv.ParseFloat(m.String(), 64)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		return v
+	}
+	sentPackets := func() float64 { return counter(perf.SentPacketPerSecond, "sent packets") }
+	sentBytes := func() float64 { return counter(perf.SentBytesPerSecond, "sent bytes") }
+
+	packetsBefore, bytesBefore := sentPackets(), sentBytes()
+	if err := peer.SendBuffers([][]byte{[]byte("dropped")}, nil); err == nil {
+		t.Fatal("SendBuffers without an endpoint unexpectedly succeeded")
+	}
+	if got := sentPackets() - packetsBefore; got != 0 {
+		t.Fatalf("a dropped send counted %v packets", got)
+	}
+	if got := sentBytes() - bytesBefore; got != 0 {
+		t.Fatalf("a dropped send counted %v bytes", got)
+	}
+	if got := peer.txBytes.Load(); got != 0 {
+		t.Fatalf("a dropped send counted %d peer bytes", got)
+	}
+
+	ep, err := dev.Bind().ParseEndpoint(received.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("endpoint for the receiver: %v", err)
+	}
+	payload := []byte("delivered")
+	packetsBefore, bytesBefore = sentPackets(), sentBytes()
+	if err := peer.SendBuffers([][]byte{payload}, []conn.Endpoint{ep}); err != nil {
+		t.Fatalf("SendBuffers through the explicit endpoint: %v", err)
+	}
+	if got := sentPackets() - packetsBefore; got != 1 {
+		t.Fatalf("the sent batch counted %v packets, want 1", got)
+	}
+	if got := sentBytes() - bytesBefore; got != float64(len(payload)) {
+		t.Fatalf("the sent batch counted %v bytes, want %d", got, len(payload))
+	}
+	if got := peer.txBytes.Load(); got != uint64(len(payload)) {
+		t.Fatalf("the sent batch counted %d peer bytes, want %d", got, len(payload))
+	}
+}
+
+// mpStage builds a staged container carrying msg with an explicitly addressed
+// element, and records the endpoint as the staged drain would.
+func mpStage(t *testing.T, dev *Device, peer *Peer, msg []byte, ep conn.Endpoint) {
+	t.Helper()
+	elem := dev.NewOutboundElement()
+	elem.packet = elem.buffer[MessageTransportHeaderSize:]
+	copy(elem.packet, msg)
+	elem.packet = elem.packet[:len(msg)]
+	elem.endpoint = ep
+	container := dev.GetOutboundElementsContainer()
+	container.elems = append(container.elems, elem)
+	peer.recordStagedEndpoint(container)
+	peer.queue.staged <- container
+}
+
+// TestMPStagedEndpointSurvivesRateLimit proves a staged endpoint taken for an
+// initiation that the rate-limit guard cancels is put back for the next try.
+func TestMPStagedEndpointSurvivesRateLimit(t *testing.T) {
+	goroutineLeakCheck(t)
+
+	received, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { received.Close() })
+
+	cfg, _ := genConfigs(t)
+	dev := NewDevice(tuntest.NewChannelTUN().TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, "mprate: "))
+	t.Cleanup(dev.Close)
+	if err := dev.IpcSet(cfg[0]); err != nil {
+		t.Fatalf("configure device: %v", err)
+	}
+	if err := dev.Up(); err != nil {
+		t.Fatalf("bring up device: %v", err)
+	}
+
+	// Replace the configured peer with an unstarted one for the same key: its
+	// staged pump would otherwise drain concurrently with this test's
+	// synchronous drains and use a stale handshake timestamp.
+	configured := dev.GetPeers()[0]
+	publicKey := configured.GetPublicKey()
+	dev.RemovePeer(publicKey)
+	peer, err := dev.NewPeer(publicKey)
+	if err != nil {
+		t.Fatalf("new peer: %v", err)
+	}
+	peer.SetEndpoints(nil)
+	ep, err := dev.Bind().ParseEndpoint(received.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("endpoint for the receiver: %v", err)
+	}
+	mpStage(t, dev, peer, []byte("staged"), ep)
+
+	peer.handshake.mutex.Lock()
+	peer.handshake.lastSentHandshake = time.Now()
+	peer.handshake.mutex.Unlock()
+
+	peer.SendStagedPackets()
+
+	staged := func() conn.Endpoint {
+		peer.stagedEndpoint.Lock()
+		defer peer.stagedEndpoint.Unlock()
+		return peer.stagedEndpoint.val
+	}
+	if staged() == nil {
+		t.Fatal("the rate-limited attempt consumed the staged endpoint")
+	}
+	if err := received.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	if _, _, err := received.ReadFromUDP(make([]byte, 2048)); err == nil {
+		t.Fatal("the rate-limited attempt still sent an initiation")
+	}
+
+	// Once the guard expires, the same endpoint starts the handshake.
+	peer.handshake.mutex.Lock()
+	peer.handshake.lastSentHandshake = time.Now().Add(-2 * RekeyTimeout)
+	peer.handshake.mutex.Unlock()
+	peer.SendStagedPackets()
+
+	if err := received.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	if _, _, err := received.ReadFromUDP(make([]byte, 2048)); err != nil {
+		t.Fatalf("the retried initiation did not leave: %v", err)
+	}
+	if staged() != nil {
+		t.Fatal("the sent initiation did not consume the staged endpoint")
+	}
+}
+
+// TestMPStagedEndpointDroppedWithSession proves a drain under a live session
+// drops a recorded endpoint so it cannot start a later handshake.
+func TestMPStagedEndpointDroppedWithSession(t *testing.T) {
+	goroutineLeakCheck(t)
+
+	pair := genTestPair(t, true)
+	pair.Send(t, Ping, nil)
+
+	peer := pair[0].dev.GetPeers()[0]
+	ep, err := pair[0].dev.Bind().ParseEndpoint(fmt.Sprintf("127.0.0.1:%d", pair[1].dev.net.port))
+	if err != nil {
+		t.Fatalf("endpoint for the second device: %v", err)
+	}
+	peer.stagedEndpoint.Lock()
+	peer.stagedEndpoint.val = ep
+	peer.stagedEndpoint.Unlock()
+
+	msg := tuntest.Ping(pair[1].ip, pair[0].ip)
+	mpStage(t, pair[0].dev, peer, msg, nil)
+	peer.SendStagedPackets()
+
+	select {
+	case got := <-pair[1].tun.Inbound:
+		if !bytes.Equal(got, msg) {
+			t.Fatal("the second device got a different packet")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the staged packet never drained through the live session")
+	}
+
+	peer.stagedEndpoint.Lock()
+	left := peer.stagedEndpoint.val
+	peer.stagedEndpoint.Unlock()
+	if left != nil {
+		t.Fatal("a live-session drain kept the staged endpoint for a later handshake")
 	}
 }
 

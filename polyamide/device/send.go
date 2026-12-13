@@ -133,12 +133,26 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	return peer.sendHandshakeInitiation(isRetry, nil)
 }
 
-// sendHandshakeInitiation sends an initiation to the peer's endpoints. When the
-// endpoint list is empty, the initiation may still leave through explicitEp: a
-// data packet staged for a known address is a valid way back in after a full
-// quarantine. The list stays untouched either way, so a timer retry never
-// reuses that endpoint.
+// sendHandshakeInitiation sends an initiation to the peer's endpoints. An
+// explicit endpoint is used only while the list is empty: a data packet staged
+// for a known address is a valid way back in after a full quarantine. It is
+// consumed exactly once and only when an initiation to it is actually sent, so
+// a rate-limited attempt does not lose it and a timer retry never reuses it.
+// lastSentHandshake is stamped only when an initiation is sent.
 func (peer *Peer) sendHandshakeInitiation(isRetry bool, explicitEp conn.Endpoint) error {
+	tookStaged := false
+	peer.endpoints.Lock()
+	empty := len(peer.endpoints.val) == 0
+	peer.endpoints.Unlock()
+	if empty && explicitEp == nil {
+		explicitEp = peer.takeStagedEndpoint()
+		tookStaged = explicitEp != nil
+	}
+	if empty && explicitEp == nil {
+		peer.device.Log.Verbosef("%v - Cannot send handshake initiation, no endpoints available", peer)
+		return nil
+	}
+
 	if !isRetry {
 		peer.timers.handshakeAttempts.Store(0)
 	}
@@ -146,6 +160,9 @@ func (peer *Peer) sendHandshakeInitiation(isRetry bool, explicitEp conn.Endpoint
 	peer.handshake.mutex.RLock()
 	if time.Since(peer.handshake.lastSentHandshake) < RekeyTimeout {
 		peer.handshake.mutex.RUnlock()
+		if tookStaged {
+			peer.restoreStagedEndpoint(explicitEp)
+		}
 		return nil
 	}
 	peer.handshake.mutex.RUnlock()
@@ -153,6 +170,9 @@ func (peer *Peer) sendHandshakeInitiation(isRetry bool, explicitEp conn.Endpoint
 	peer.handshake.mutex.Lock()
 	if time.Since(peer.handshake.lastSentHandshake) < RekeyTimeout {
 		peer.handshake.mutex.Unlock()
+		if tookStaged {
+			peer.restoreStagedEndpoint(explicitEp)
+		}
 		return nil
 	}
 	peer.handshake.lastSentHandshake = time.Now()
@@ -202,11 +222,6 @@ func (peer *Peer) sendHandshakeInitiation(isRetry bool, explicitEp conn.Endpoint
 	peer.endpoints.Lock()
 	var selEp conn.Endpoint
 	if len(peer.endpoints.val) == 0 {
-		if explicitEp == nil {
-			peer.device.Log.Verbosef("%v - Cannot send handshake initiation, no endpoints available", peer)
-			peer.endpoints.Unlock()
-			return nil
-		}
 		selEp = explicitEp
 	} else {
 		peer.endpoints.lastInitIndex = (peer.endpoints.lastInitIndex + 1) % len(peer.endpoints.val)
@@ -469,6 +484,16 @@ func (peer *Peer) takeStagedEndpoint() conn.Endpoint {
 	return ep
 }
 
+// restoreStagedEndpoint puts back an endpoint taken for an attempt that never
+// left. A newer endpoint recorded meanwhile wins over the restored one.
+func (peer *Peer) restoreStagedEndpoint(ep conn.Endpoint) {
+	peer.stagedEndpoint.Lock()
+	if peer.stagedEndpoint.val == nil {
+		peer.stagedEndpoint.val = ep
+	}
+	peer.stagedEndpoint.Unlock()
+}
+
 // SendStagedPackets drains the peer's staged packets, blocking until they are
 // handed off. Callers on the datapath notify RoutineStagedPump instead.
 func (peer *Peer) SendStagedPackets() {
@@ -519,16 +544,17 @@ top:
 		return
 	}
 
-	// The endpoint of an explicitly addressed staged packet is single-shot: it
-	// may only start the handshake this drain needs. A timer retry or a later
-	// nil-endpoint send must never reuse it.
-	explicitEp := peer.takeStagedEndpoint()
-
 	keypair := peer.keypairs.Current()
 	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || time.Since(keypair.created) >= RejectAfterTime {
-		peer.sendHandshakeInitiation(false, explicitEp)
+		// The initiation consults the staged endpoint itself: it may only be
+		// consumed by this drain if the handshake is actually sent.
+		peer.sendHandshakeInitiation(false, nil)
 		return
 	}
+
+	// A session is live, so a recorded endpoint is stale: it must not start a
+	// later handshake after the session expires.
+	peer.takeStagedEndpoint()
 
 	for {
 		var elemsContainerOOO *QueueOutboundElementsContainer

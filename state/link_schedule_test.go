@@ -499,6 +499,35 @@ func TestSchedApplyHotLinks(t *testing.T) {
 	}
 }
 
+// TestSchedForgetApplied proves a forgotten applied set makes the identical
+// hot list apply again, which is what a recreated device peer needs.
+func TestSchedForgetApplied(t *testing.T) {
+	tun := schedTunables()
+	p := schedPlanner(7, schedBase)
+	a := schedLink(tun, "a:1", 0, 1000, schedBase)
+	n := &Neighbour{Id: "n", Eps: []Endpoint{a}}
+
+	var got []Endpoint
+	apply := func(links []Endpoint) { got = links }
+	if !p.ApplyHotLinks(n, tun, schedBase, apply) {
+		t.Fatal("a new hot list must apply")
+	}
+	if p.ApplyHotLinks(n, tun, schedBase, apply) {
+		t.Fatal("an unchanged hot list applied without ForgetApplied")
+	}
+
+	p.ForgetApplied(n)
+	if !p.ApplyHotLinks(n, tun, schedBase, apply) {
+		t.Fatal("an identical hot list did not apply after ForgetApplied")
+	}
+	if keys := schedKeys(got); !slices.Equal(keys, []LinkKey{a.LinkKey()}) {
+		t.Fatalf("applied %v after ForgetApplied, want [a]", keys)
+	}
+	if p.ApplyHotLinks(n, tun, schedBase, apply) {
+		t.Fatal("the re-applied hot list applied a third time")
+	}
+}
+
 // TestSchedPlannerClock proves liveness is read from the instant the planner is
 // given, not from the endpoint's wall clock.
 func TestSchedPlannerClock(t *testing.T) {
