@@ -45,6 +45,10 @@ type StdNetBind struct {
 	// It is zero unless a multi-port bind owns this bind, and is set before Open.
 	endpointLocalPort uint16
 
+	// batchSize is the number of buffers the receive functions fill, fixed at
+	// construction.
+	batchSize int
+
 	// these two fields are not guarded by mu
 	udpAddrPool sync.Pool
 	msgsPool    sync.Pool
@@ -53,8 +57,17 @@ type StdNetBind struct {
 	blackhole6 bool
 }
 
+// stdNetBatchSize is the receive batch size of a full StdNetBind on this platform.
+func stdNetBatchSize() int {
+	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		return IdealBatchSize
+	}
+	return 1
+}
+
 func NewStdNetBind() Bind {
 	return &StdNetBind{
+		batchSize: stdNetBatchSize(),
 		udpAddrPool: sync.Pool{
 			New: func() any {
 				return &net.UDPAddr{
@@ -76,6 +89,15 @@ func NewStdNetBind() Bind {
 			},
 		},
 	}
+}
+
+// newLightStdNetBind returns a bind for a secondary MultiBind port: a small
+// receive batch, no receive offload, and endpoints stamped with port.
+func newLightStdNetBind(port uint16) *StdNetBind {
+	b := NewStdNetBind().(*StdNetBind)
+	b.batchSize = min(SecondaryBatchSize, stdNetBatchSize())
+	b.endpointLocalPort = port
+	return b
 }
 
 type StdNetEndpoint struct {
@@ -191,6 +213,11 @@ again:
 	var fns []ReceiveFunc
 	if v4conn != nil {
 		s.ipv4TxOffload, s.ipv4RxOffload = supportsUDPOffload(v4conn)
+		if s.batchSize < IdealBatchSize {
+			// GRO yields up to IdealBatchSize messages, more than a light bind's
+			// caller supplies buffers for.
+			s.ipv4RxOffload = false
+		}
 		if runtime.GOOS == "linux" || runtime.GOOS == "android" {
 			v4pc = ipv4.NewPacketConn(v4conn)
 			s.ipv4PC = v4pc
@@ -200,6 +227,9 @@ again:
 	}
 	if v6conn != nil {
 		s.ipv6TxOffload, s.ipv6RxOffload = supportsUDPOffload(v6conn)
+		if s.batchSize < IdealBatchSize {
+			s.ipv6RxOffload = false
+		}
 		if runtime.GOOS == "linux" || runtime.GOOS == "android" {
 			v6pc = ipv6.NewPacketConn(v6conn)
 			s.ipv6PC = v6pc
@@ -272,7 +302,9 @@ func (s *StdNetBind) receiveIP(
 				return 0, err
 			}
 		} else {
-			numMsgs, err = br.ReadBatch(*msgs, 0)
+			// The pool keeps buffers beyond len(bufs); the kernel filling those
+			// would overwrite buffers the caller has already recycled.
+			numMsgs, err = br.ReadBatch((*msgs)[:min(len(bufs), len(*msgs))], 0)
 			if err != nil {
 				return 0, err
 			}
@@ -313,13 +345,8 @@ func (s *StdNetBind) makeReceiveIPv6(pc *ipv6.PacketConn, conn *net.UDPConn, rxO
 	}
 }
 
-// TODO: When all Binds handle IdealBatchSize, remove this dynamic function and
-// rename the IdealBatchSize constant to BatchSize.
 func (s *StdNetBind) BatchSize() int {
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		return IdealBatchSize
-	}
-	return 1
+	return s.batchSize
 }
 
 func (s *StdNetBind) Close() error {

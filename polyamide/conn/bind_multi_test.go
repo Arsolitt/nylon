@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"runtime"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -251,15 +253,20 @@ func TestMultiBindReceiveFuncAfterClose(t *testing.T) {
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
-	bufs := make([][]byte, b.BatchSize())
-	for i := range bufs {
-		bufs[i] = make([]byte, 1)
+	batches := b.(ReceiveBatchSizer).ReceiveBatchSizes()
+	if len(batches) != len(fns) {
+		t.Fatalf("ReceiveBatchSizes returned %d sizes for %d receive functions", len(batches), len(fns))
 	}
-	sizes := make([]int, len(bufs))
-	eps := make([]Endpoint, len(bufs))
-	for _, fn := range fns {
+	for i, fn := range fns {
+		batch := batches[i]
+		bufs := make([][]byte, batch)
+		for j := range bufs {
+			bufs[j] = make([]byte, 1)
+		}
+		sizes := make([]int, batch)
+		eps := make([]Endpoint, batch)
 		if _, err := fn(bufs, sizes, eps); !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("receive after Close returned %v, want %v", err, net.ErrClosed)
+			t.Fatalf("receive after Close on function %d returned %v, want %v", i, err, net.ErrClosed)
 		}
 	}
 }
@@ -292,6 +299,192 @@ func TestNewMultiBindCopiesPorts(t *testing.T) {
 	}
 	if got := ep.LocalPort(); got != secondary {
 		t.Fatalf("local port is %d, want %d", got, secondary)
+	}
+}
+
+// multiPrimaryFnCount returns the number of receive functions a default bind
+// opens, which is how many of a multi bind's functions belong to its primary.
+func multiPrimaryFnCount(t *testing.T) int {
+	t.Helper()
+	b := NewDefaultBind()
+	fns, _, err := b.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return len(fns)
+}
+
+func TestMultiBindReceiveBatchSizes(t *testing.T) {
+	ports := multiFreePorts(t, 2)
+	b := NewMultiBind(ports)
+	fns, _, err := b.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	sizes := b.(ReceiveBatchSizer).ReceiveBatchSizes()
+	if len(sizes) != len(fns) {
+		t.Fatalf("ReceiveBatchSizes returned %d sizes for %d receive functions", len(sizes), len(fns))
+	}
+	primaryFns := multiPrimaryFnCount(t)
+	if primaryFns >= len(sizes) {
+		t.Fatalf("bind reported %d receive functions with %d belonging to the primary, want a secondary too", len(sizes), primaryFns)
+	}
+	wantSecondary := min(SecondaryBatchSize, NewStdNetBind().BatchSize())
+	for i, size := range sizes {
+		if i < primaryFns {
+			if want := b.BatchSize(); size != want {
+				t.Fatalf("primary receive function %d has batch %d, want %d", i, size, want)
+			}
+			continue
+		}
+		if size != wantSecondary {
+			t.Fatalf("secondary receive function %d has batch %d, want %d", i, size, wantSecondary)
+		}
+	}
+}
+
+func TestMultiBindSecondaryBurstWithSmallBatch(t *testing.T) {
+	ports := multiFreePorts(t, 2)
+	b := NewMultiBind(ports)
+	fns, _, err := b.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	primaryFns := multiPrimaryFnCount(t)
+	if len(fns) <= primaryFns {
+		t.Fatal("multi bind opened no secondary receive function")
+	}
+	batch := b.(ReceiveBatchSizer).ReceiveBatchSizes()[primaryFns]
+	if batch > SecondaryBatchSize {
+		t.Fatalf("secondary batch is %d, want at most %d", batch, SecondaryBatchSize)
+	}
+	const datagrams = 40
+	peer := multiPeer(t)
+	defer peer.Close()
+	for i := range datagrams {
+		multiProbe(t, peer, ports[1], []byte{byte(i)})
+	}
+	recv := fns[primaryFns]
+	bufs := make([][]byte, batch)
+	for i := range bufs {
+		bufs[i] = make([]byte, 512)
+	}
+	sizes := make([]int, len(bufs))
+	eps := make([]Endpoint, len(bufs))
+	seen := make([]bool, datagrams)
+	received := 0
+	for received < datagrams {
+		done := make(chan error, 1)
+		var n int
+		go func() {
+			var err error
+			n, err = recv(bufs, sizes, eps)
+			done <- err
+		}()
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(multiTimeout):
+			t.Fatalf("timed out after %d of %d datagrams", received, datagrams)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 || n > batch {
+			t.Fatalf("one call returned %d datagrams, want 1 to %d", n, batch)
+		}
+		for i := range n {
+			payload := bufs[i][:sizes[i]]
+			if len(payload) != 1 {
+				t.Fatalf("datagram has payload %v, want one byte", payload)
+			}
+			idx := int(payload[0])
+			if idx >= datagrams {
+				t.Fatalf("unexpected payload byte %d", idx)
+			}
+			if seen[idx] {
+				t.Fatalf("datagram %d arrived twice", idx)
+			}
+			seen[idx] = true
+			received++
+		}
+	}
+}
+
+func TestMultiBindSecondarySendFullBatch(t *testing.T) {
+	ports := multiFreePorts(t, 2)
+	b := NewMultiBind(ports)
+	if _, _, err := b.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	peer := multiPeer(t)
+	defer peer.Close()
+	ep, err := ParseEndpointOn(b, ports[1], peer.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bufs := make([][]byte, IdealBatchSize)
+	for i := range bufs {
+		bufs[i] = []byte(strconv.Itoa(i))
+	}
+	if err := b.Send(bufs, ep); err != nil {
+		t.Fatalf("sending %d datagrams through the secondary port: %v", len(bufs), err)
+	}
+	if err := peer.SetReadDeadline(time.Now().Add(multiTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool, len(bufs))
+	buf := make([]byte, 64)
+	for len(seen) < len(bufs) {
+		n, from, err := peer.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read %d of %d datagrams: %v", len(seen), len(bufs), err)
+		}
+		if int(from.Port) != int(ports[1]) {
+			t.Fatalf("datagram left through port %d, want %d", from.Port, ports[1])
+		}
+		seen[string(buf[:n])] = true
+	}
+}
+
+func TestMultiBindSecondaryDisablesReceiveOffload(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		t.Skip("receive offload is enabled on Linux only")
+	}
+	probe := NewStdNetBind().(*StdNetBind)
+	if _, _, err := probe.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	probe.mu.Lock()
+	groSupported := probe.ipv4RxOffload || probe.ipv6RxOffload
+	probe.mu.Unlock()
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !groSupported {
+		t.Skip("the kernel does not support UDP GRO")
+	}
+	ports := multiFreePorts(t, 2)
+	b := NewMultiBind(ports)
+	if _, _, err := b.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	mb := b.(*MultiBind)
+	for i, sub := range mb.binds[1:] {
+		sb := sub.(*StdNetBind)
+		sb.mu.Lock()
+		rx4, rx6 := sb.ipv4RxOffload, sb.ipv6RxOffload
+		sb.mu.Unlock()
+		if rx4 || rx6 {
+			t.Fatalf("secondary bind %d enables receive offload", i+1)
+		}
 	}
 }
 

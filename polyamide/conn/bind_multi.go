@@ -36,11 +36,16 @@ type MultiBind struct {
 	// primaryPort is the primary's actual port: ports[0] before Open, the
 	// kernel's choice after Open when ports[0] was zero.
 	primaryPort uint16
+
+	// batchSizes is the receive batch size of each function the last Open
+	// returned, in order.
+	batchSizes []int
 }
 
 var (
-	_ Bind       = (*MultiBind)(nil)
-	_ PortBinder = (*MultiBind)(nil)
+	_ Bind              = (*MultiBind)(nil)
+	_ PortBinder        = (*MultiBind)(nil)
+	_ ReceiveBatchSizer = (*MultiBind)(nil)
 )
 
 // NewMultiBind returns a bind that listens on every given port, with the first
@@ -53,9 +58,7 @@ func NewMultiBind(ports []uint16) Bind {
 	binds := make([]Bind, len(ports))
 	binds[0] = NewDefaultBind()
 	for i, port := range ports[1:] {
-		b := NewStdNetBind().(*StdNetBind)
-		b.endpointLocalPort = port
-		binds[i+1] = b
+		binds[i+1] = newLightStdNetBind(port)
 	}
 	return &MultiBind{binds: binds, ports: ports, primaryPort: ports[0]}
 }
@@ -64,6 +67,7 @@ func NewMultiBind(ports []uint16) Bind {
 // needs a new bind. It returns the primary's receive functions first.
 func (m *MultiBind) Open(uint16) ([]ReceiveFunc, uint16, error) {
 	var fns []ReceiveFunc
+	var batchSizes []int
 	var primaryPort uint16
 	for i, b := range m.binds {
 		bfns, actualPort, err := b.Open(m.ports[i])
@@ -77,8 +81,13 @@ func (m *MultiBind) Open(uint16) ([]ReceiveFunc, uint16, error) {
 			primaryPort = actualPort
 		}
 		fns = append(fns, bfns...)
+		batch := b.BatchSize()
+		for range bfns {
+			batchSizes = append(batchSizes, batch)
+		}
 	}
 	m.primaryPort = primaryPort
+	m.batchSizes = batchSizes
 	return fns, primaryPort, nil
 }
 
@@ -124,6 +133,10 @@ func (m *MultiBind) ParseEndpointOn(port uint16, s string) (Endpoint, error) {
 
 func (m *MultiBind) BatchSize() int {
 	return m.binds[0].BatchSize()
+}
+
+func (m *MultiBind) ReceiveBatchSizes() []int {
+	return m.batchSizes
 }
 
 func (m *MultiBind) bindForPort(port uint16) (Bind, error) {

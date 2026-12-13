@@ -19,6 +19,9 @@ const (
 	IdealBatchSize = 128 // maximum number of packets handled per read and write
 )
 
+// SecondaryBatchSize is the receive batch size of a MultiBind's non-primary ports.
+const SecondaryBatchSize = 16
+
 // A ReceiveFunc receives at least one packet from the network and writes them
 // into packets. On a successful read it returns the number of elements of
 // sizes, packets, and endpoints that should be evaluated. Some elements of
@@ -55,6 +58,14 @@ type Bind interface {
 	// BatchSize is the number of buffers expected to be passed to
 	// the ReceiveFuncs, and the maximum expected to be passed to SendBatch.
 	BatchSize() int
+}
+
+// ReceiveBatchSizer is implemented by Bind objects whose receive functions take
+// different batch sizes.
+type ReceiveBatchSizer interface {
+	// ReceiveBatchSizes returns, in order, the batch size of each ReceiveFunc
+	// returned by the last Open.
+	ReceiveBatchSizes() []int
 }
 
 // BindSocketToInterface is implemented by Bind objects that support being
