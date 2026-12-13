@@ -624,13 +624,23 @@ func (device *Device) BindUpdate() error {
 	device.net.stopping.Add(len(recvFns))
 	device.queue.decryption.wg.Add(len(recvFns)) // each RoutineReceiveIncoming goroutine writes to device.queue.decryption
 	device.queue.handshake.wg.Add(len(recvFns))  // each RoutineReceiveIncoming goroutine writes to device.queue.handshake
-	batchSize := netc.bind.BatchSize()
-	for _, fn := range recvFns {
-		go device.RoutineReceiveIncoming(batchSize, fn)
+	for i, fn := range recvFns {
+		go device.RoutineReceiveIncoming(receiveBatchSize(netc.bind, i), fn)
 	}
 
 	device.Log.Verbosef("UDP bind has been updated")
 	return nil
+}
+
+// receiveBatchSize is the number of message buffers the receive function at
+// index idx of bind takes.
+func receiveBatchSize(bind conn.Bind, idx int) int {
+	if sizer, ok := bind.(conn.ReceiveBatchSizer); ok {
+		if sizes := sizer.ReceiveBatchSizes(); idx < len(sizes) {
+			return sizes[idx]
+		}
+	}
+	return bind.BatchSize()
 }
 
 func (device *Device) BindClose() error {
