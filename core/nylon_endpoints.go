@@ -27,7 +27,8 @@ func (n *Nylon) sendEndpointProbes(peer state.NodeId, timeout time.Duration) ([]
 	}
 	eps := slices.Clone(neigh.Eps)
 	slices.SortFunc(eps, func(a, b state.Endpoint) int {
-		return cmp.Compare(a.AsNylonEndpoint().Address, b.AsNylonEndpoint().Address)
+		an, bn := a.AsNylonEndpoint(), b.AsNylonEndpoint()
+		return cmp.Or(cmp.Compare(an.Address, bn.Address), cmp.Compare(an.LocalPort, bn.LocalPort))
 	})
 	probes := make([]Future[*protocol.EndpointProbeResult], 0, len(eps))
 	for _, ep := range eps {
@@ -173,10 +174,13 @@ func handleProbePing(n *Nylon, node state.NodeId, wgEndpoint conn.Endpoint) {
 	}
 	// check if link exists
 	for _, neigh := range n.RouterState.Neighbours {
+		if neigh.Id != node {
+			continue
+		}
 		for _, dep := range neigh.Eps {
 			dep := dep.AsNylonEndpoint()
 			ap, err := n.EndpointResolver.Get(dep.Address)
-			if err == nil && ap == wgEndpoint.DstIPPort() && neigh.Id == node {
+			if err == nil && ap == wgEndpoint.DstIPPort() && dep.LocalPort == wgEndpoint.LocalPort() {
 				// we have a link
 
 				// refresh wireguard ep
@@ -196,17 +200,37 @@ func handleProbePing(n *Nylon, node state.NodeId, wgEndpoint conn.Endpoint) {
 			}
 		}
 	}
-	// create a new link if we dont have a link
+	// create the missing links of this address: one per listen port, plus the
+	// arriving port when it is not one of ours
+	address := wgEndpoint.DstIPPort().String()
 	for _, neigh := range n.RouterState.Neighbours {
-		if neigh.Id == node {
-			newEp := state.NewEndpoint(wgEndpoint.DstIPPort().String(), true, wgEndpoint, &n.RouterTunables)
-			newEp.Renew()
-			neigh.Eps = append(neigh.Eps, newEp)
-			// push route update to improve convergence time
-			ComputeRoutes(n.RouterState, n)
-			n.UpdateNeighbour(node)
-			return
+		if neigh.Id != node {
+			continue
 		}
+		arrivingPort := wgEndpoint.LocalPort()
+		ports := n.Port.LinkPorts()
+		if !slices.Contains(ports, arrivingPort) {
+			ports = append(ports, arrivingPort)
+		}
+		for _, port := range ports {
+			if slices.ContainsFunc(neigh.Eps, func(link state.Endpoint) bool {
+				nep := link.AsNylonEndpoint()
+				return nep.Address == address && nep.LocalPort == port
+			}) {
+				continue
+			}
+			newEp := state.NewEndpoint(address, true, nil, &n.RouterTunables)
+			newEp.LocalPort = port
+			if port == arrivingPort {
+				newEp.WgEndpoint = wgEndpoint
+				newEp.Renew()
+			}
+			neigh.Eps = append(neigh.Eps, newEp)
+		}
+		// push route update to improve convergence time
+		ComputeRoutes(n.RouterState, n)
+		n.UpdateNeighbour(node)
+		return
 	}
 }
 
@@ -229,7 +253,7 @@ func handleProbePong(n *Nylon, node state.NodeId, token uint64, ep conn.Endpoint
 		for _, dep := range neigh.Eps {
 			dpLink := dep.AsNylonEndpoint()
 			ap, err := n.EndpointResolver.Get(dpLink.Address)
-			if err == nil && ap == ep.DstIPPort() && neigh.Id == node {
+			if err == nil && ap == ep.DstIPPort() && dpLink.LocalPort == ep.LocalPort() && neigh.Id == node {
 				// we have a link
 				if n.DBG_log_probe {
 					n.Log.Debug("probe back", "peer", node, "ping", latency)
@@ -277,9 +301,15 @@ func (n *Nylon) probeNew() error {
 			continue
 		}
 		cfg := n.GetRouter(peer)
-		for _, address := range cfg.Endpoints {
+		endpoints, err := state.ExpandEndpoints(cfg.Endpoints)
+		if err != nil {
+			n.Log.Debug("failed to expand endpoints", "peer", peer, "error", err)
+			continue
+		}
+		for _, address := range endpoints {
 			idx := slices.IndexFunc(neigh.Eps, func(link state.Endpoint) bool {
-				return !link.IsRemote() && link.AsNylonEndpoint().Address == address
+				nep := link.AsNylonEndpoint()
+				return !link.IsRemote() && nep.Address == address && nep.LocalPort == 0
 			})
 			if idx == -1 {
 				// add the link to the neighbour
