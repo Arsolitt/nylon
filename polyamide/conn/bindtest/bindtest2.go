@@ -64,6 +64,8 @@ func (c ChannelEndpoint2) DstIPPort() netip.AddrPort {
 	return netip.AddrPort(c)
 }
 
+func (c ChannelEndpoint2) LocalPort() uint16 { return 0 }
+
 func (c *ChannelBind2) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
 	c.closeSignal = make(chan bool)
 	fns = append(fns, c.makeReceiveFunc(*c.rx))

@@ -51,3 +51,7 @@ func (e *DummyEndpoint) SrcIP() netip.Addr {
 func (e *DummyEndpoint) DstIPPort() netip.AddrPort {
 	return netip.AddrPortFrom(e.DstIP(), 1000)
 }
+
+func (e *DummyEndpoint) LocalPort() uint16 {
+	return 0
+}

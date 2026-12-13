@@ -206,6 +206,9 @@ func (e *WinRingEndpoint) SrcToString() string {
 	return ""
 }
 
+// LocalPort is always zero: the WinRing bind serves the primary port only.
+func (*WinRingEndpoint) LocalPort() uint16 { return 0 }
+
 func (ring *ringBuffer) CloseAndZero() {
 	if ring.cq != 0 {
 		winrio.CloseCompletionQueue(ring.cq)

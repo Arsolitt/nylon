@@ -41,6 +41,10 @@ type StdNetBind struct {
 	ipv6TxOffload bool
 	ipv6RxOffload bool
 
+	// endpointLocalPort is the local port of the endpoints this bind creates.
+	// It is zero unless a multi-port bind owns this bind, and is set before Open.
+	endpointLocalPort uint16
+
 	// these two fields are not guarded by mu
 	udpAddrPool sync.Pool
 	msgsPool    sync.Pool
@@ -81,6 +85,8 @@ type StdNetEndpoint struct {
 	// supported. Typically this is a PKTINFO structure from/for control
 	// messages, see unix.PKTINFO for an example.
 	src []byte
+	// localPort is the local port datagrams to this endpoint leave through.
+	localPort uint16
 }
 
 var (
@@ -88,13 +94,14 @@ var (
 	_ Endpoint = &StdNetEndpoint{}
 )
 
-func (*StdNetBind) ParseEndpoint(s string) (Endpoint, error) {
+func (bind *StdNetBind) ParseEndpoint(s string) (Endpoint, error) {
 	e, err := netip.ParseAddrPort(s)
 	if err != nil {
 		return nil, err
 	}
 	return &StdNetEndpoint{
-		AddrPort: e,
+		AddrPort:  e,
+		localPort: bind.endpointLocalPort,
 	}, nil
 }
 
@@ -122,6 +129,10 @@ func (e *StdNetEndpoint) DstToString() string {
 
 func (e *StdNetEndpoint) DstIPPort() netip.AddrPort {
 	return e.AddrPort
+}
+
+func (e *StdNetEndpoint) LocalPort() uint16 {
+	return e.localPort
 }
 
 func listenNet(network string, port int) (*net.UDPConn, int, error) {
@@ -283,7 +294,7 @@ func (s *StdNetBind) receiveIP(
 			continue
 		}
 		addrPort := msg.Addr.(*net.UDPAddr).AddrPort()
-		ep := &StdNetEndpoint{AddrPort: addrPort} // TODO: remove allocation
+		ep := &StdNetEndpoint{AddrPort: addrPort, localPort: s.endpointLocalPort} // TODO: remove allocation
 		getSrcFromControl(msg.OOB[:msg.NN], ep)
 		eps[i] = ep
 	}

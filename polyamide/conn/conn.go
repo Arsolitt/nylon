@@ -83,6 +83,9 @@ type Endpoint interface {
 	DstIP() netip.Addr
 	SrcIP() netip.Addr
 	DstIPPort() netip.AddrPort
+	// LocalPort is the local port datagrams to this endpoint leave through.
+	// Zero means the primary port of the bind that created the endpoint.
+	LocalPort() uint16
 }
 
 var (
