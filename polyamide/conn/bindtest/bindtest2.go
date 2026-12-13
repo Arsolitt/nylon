@@ -21,11 +21,21 @@ type ChannelBind2 struct {
 	closeSignal chan bool
 }
 
-type ChannelEndpoint2 netip.AddrPort
+// ChannelEndpoint2 is an AddrPort endpoint that remembers the local port
+// datagrams leave through; 0 is the primary port.
+type ChannelEndpoint2 struct {
+	netip.AddrPort
+	localPort uint16
+}
+
+func NewChannelEndpoint2(ap netip.AddrPort, localPort uint16) ChannelEndpoint2 {
+	return ChannelEndpoint2{AddrPort: ap, localPort: localPort}
+}
 
 var (
-	_ conn.Bind     = (*ChannelBind2)(nil)
-	_ conn.Endpoint = (*ChannelEndpoint2)(nil)
+	_ conn.Bind       = (*ChannelBind2)(nil)
+	_ conn.PortBinder = (*ChannelBind2)(nil)
+	_ conn.Endpoint   = (*ChannelEndpoint2)(nil)
 )
 
 func NewChannelBind2() [2]conn.Bind {
@@ -46,25 +56,24 @@ func (c ChannelEndpoint2) ClearSrc() {}
 func (c ChannelEndpoint2) SrcToString() string { return "" }
 
 func (c ChannelEndpoint2) DstToString() string {
-	return netip.AddrPort(c).String()
+	return c.AddrPort.String()
 }
 
 func (c ChannelEndpoint2) DstToBytes() []byte {
-	addr := netip.AddrPort(c)
-	b, _ := addr.MarshalBinary()
+	b, _ := c.AddrPort.MarshalBinary()
 	return b
 }
 
 func (c ChannelEndpoint2) DstIP() netip.Addr {
-	return netip.AddrPort(c).Addr()
+	return c.AddrPort.Addr()
 }
 
 func (c ChannelEndpoint2) SrcIP() netip.Addr { return netip.Addr{} }
 func (c ChannelEndpoint2) DstIPPort() netip.AddrPort {
-	return netip.AddrPort(c)
+	return c.AddrPort
 }
 
-func (c ChannelEndpoint2) LocalPort() uint16 { return 0 }
+func (c ChannelEndpoint2) LocalPort() uint16 { return c.localPort }
 
 func (c *ChannelBind2) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
 	c.closeSignal = make(chan bool)
@@ -119,9 +128,13 @@ func (c *ChannelBind2) Send(bufs [][]byte, ep conn.Endpoint) error {
 }
 
 func (c *ChannelBind2) ParseEndpoint(s string) (conn.Endpoint, error) {
+	return c.ParseEndpointOn(0, s)
+}
+
+func (c *ChannelBind2) ParseEndpointOn(port uint16, s string) (conn.Endpoint, error) {
 	ap, err := netip.ParseAddrPort(s)
 	if err != nil {
 		return nil, err
 	}
-	return ChannelEndpoint2(ap), err
+	return NewChannelEndpoint2(ap, port), nil
 }

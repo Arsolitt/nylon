@@ -58,15 +58,18 @@ type VirtualLink struct {
 	Jitter  time.Duration
 
 	packetLoss atomic.Uint64
+	Packets    atomic.Uint64
 }
 
 func (v *VirtualLink) simulate(pkt []byte, len int, from, to bindtest.ChannelEndpoint2, i *InMemoryNetwork) {
+	v.Packets.Add(1)
 	//fmt.Printf("begin send: %s -> %s\n", from.DstToString(), to.DstToString())
 	if rand.Float64() < v.loss() {
 		//fmt.Printf("dropped send: %s -> %s\n", from.DstToString(), to.DstToString())
 		return
 	}
 
+	arrival := i.arrivalEndpoint(from, to)
 	toIdx := i.cfg.IndexOf(i.cfg.Endpoints[to.DstToString()])
 	if v.Latency != 0 {
 		simJitter := rand.Float64() * float64(v.Jitter.Nanoseconds())
@@ -77,7 +80,7 @@ func (v *VirtualLink) simulate(pkt []byte, len int, from, to bindtest.ChannelEnd
 				return
 			case <-time.After(simLat):
 				//fmt.Printf("delay sent: %s -> %s\n", from.DstToString(), to.DstToString())
-				err := i.binds[toIdx].Send([][]byte{pkt[:len]}, from)
+				err := i.binds[toIdx].Send([][]byte{pkt[:len]}, arrival)
 				if err != nil && !errors.Is(err, net.ErrClosed) {
 					panic(err)
 				}
@@ -85,7 +88,7 @@ func (v *VirtualLink) simulate(pkt []byte, len int, from, to bindtest.ChannelEnd
 		}()
 	} else {
 		//fmt.Printf("sent: %s -> %s\n", from.DstToString(), to.DstToString())
-		err := i.binds[toIdx].Send([][]byte{pkt[:len]}, from)
+		err := i.binds[toIdx].Send([][]byte{pkt[:len]}, arrival)
 		if err != nil && !errors.Is(err, net.ErrClosed) {
 			panic(err)
 		}
@@ -133,11 +136,15 @@ func (v *VirtualHarness) IndexOf(id state.NodeId) int {
 }
 
 func (v *VirtualHarness) NewNode(id state.NodeId, virtPrefix string) {
+	v.NewNodePorts(id, virtPrefix, state.PortSpec{25565})
+}
+
+func (v *VirtualHarness) NewNodePorts(id state.NodeId, virtPrefix string, ports state.PortSpec) {
 	privKey := state.GenerateKey()
 	locCfg := state.LocalCfg{
 		Key:              privKey,
 		Id:               id,
-		Port:             state.PortSpec{25565},
+		Port:             ports,
 		NoNetConfigure:   true,
 		UseSystemRouting: !v.UntrackedRouting,
 	}
@@ -162,8 +169,8 @@ func (v *VirtualHarness) NewNode(id state.NodeId, virtPrefix string) {
 func (v *VirtualHarness) AddLink(from, to string) *VirtualLink {
 	link := &VirtualLink{}
 	link.Edge = state.Pair[bindtest.ChannelEndpoint2, bindtest.ChannelEndpoint2]{
-		V1: bindtest.ChannelEndpoint2(netip.MustParseAddrPort(from)),
-		V2: bindtest.ChannelEndpoint2(netip.MustParseAddrPort(to)),
+		V1: bindtest.NewChannelEndpoint2(netip.MustParseAddrPort(from), 0),
+		V2: bindtest.NewChannelEndpoint2(netip.MustParseAddrPort(to), 0),
 	}
 	v.linksMu.Lock()
 	v.Links = append(v.Links, link)
@@ -184,15 +191,7 @@ func (v *VirtualHarness) Start() chan error {
 	vn.virtTun = make([]*tuntest.ChannelTUN, nodes)
 	vn.binds = make([]conn.Bind, nodes)
 	vn.readyCond = sync.NewCond(&sync.Mutex{})
-	// pick the first endpoint specified for each node
-	vn.EpOutMapping = func(curNode state.NodeId, to bindtest.ChannelEndpoint2) bindtest.ChannelEndpoint2 {
-		for k, x := range v.Endpoints {
-			if x == curNode {
-				return bindtest.ChannelEndpoint2(netip.MustParseAddrPort(k))
-			}
-		}
-		panic(fmt.Sprintf("no endpoint found for node %v", curNode))
-	}
+	vn.EpOutMapping = vn.sourceEndpoint
 	for e, n := range v.Endpoints {
 		idx := v.IndexOf(n)
 		v.Central.Routers[idx].Endpoints = append(v.Central.Routers[idx].Endpoints, e)
@@ -267,7 +266,7 @@ func (h PacketFilter) TryApply(node state.NodeId, src, dst netip.Addr, data []by
 	return h(node, src, dst, data)
 }
 
-type OutMapping func(curNode state.NodeId, to bindtest.ChannelEndpoint2) bindtest.ChannelEndpoint2
+type OutMapping func(curNode state.NodeId, localPort uint16) bindtest.ChannelEndpoint2
 
 type InMemoryNetwork struct {
 	sync.Mutex
@@ -340,7 +339,7 @@ func (i *InMemoryNetwork) virtualInternet(pkt []byte, len int, from, to bindtest
 	// simulate network conditions
 	i.cfg.linksMu.RLock()
 	idx := slices.IndexFunc(i.cfg.Links, func(link *VirtualLink) bool {
-		return link.Edge.V1 == from && link.Edge.V2 == to
+		return link.Edge.V1.AddrPort == from.AddrPort && link.Edge.V2.AddrPort == to.AddrPort
 	})
 	var link *VirtualLink
 	if idx != -1 {
@@ -353,12 +352,54 @@ func (i *InMemoryNetwork) virtualInternet(pkt []byte, len int, from, to bindtest
 	link.simulate(pkt, len, from, to, i)
 }
 
+// primaryAddrPort is node's primary endpoint: the one whose port is the node's
+// configured primary port, or the lowest-port endpoint when the harness config
+// lists no such port.
+func (i *InMemoryNetwork) primaryAddrPort(node state.NodeId) netip.AddrPort {
+	var best netip.AddrPort
+	for ep, owner := range i.cfg.Endpoints {
+		if owner != node {
+			continue
+		}
+		ap := netip.MustParseAddrPort(ep)
+		if ap.Port() == i.cfg.Local[i.cfg.IndexOf(node)].Port.Primary() {
+			return ap
+		}
+		if !best.IsValid() || ap.Port() < best.Port() || (ap.Port() == best.Port() && ap.String() < best.String()) {
+			best = ap
+		}
+	}
+	if !best.IsValid() {
+		panic(fmt.Sprintf("no endpoint found for node %v", node))
+	}
+	return best
+}
+
+// sourceEndpoint is the address a packet of node leaves from: the IP of the
+// node's primary endpoint with localPort, or the primary endpoint itself when
+// localPort is the primary port.
+func (i *InMemoryNetwork) sourceEndpoint(node state.NodeId, localPort uint16) bindtest.ChannelEndpoint2 {
+	primary := i.primaryAddrPort(node)
+	if localPort == 0 {
+		return bindtest.NewChannelEndpoint2(primary, 0)
+	}
+	return bindtest.NewChannelEndpoint2(netip.AddrPortFrom(primary.Addr(), localPort), 0)
+}
+
+// arrivalEndpoint is the endpoint the receiver of to sees for a packet from
+// from: the sender's address with the local port the packet arrived on, which
+// is 0 when it arrived on the receiver's primary port.
+func (i *InMemoryNetwork) arrivalEndpoint(from, to bindtest.ChannelEndpoint2) bindtest.ChannelEndpoint2 {
+	port := to.Port()
+	if port == i.primaryAddrPort(i.cfg.Endpoints[to.DstToString()]).Port() {
+		port = 0
+	}
+	return bindtest.NewChannelEndpoint2(from.AddrPort, port)
+}
+
 func (i *InMemoryNetwork) Bind(node state.NodeId) conn.Bind {
 	i.Lock()
 	defer i.Unlock()
-	epSendMapping := func(to bindtest.ChannelEndpoint2) bindtest.ChannelEndpoint2 {
-		return i.EpOutMapping(node, to)
-	}
 	bp := bindtest.NewChannelBind2()
 
 	remote := bp[0] // simulate an actual port opening
@@ -389,9 +430,9 @@ func (i *InMemoryNetwork) Bind(node state.NodeId) conn.Bind {
 					if lenBuf[pi] == 0 {
 						continue
 					}
-					toIp := epBuf[pi].(bindtest.ChannelEndpoint2)
-					fromIp := epSendMapping(toIp)
-					i.virtualInternet(slices.Clone(pktBuf[pi]), lenBuf[pi], fromIp, toIp)
+					to := epBuf[pi].(bindtest.ChannelEndpoint2)
+					from := i.EpOutMapping(node, to.LocalPort())
+					i.virtualInternet(slices.Clone(pktBuf[pi]), lenBuf[pi], from, to)
 				}
 			}
 		}
