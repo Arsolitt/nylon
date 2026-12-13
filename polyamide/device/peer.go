@@ -36,6 +36,15 @@ type Peer struct {
 		preferRoaming  bool // the endpoint from roaming will be set as the first index
 	}
 
+	// stagedEndpoint remembers the endpoint of the last explicitly addressed
+	// staged packet, so a handshake started while the endpoint list is empty
+	// can still reach the peer. The value is single-shot: the staged drain
+	// clears it as it reads it.
+	stagedEndpoint struct {
+		sync.Mutex
+		val conn.Endpoint
+	}
+
 	timers struct {
 		retransmitHandshake     *Timer
 		sendKeepalive           *Timer
@@ -139,10 +148,6 @@ func (peer *Peer) SendBuffers(buffers [][]byte, eps []conn.Endpoint) error {
 
 	peer.endpoints.Lock()
 	endpoints := peer.endpoints.val
-	if len(endpoints) == 0 {
-		peer.endpoints.Unlock()
-		return errors.New("no known endpoints for peer")
-	}
 	if peer.endpoints.clearSrcOnTx {
 		for _, ep := range endpoints {
 			ep.ClearSrc()
@@ -156,24 +161,45 @@ func (peer *Peer) SendBuffers(buffers [][]byte, eps []conn.Endpoint) error {
 	}
 	peer.endpoints.Unlock()
 
+	if len(buffers) == 0 {
+		return nil
+	}
+
+	epAt := func(idx int) conn.Endpoint {
+		if idx < len(eps) {
+			return eps[idx]
+		}
+		return nil
+	}
+
 	// optimization, if multiple contiguous buffers share the same endpoint, send them in a single batch
 	prevIdx := 0
-	prevEp := eps[0]
+	prevEp := epAt(0)
 
 	var anyError error
 	for i := 0; i <= len(buffers); i++ {
-		if i == len(buffers) || eps[i] != prevEp {
+		if i == len(buffers) || epAt(i) != prevEp {
 			// send batch from prevIdx to i-1
 			if prevEp == nil {
-				prevEp = endpoints[0] // default endpoint
+				// A nil endpoint asks for the default one. Without a known
+				// endpoint the batch must not leave: a quarantined link would
+				// receive traffic the controller has not cleared, and only an
+				// explicitly addressed probe may go out in that state.
+				if len(endpoints) == 0 {
+					anyError = errors.New("no known endpoints for peer")
+				} else {
+					prevEp = endpoints[0] // default endpoint
+				}
 			}
-			err := peer.device.net.bind.Send(buffers[prevIdx:i], prevEp)
-			if err != nil {
-				anyError = err
+			if prevEp != nil {
+				err := peer.device.net.bind.Send(buffers[prevIdx:i], prevEp)
+				if err != nil {
+					anyError = err
+				}
 			}
 			prevIdx = i
 			if i < len(buffers) {
-				prevEp = eps[i]
+				prevEp = epAt(i)
 			}
 		}
 	}

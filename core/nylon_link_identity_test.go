@@ -198,3 +198,47 @@ func TestHandleProbePongMatchesByLocalPort(t *testing.T) {
 		t.Fatal("pong for another local port overwrote the primary link endpoint")
 	}
 }
+
+func TestHandleProbePingAtCandidateLimitAddsNothing(t *testing.T) {
+	const address = "203.0.113.7:45300"
+	n, neigh := lidNylon(t, state.PortSpec{57175, 24400, 24401})
+	n.MaxLinkCandidates = 2
+	neigh.Eps = []state.Endpoint{
+		state.NewEndpoint("198.51.100.1:1111", false, nil, &n.RouterTunables),
+		state.NewEndpoint("198.51.100.1:2222", false, nil, &n.RouterTunables),
+	}
+
+	handleProbePing(n, lidPeer, lidEndpoint{dst: netip.MustParseAddrPort(address), localPort: 24400})
+
+	if got, want := len(neigh.Eps), 2; got != want {
+		t.Fatalf("links = %d, want the existing candidates only (%d)", got, want)
+	}
+	for _, link := range neigh.Eps {
+		if nep := link.AsNylonEndpoint(); nep.Address == address {
+			t.Fatalf("probe from a full neighbour created a link for %q", address)
+		}
+	}
+}
+
+func TestHandleProbePingPrefersArrivingPortUnderCap(t *testing.T) {
+	const address = "203.0.113.7:45300"
+	n, neigh := lidNylon(t, state.PortSpec{57175, 24400, 24401})
+	n.MaxLinkCandidates = 2
+	neigh.Eps = []state.Endpoint{
+		state.NewEndpoint("198.51.100.1:1111", false, nil, &n.RouterTunables),
+	}
+
+	handleProbePing(n, lidPeer, lidEndpoint{dst: netip.MustParseAddrPort(address), localPort: 24401})
+
+	if got, want := len(neigh.Eps), 2; got != want {
+		t.Fatalf("links = %d, want one new link under the cap (%d)", got, want)
+	}
+	if !lidLinks(t, neigh.Eps, address, 24401).IsActive() {
+		t.Fatal("arriving port did not get the single remaining candidate slot")
+	}
+	for _, link := range neigh.Eps {
+		if nep := link.AsNylonEndpoint(); nep.Address == address && nep.LocalPort == 0 {
+			t.Fatal("a second link was created past the candidate cap")
+		}
+	}
+}

@@ -130,6 +130,15 @@ func (device *Device) handshakeObfBuffers() [][]byte {
 }
 
 func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
+	return peer.sendHandshakeInitiation(isRetry, nil)
+}
+
+// sendHandshakeInitiation sends an initiation to the peer's endpoints. When the
+// endpoint list is empty, the initiation may still leave through explicitEp: a
+// data packet staged for a known address is a valid way back in after a full
+// quarantine. The list stays untouched either way, so a timer retry never
+// reuses that endpoint.
+func (peer *Peer) sendHandshakeInitiation(isRetry bool, explicitEp conn.Endpoint) error {
 	if !isRetry {
 		peer.timers.handshakeAttempts.Store(0)
 	}
@@ -191,13 +200,18 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 
 	// try a different index every time
 	peer.endpoints.Lock()
+	var selEp conn.Endpoint
 	if len(peer.endpoints.val) == 0 {
-		peer.device.Log.Verbosef("%v - Cannot send handshake initiation, no endpoints available", peer)
-		peer.endpoints.Unlock()
-		return nil
+		if explicitEp == nil {
+			peer.device.Log.Verbosef("%v - Cannot send handshake initiation, no endpoints available", peer)
+			peer.endpoints.Unlock()
+			return nil
+		}
+		selEp = explicitEp
+	} else {
+		peer.endpoints.lastInitIndex = (peer.endpoints.lastInitIndex + 1) % len(peer.endpoints.val)
+		selEp = peer.endpoints.val[peer.endpoints.lastInitIndex]
 	}
-	peer.endpoints.lastInitIndex = (peer.endpoints.lastInitIndex + 1) % len(peer.endpoints.val)
-	selEp := peer.endpoints.val[peer.endpoints.lastInitIndex]
 	peer.endpoints.Unlock()
 
 	eps := make([]conn.Endpoint, len(sendBuffer))
@@ -409,6 +423,7 @@ func (device *Device) RoutineReadFromTUN(q int) {
 }
 
 func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
+	peer.recordStagedEndpoint(elems)
 	for {
 		select {
 		case peer.queue.staged <- elems:
@@ -427,6 +442,31 @@ func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
 		default:
 		}
 	}
+}
+
+// recordStagedEndpoint remembers the endpoint of an explicitly addressed
+// staged packet, so the handshake that packet needs can leave while the peer
+// has no known endpoint. takeStagedEndpoint clears it on the next drain.
+func (peer *Peer) recordStagedEndpoint(elems *QueueOutboundElementsContainer) {
+	for _, elem := range elems.elems {
+		if elem.endpoint == nil {
+			continue
+		}
+		peer.stagedEndpoint.Lock()
+		peer.stagedEndpoint.val = elem.endpoint
+		peer.stagedEndpoint.Unlock()
+		return
+	}
+}
+
+// takeStagedEndpoint returns and clears the endpoint recorded by
+// recordStagedEndpoint.
+func (peer *Peer) takeStagedEndpoint() conn.Endpoint {
+	peer.stagedEndpoint.Lock()
+	ep := peer.stagedEndpoint.val
+	peer.stagedEndpoint.val = nil
+	peer.stagedEndpoint.Unlock()
+	return ep
 }
 
 // SendStagedPackets drains the peer's staged packets, blocking until they are
@@ -479,9 +519,14 @@ top:
 		return
 	}
 
+	// The endpoint of an explicitly addressed staged packet is single-shot: it
+	// may only start the handshake this drain needs. A timer retry or a later
+	// nil-endpoint send must never reuse it.
+	explicitEp := peer.takeStagedEndpoint()
+
 	keypair := peer.keypairs.Current()
 	if keypair == nil || keypair.sendNonce.Load() >= RejectAfterMessages || time.Since(keypair.created) >= RejectAfterTime {
-		peer.SendHandshakeInitiation(false)
+		peer.sendHandshakeInitiation(false, explicitEp)
 		return
 	}
 

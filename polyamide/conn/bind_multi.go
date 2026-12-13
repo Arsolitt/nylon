@@ -3,6 +3,7 @@ package conn
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 )
 
 // ErrPortNotBound is returned when an operation names a local port that the
@@ -34,12 +35,13 @@ type MultiBind struct {
 	ports []uint16
 
 	// primaryPort is the primary's actual port: ports[0] before Open, the
-	// kernel's choice after Open when ports[0] was zero.
-	primaryPort uint16
+	// kernel's choice after Open when ports[0] was zero. It is read from other
+	// goroutines than the one that opens the bind.
+	primaryPort atomic.Uint32
 
 	// batchSizes is the receive batch size of each function the last Open
 	// returned, in order.
-	batchSizes []int
+	batchSizes atomic.Pointer[[]int]
 }
 
 var (
@@ -60,7 +62,9 @@ func NewMultiBind(ports []uint16) Bind {
 	for i, port := range ports[1:] {
 		binds[i+1] = newLightStdNetBind(port)
 	}
-	return &MultiBind{binds: binds, ports: ports, primaryPort: ports[0]}
+	m := &MultiBind{binds: binds, ports: ports}
+	m.primaryPort.Store(uint32(ports[0]))
+	return m
 }
 
 // Open ignores port: the ports are fixed by NewMultiBind, so a changed list
@@ -86,8 +90,8 @@ func (m *MultiBind) Open(uint16) ([]ReceiveFunc, uint16, error) {
 			batchSizes = append(batchSizes, batch)
 		}
 	}
-	m.primaryPort = primaryPort
-	m.batchSizes = batchSizes
+	m.primaryPort.Store(uint32(primaryPort))
+	m.batchSizes.Store(&batchSizes)
 	return fns, primaryPort, nil
 }
 
@@ -136,11 +140,15 @@ func (m *MultiBind) BatchSize() int {
 }
 
 func (m *MultiBind) ReceiveBatchSizes() []int {
-	return m.batchSizes
+	sizes := m.batchSizes.Load()
+	if sizes == nil {
+		return nil
+	}
+	return *sizes
 }
 
 func (m *MultiBind) bindForPort(port uint16) (Bind, error) {
-	if port == 0 || port == m.primaryPort {
+	if port == 0 || port == uint16(m.primaryPort.Load()) {
 		return m.binds[0], nil
 	}
 	for i, p := range m.ports {

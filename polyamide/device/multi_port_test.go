@@ -6,9 +6,11 @@
 package device
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -172,6 +174,124 @@ func TestMPSecondaryPortRoundTrip(t *testing.T) {
 	local := pair[0].dev.GetPeers()[0].GetEndpoints()[0].LocalPort()
 	if local != secondary {
 		t.Fatalf("first device's endpoint uses local port %d after the reply, want %d", local, secondary)
+	}
+}
+
+// TestMPSendBuffersExplicitEndpoint checks that an empty endpoint list rejects
+// default-endpoint traffic while an explicitly addressed datagram still leaves.
+func TestMPSendBuffersExplicitEndpoint(t *testing.T) {
+	goroutineLeakCheck(t)
+
+	received, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { received.Close() })
+
+	cfg, _ := genConfigs(t)
+	dev := NewDevice(tuntest.NewChannelTUN().TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, "mpsend: "))
+	t.Cleanup(dev.Close)
+	if err := dev.IpcSet(cfg[0]); err != nil {
+		t.Fatalf("configure device: %v", err)
+	}
+	if err := dev.Up(); err != nil {
+		t.Fatalf("bring up device: %v", err)
+	}
+
+	peers := dev.GetPeers()
+	if len(peers) != 1 {
+		t.Fatalf("device has %d peers, want 1", len(peers))
+	}
+	peer := peers[0]
+	peer.SetEndpoints(nil)
+
+	err = peer.SendBuffers([][]byte{[]byte("dropped")}, nil)
+	if err == nil || !strings.Contains(err.Error(), "no known endpoints for peer") {
+		t.Fatalf("SendBuffers without an endpoint returned %v, want the no-endpoints error", err)
+	}
+
+	ep, err := dev.Bind().ParseEndpoint(received.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("endpoint for the receiver: %v", err)
+	}
+	if err := peer.SendBuffers([][]byte{[]byte("delivered")}, []conn.Endpoint{ep}); err != nil {
+		t.Fatalf("SendBuffers through the explicit endpoint: %v", err)
+	}
+
+	if err := received.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, _, err := received.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("datagram did not arrive: %v", err)
+	}
+	if got := string(buf[:n]); got != "delivered" {
+		t.Fatalf("receiver saw %q, want the explicitly addressed datagram", got)
+	}
+}
+
+// TestMPStagedExplicitEndpointAfterQuarantine stages a packet for an address
+// the peer knows while its endpoint list is empty: the handshake and the data
+// packet must reach the other device anyway.
+func TestMPStagedExplicitEndpointAfterQuarantine(t *testing.T) {
+	goroutineLeakCheck(t)
+
+	cfg, _ := genConfigs(t)
+	var pair testPair
+	for i := range pair {
+		p := &pair[i]
+		p.tun = tuntest.NewChannelTUN()
+		p.ip = netip.AddrFrom4([4]byte{1, 0, 0, byte(i + 1)})
+		p.dev = NewDevice(p.tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, fmt.Sprintf("mpq%d: ", i)))
+		if err := p.dev.IpcSet(cfg[i]); err != nil {
+			t.Fatalf("configure device %d: %v", i, err)
+		}
+		if err := p.dev.Up(); err != nil {
+			t.Fatalf("bring up device %d: %v", i, err)
+		}
+		t.Cleanup(p.dev.Close)
+	}
+
+	peers := pair[0].dev.GetPeers()
+	if len(peers) != 1 {
+		t.Fatalf("first device has %d peers, want 1", len(peers))
+	}
+	peer := peers[0]
+	// A quarantined link list is owned by the controller: nothing learned from
+	// the wire may repopulate it.
+	peer.endpoints.Lock()
+	peer.endpoints.disableRoaming = true
+	peer.endpoints.Unlock()
+	peer.SetEndpoints(nil)
+
+	ep, err := pair[0].dev.Bind().ParseEndpoint(fmt.Sprintf("127.0.0.1:%d", pair[1].dev.net.port))
+	if err != nil {
+		t.Fatalf("endpoint for the second device: %v", err)
+	}
+
+	msg := tuntest.Ping(pair[1].ip, pair[0].ip)
+	tce := pair[0].dev.NewTCElement()
+	tce.Padding = 0
+	start := MessageTransportHeaderSize
+	tce.Packet = tce.Buffer[start : start+len(msg)]
+	copy(tce.Packet, msg)
+	tce.ToPeer = peer
+	tce.ToEp = ep
+	tce.Priority = TcHighPriority
+	pair[0].dev.TCBatch([]*TCElement{tce}, NewTCState())
+
+	select {
+	case got := <-pair[1].tun.Inbound:
+		if !bytes.Equal(got, msg) {
+			t.Fatalf("second device got a different packet")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("staged packet never arrived through the explicit endpoint")
+	}
+
+	if got := len(peers[0].GetEndpoints()); got != 0 {
+		t.Fatalf("first device repopulated its endpoint list with %d entries", got)
 	}
 }
 

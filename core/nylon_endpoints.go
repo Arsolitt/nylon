@@ -210,18 +210,41 @@ func handleProbePing(n *Nylon, node state.NodeId, wgEndpoint conn.Endpoint) {
 		}
 	}
 	// create the missing links of this address: one per listen port, plus the
-	// arriving port when it is not one of ours
+	// arriving port when it is not one of ours. The source of a probe is
+	// decided by the wire, so the links a peer can grow this way are capped:
+	// rotating or spoofed sources must not enlarge the candidate list without
+	// bound.
 	address := wgEndpoint.DstIPPort().String()
 	for _, neigh := range n.RouterState.Neighbours {
 		if neigh.Id != node {
 			continue
+		}
+		if n.MaxLinkCandidates > 0 && len(neigh.Eps) >= n.MaxLinkCandidates {
+			n.Log.Debug("Dropping probe from unknown address", "addr", address, "node", node, "reason", "link candidates full")
+			return
 		}
 		arrivingPort := wgEndpoint.LocalPort()
 		ports := n.Port.LinkPorts()
 		if !slices.Contains(ports, arrivingPort) {
 			ports = append(ports, arrivingPort)
 		}
+		// When the remaining slots cannot hold every link, try the arriving
+		// port first: a warm probe must create its active link whenever one
+		// slot is left.
+		if n.MaxLinkCandidates > 0 && n.MaxLinkCandidates-len(neigh.Eps) < len(ports) {
+			ordered := make([]uint16, 0, len(ports))
+			ordered = append(ordered, arrivingPort)
+			for _, port := range ports {
+				if port != arrivingPort {
+					ordered = append(ordered, port)
+				}
+			}
+			ports = ordered
+		}
 		for _, port := range ports {
+			if n.MaxLinkCandidates > 0 && len(neigh.Eps) >= n.MaxLinkCandidates {
+				break
+			}
 			if slices.ContainsFunc(neigh.Eps, func(link state.Endpoint) bool {
 				nep := link.AsNylonEndpoint()
 				return nep.Address == address && nep.LocalPort == port

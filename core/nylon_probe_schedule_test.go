@@ -479,3 +479,23 @@ func TestSyncRecoversHeadFromColdFallback(t *testing.T) {
 		t.Fatalf("endpoints = %v after the head recovered, want it back", got)
 	}
 }
+
+func TestColdBootstrapDropsQuarantinedLink(t *testing.T) {
+	tun := tickTunables()
+	tun.ProbeHotLinks = 2
+	f := tickNew(t, tun)
+
+	first := f.link("203.0.113.90:1000", 10*time.Millisecond)
+	second := f.cold("203.0.113.91:1000")
+	f.neigh.Eps = []state.Endpoint{first, second}
+	f.advance(tun.LinkDeadThreshold + tickDeadMargin)
+	if !f.n.LinkPlanner.QuarantineSilent(f.neigh, &f.n.RouterTunables, f.clock.now) {
+		t.Fatal("silent link was not quarantined")
+	}
+	f.n.setColdBootstrap(tickPeer, []state.Endpoint{first, second})
+	f.sync()
+
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.91:1000")}) {
+		t.Fatalf("endpoints = %v, want quarantined link filtered out of cold bootstrap", got)
+	}
+}
