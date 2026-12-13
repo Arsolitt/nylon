@@ -23,6 +23,9 @@ func (n *Nylon) ApplyCentralConfig(cfg *state.CentralCfg) (ApplyResult, error) {
 	if err != nil {
 		return ApplyRejected, err
 	}
+	if err := state.LinkCandidateValidator(candidate, &n.LocalCfg); err != nil {
+		return ApplyRejected, err
+	}
 	if !candidate.IsRouter(n.Id) {
 		return ApplyRestartRequired, errors.New("local node is not a router in the new central config")
 	}
@@ -97,7 +100,9 @@ func (n *Nylon) reconcileRouterState(next *state.CentralCfg) error {
 			continue
 		}
 		// configure existing neighbours
-		reconcileConfiguredEndpoints(neigh, cfg.Endpoints, &n.RouterTunables)
+		if err := reconcileConfiguredEndpoints(neigh, cfg.Endpoints, n.Port, &n.RouterTunables); err != nil {
+			return err
+		}
 		neighs = append(neighs, neigh)
 		delete(desired, neigh.Id)
 	}
@@ -113,10 +118,9 @@ func (n *Nylon) reconcileRouterState(next *state.CentralCfg) error {
 		stNeigh := &state.Neighbour{
 			Id:     id,
 			Routes: make(map[netip.Prefix]state.NeighRoute),
-			Eps:    make([]state.Endpoint, 0, len(cfg.Endpoints)),
 		}
-		for _, ep := range cfg.Endpoints {
-			stNeigh.Eps = append(stNeigh.Eps, state.NewEndpoint(ep, false, nil, &n.RouterTunables))
+		if err := reconcileConfiguredEndpoints(stNeigh, cfg.Endpoints, n.Port, &n.RouterTunables); err != nil {
+			return err
 		}
 		neighs = append(neighs, stNeigh)
 	}
@@ -143,31 +147,45 @@ func (n *Nylon) reconcileRouterState(next *state.CentralCfg) error {
 	return nil
 }
 
-func reconcileConfiguredEndpoints(neigh *state.Neighbour, desired []string, t *state.RouterTunables) {
-	desiredAddresses := make(map[string]struct{}, len(desired))
-	for _, address := range desired {
-		desiredAddresses[address] = struct{}{}
+func reconcileConfiguredEndpoints(neigh *state.Neighbour, desired []string, ports state.PortSpec, t *state.RouterTunables) error {
+	addresses, err := state.ExpandEndpoints(desired)
+	if err != nil {
+		return err
+	}
+	linkPorts := ports.LinkPorts()
+	desiredLinks := make(map[state.LinkKey]struct{}, len(addresses)*len(linkPorts))
+	for _, address := range addresses {
+		for _, port := range linkPorts {
+			desiredLinks[state.LinkKey{Address: address, LocalPort: port}] = struct{}{}
+		}
 	}
 
-	eps := make([]state.Endpoint, 0, len(neigh.Eps)+len(desired))
-	seen := make(map[string]struct{}, len(desired))
+	eps := make([]state.Endpoint, 0, len(neigh.Eps)+len(desiredLinks))
+	seen := make(map[state.LinkKey]struct{}, len(desiredLinks))
 	for _, ep := range neigh.Eps {
-		nep := ep.AsNylonEndpoint()
 		if ep.IsRemote() {
 			eps = append(eps, ep)
 			continue
 		}
 		// only keep if desired
-		if _, ok := desiredAddresses[nep.Address]; ok {
+		key := ep.AsNylonEndpoint().LinkKey()
+		if _, ok := desiredLinks[key]; ok {
 			eps = append(eps, ep)
-			seen[nep.Address] = struct{}{}
+			seen[key] = struct{}{}
 		}
 	}
-	for _, address := range desired {
-		if _, ok := seen[address]; ok {
-			continue
+	for _, address := range addresses {
+		for _, port := range linkPorts {
+			key := state.LinkKey{Address: address, LocalPort: port}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			ep := state.NewEndpoint(address, false, nil, t)
+			ep.LocalPort = port
+			eps = append(eps, ep)
+			seen[key] = struct{}{}
 		}
-		eps = append(eps, state.NewEndpoint(address, false, nil, t))
 	}
 	neigh.Eps = eps
+	return nil
 }
