@@ -50,6 +50,8 @@ func newRootCmd() *cobra.Command {
 		awgVersion  string
 		outPath     string
 		verbose     bool
+		topology    string
+		outDir      string
 	)
 
 	cmd := &cobra.Command{
@@ -71,7 +73,7 @@ where plain-WireGuard peers must interoperate.`,
 		Version:      buildinfo.Version,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return run(presetName, random, protocol, mtu, underlayMTU, peerIds, compat, awgVersion, outPath, verbose)
+			return runWithOptions(presetName, random, protocol, mtu, underlayMTU, peerIds, compat, awgVersion, outPath, verbose, topologyOptions{manifestPath: topology, outDir: outDir})
 		},
 	}
 
@@ -85,6 +87,8 @@ where plain-WireGuard peers must interoperate.`,
 	cmd.Flags().StringVar(&awgVersion, "awg-version", defaultAWGVersion, "AWG wire generation to emit (2.0|3.0|3.1)")
 	cmd.Flags().StringVar(&outPath, "out", "", "write to FILE instead of stdout")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "log debug detail to stderr")
+	cmd.Flags().StringVar(&topology, "topology", "", "write per-router endpoints and per-node port fragments from a topology manifest")
+	cmd.Flags().StringVar(&outDir, "out-dir", "", "directory for the per-node fragments (required with --topology)")
 
 	return cmd
 }
@@ -92,8 +96,9 @@ where plain-WireGuard peers must interoperate.`,
 // peerFragment mirrors the CentralCfg/NodeCfg yaml shape so the output is
 // paste-ready and unmarshals into state.CentralCfg without noise fields.
 type peerFragment struct {
-	Id  string               `yaml:"id"`
-	Obf *state.ObfPeerParams `yaml:"obf,omitempty"`
+	Id        string               `yaml:"id"`
+	Endpoints []string             `yaml:"endpoints,omitempty"`
+	Obf       *state.ObfPeerParams `yaml:"obf,omitempty"`
 }
 
 type outputFragment struct {
@@ -102,6 +107,12 @@ type outputFragment struct {
 }
 
 func run(presetName string, random bool, protocol string, mtu, underlayMTU int, peerIds string, compat bool, awgVersion, outPath string, verbose bool) error {
+	return runWithOptions(presetName, random, protocol, mtu, underlayMTU, peerIds, compat, awgVersion, outPath, verbose, topologyOptions{})
+}
+
+// runWithOptions runs the generator; a zero topologyOptions keeps the
+// --peers behaviour.
+func runWithOptions(presetName string, random bool, protocol string, mtu, underlayMTU int, peerIds string, compat bool, awgVersion, outPath string, verbose bool, topology topologyOptions) error {
 	level, err := logging.Resolve("", verbose)
 	if err != nil {
 		return err
@@ -117,6 +128,20 @@ func run(presetName string, random bool, protocol string, mtu, underlayMTU int, 
 	version, err := amnezigo.ParseAWGVersion(awgVersion)
 	if err != nil {
 		return fmt.Errorf("--awg-version: %w", err)
+	}
+
+	var manifest topologyManifest
+	if topology.manifestPath != "" {
+		if peerIds != "" {
+			return fmt.Errorf("--peers cannot be combined with --topology: the manifest lists every router")
+		}
+		if topology.outDir == "" {
+			return fmt.Errorf("--out-dir is required with --topology")
+		}
+		manifest, err = readTopology(topology.manifestPath)
+		if err != nil {
+			return err
+		}
 	}
 
 	preset, err := amnezigo.GetPreset(presetName)
@@ -135,9 +160,15 @@ func run(presetName string, random bool, protocol string, mtu, underlayMTU int, 
 	budget := transportBudget{mtu: mtu, underlayMTU: underlayMTU}
 
 	var peers []string
-	for _, id := range strings.Split(peerIds, ",") {
-		if id = strings.TrimSpace(id); id != "" {
-			peers = append(peers, id)
+	if topology.manifestPath != "" {
+		for _, router := range manifest.Routers {
+			peers = append(peers, router.Id)
+		}
+	} else {
+		for _, id := range strings.Split(peerIds, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				peers = append(peers, id)
+			}
 		}
 	}
 
@@ -210,12 +241,22 @@ func run(presetName string, random bool, protocol string, mtu, underlayMTU int, 
 	}
 
 	frag := outputFragment{Obf: &profile}
-	for _, id := range peers {
-		pf := peerFragment{Id: id}
-		if peerParams != nil {
-			pf.Obf = peerParams[id]
+	if topology.manifestPath != "" {
+		for _, router := range manifest.Routers {
+			frag.Routers = append(frag.Routers, peerFragment{
+				Id:        router.Id,
+				Endpoints: router.Endpoints(),
+				Obf:       peerParams[router.Id],
+			})
 		}
-		frag.Routers = append(frag.Routers, pf)
+	} else {
+		for _, id := range peers {
+			pf := peerFragment{Id: id}
+			if peerParams != nil {
+				pf.Obf = peerParams[id]
+			}
+			frag.Routers = append(frag.Routers, pf)
+		}
 	}
 
 	output := outPath
@@ -230,10 +271,16 @@ func run(presetName string, random bool, protocol string, mtu, underlayMTU int, 
 	}
 
 	if outPath != "" {
-		return os.WriteFile(outPath, data, 0o644)
+		if err := os.WriteFile(outPath, data, 0o644); err != nil {
+			return err
+		}
+	} else if _, err := os.Stdout.Write(data); err != nil {
+		return err
 	}
-	_, err = os.Stdout.Write(data)
-	return err
+	if topology.manifestPath == "" {
+		return nil
+	}
+	return writeNodeFragments(topology.outDir, manifest.Routers)
 }
 
 // randomProfileAttempts bounds both redraw loops: generateRandomProfile
