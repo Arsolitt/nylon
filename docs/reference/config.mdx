@@ -12,7 +12,7 @@ Each node has its own `node.yaml` with local settings. Generate a keypair with `
 ```yaml title="node.yaml"
 key: 0NcrMcaS1tORCTA88L5ZPE+H6yUMV4e5vRp6iypnPW8= # private key (from `nylon key`)
 id: alice # must match this node's id in central.yaml
-port: 57175 # UDP port nylon listens on
+port: 57175 # UDP port nylon listens on (a scalar, or a list of ports and "min-max" ranges)
 
 # --- Optional fields below ---
 
@@ -50,6 +50,35 @@ post_down: []
 The `tun_*` fields size the TUN datapath and apply on Linux only; every other platform keeps the single-queue path. `tun_queues` drains the interface from several queues in parallel — the kernel steers each flow to one queue, so per-flow packet order is preserved and more queues mean more CPU parallelism for the drain. `tun_txqueuelen` is the kernel burst buffer the daemon reads from (one packet per unit, roughly 1.4 KB of kernel memory per queue at MTU 1420); it is programmed at interface creation and only takes effect when more than one queue is created. `tun_backpressure` asks the kernel to stop dropping when a queue is full and let the qdisc queue instead, trading dropped packets for added latency; it needs kernel >= 6.15 and is otherwise a silent no-op. Both counts are validated when the config is loaded: `tun_queues` must be 1–32 and `tun_txqueuelen` 0–1048576.
 
 When you set `dynamic_prefixes_dir`, the nylon daemon watches that directory and announces prefixes from JSON files that local writers (scripts, Kubernetes sidecars, the nylon-lb agent) place there. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the file contract.
+
+### Listen ports
+
+`port` takes a single UDP port or a list that mixes ports and inclusive `"min-max"` ranges:
+
+```yaml title="node.yaml (one port)"
+port: 57175
+```
+
+```yaml title="node.yaml (several ports)"
+port: [57175, 24400-24410] # 57175 is the primary; 24400 through 24410 are secondary
+```
+
+- The first entry is the primary port: it stays the fallback source port and the value reported as `listen_port`.
+- A node listens on at most 32 ports. Every port must be between 1 and 65535 and may appear only once.
+- All ports are bound at startup, and a changed list needs a restart — a config reload does not rebind the sockets.
+- On Linux, secondary sockets use a receive batch of 16 buffers instead of the primary's 128, so a secondary socket holds about 1 MiB of receive buffers against about 8 MiB for the primary.
+
+### Router tunables
+
+`router_tunables` overrides router defaults for this node. The three keys that shape multi-port probing:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `probe_hot_links` | `4` | Hot links kept and probed every `probe_delay` per neighbour; the rest of the candidate space is explored more slowly. Must be at least `1`. |
+| `max_link_candidates` | `512` | Upper bound on this node's listen ports times one neighbour's expanded endpoint ports. Must be at least `1`. |
+| `link_quarantine_max_delay` | `1h` | Ceiling of the retry backoff for a link that went silent. Must be greater than `0` and at least `probe_recovery_delay` (default `1.5s`). |
+
+A node whose product exceeds `max_link_candidates` fails validation with `router <peer> has <n> link candidates (<ports> listen ports x <endpoints> endpoint ports), more than max_link_candidates = <cap>`; the check runs per neighbour at startup and on every config apply.
 
 ---
 
@@ -123,6 +152,7 @@ routers:
     endpoints:
       - "123.123.123.123:57175" # multiple endpoints; nylon picks the best one dynamically
       - "123.123.123.124:57175"
+      - "123.123.123.124:45300-45320" # a "min-max" range adds one candidate per port
 
 # --- Clients ---
 # Passive WireGuard clients that don't run nylon. Only static prefixes allowed.
@@ -218,6 +248,20 @@ timestamp: 1740832962209309000
 A `metric` override replaces only the healthy-path metric. On a `ping` entry the prefix still starts retracted and still retracts after `max_failures` consecutive failures; while probes succeed, the fixed value is advertised instead of the measured RTT. On an `http` entry the override replaces only the healthy request-duration metric, and failures still retract. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the full behavior.
 
 The `obf` profile and the per-node `i1`-`i5` specs are normally produced by `nylon-genesis`, which picks viable header ranges automatically. See [Obfuscation](/guides/obfuscation) for the wire-format background and [Genesis](/guides/genesis) for the generation workflow.
+
+### Endpoint port ranges
+
+The port position of a `routers[].endpoints` entry accepts an inclusive `"min-max"` range:
+
+```yaml title="central.yaml (endpoint range)"
+routers:
+  - id: bob
+    endpoints:
+      - "198.51.100.7:45288"
+      - "198.51.100.7:45300-45320"
+```
+
+Every port of a range becomes one endpoint of that neighbour, so this node's candidate links to it are those endpoints crossed with this node's own `port` list; `max_link_candidates` caps the product. A range is accepted only in `routers[].endpoints` — a range anywhere else fails with `a port range is only allowed in routers[].endpoints`. Resolution stays per host: all ports of a host share one DNS lookup. An SRV record outranks the explicit port of every endpoint of its host, including the ports of a range, so a node that publishes `_nylon._udp.<host>` resolves to the record's port for the whole range — list explicit ports instead when the port set matters.
 
 ---
 

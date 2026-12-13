@@ -100,7 +100,7 @@ Under the hood, nylon implements the machinery of the [Babel routing protocol (R
 
 - **Multi-hop Routing**: Traffic flows through the lowest-latency path across your mesh. Unlike Tailscale, Nebula, or ZeroTier, nodes don't need to be directly reachable from each other. Nylon forwards through intermediate hops automatically.
 - **No Coordination Server**: No SaaS dependency, no single control-plane. Nodes exchange routes directly over the same WireGuard tunnel that carries your data.
-- **Single Daemon Binary, Single Port**: One statically-linked daemon binary, one UDP port (set `port` in node.yaml — there is no code default; `57175` is the convention and the fallback for endpoints without a port), one YAML config per node (node.yaml), plus the shared central.yaml, which the daemon can bootstrap from node.yaml's `dist` block on first start. That's all a node runs. Optional companion tools: `nylon-genesis` as a raw binary in the same release (generates the mesh-wide `obf` profile and per-node I1-I5 obfuscation parameters) and `nylon-lb` as a container image only (anycast LoadBalancer VIPs).
+- **Single Daemon Binary, One Port or Many**: One statically-linked daemon binary and one YAML config per node (node.yaml) plus the shared central.yaml, which the daemon can bootstrap from node.yaml's `dist` block on first start. A node listens on a single UDP port or a list of up to 32 — a scalar, or a list mixing ports and `"min-max"` ranges, the first being the primary — and chooses the local-port/neighbour-endpoint pair per neighbour, so a blocked 4-tuple is abandoned and retried later. Set `port` in node.yaml — there is no code default; `57175` is the convention and the fallback for endpoints without a port. That's all a node runs. Optional companion tools: `nylon-genesis` as a raw binary in the same release (generates the mesh-wide `obf` profile, per-node I1-I5 obfuscation parameters, and topology-derived port fragments) and `nylon-lb` as a container image only (anycast LoadBalancer VIPs).
 - **WireGuard Client Compatibility**: On meshes running the vanilla compatibility profile, stock WireGuard clients (iOS, Android, Windows) join with zero extra software, and mobile clients roam between gateways seamlessly. Obfuscated (AmneziaWG) profiles change the handshake format, so stock clients cannot connect to obfuscated nodes — see [Traffic Obfuscation](/guides/obfuscation).
 - **Native WireGuard Speeds**: Data-plane runs entirely in `wireguard-go` (polyamide), so forwarded traffic stays on the WireGuard data path with no extra proxy hop.
 
@@ -466,6 +466,8 @@ If you've ever used BitTorrent, this is the same as being **"connectable."** Jus
    - **Protocol**: `UDP`
    - **Internal IP**: The local IP address of the machine running nylon.
 
+   If the node listens on more than one port (`port: [57175, 24400-24410]`), create one rule per listen port. The external and internal ports may differ, as long as the endpoint in `central.yaml` names the external one.
+
 2. **Handle Dynamic IPs (DDNS)**
 
    If your home or office has a dynamic public IP address, you should use a **Dynamic DNS (DDNS)** service. This ensures that even when your IP changes, other nodes can still find you.
@@ -486,13 +488,22 @@ If you've ever used BitTorrent, this is the same as being **"connectable."** Jus
          - 10.0.0.1
    ```
 
+   If the node behind the forward listens on several ports, write a range instead of one line:
+
+   ```yaml
+   routers:
+     - id: home-server
+       endpoints:
+         - "home.example.com:24400-24410" # one candidate per port, 24400 through 24410
+   ```
+
    Alternatively, publish the node as a DNS SRV record. When nylon resolves an endpoint hostname, it first looks up a `_nylon._udp.<hostname>` SRV record; if one exists, the record's target and port are used, taking precedence over the hostname's A/AAAA records. The forwarded port then lives in DNS instead of `central.yaml`, so it can be changed by updating the record alone:
 
    ```text
    _nylon._udp.home.example.com. 0 IN SRV 10 10 57175 home.example.com.
    ```
 
-   The SRV target must itself have an A/AAAA record, and the record is looked up again on every endpoint re-resolution, so DDNS-style updates to it are picked up automatically.
+   The SRV target must itself have an A/AAAA record, and the record is looked up again on every endpoint re-resolution, so DDNS-style updates to it are picked up automatically. One SRV record carries one port and outranks the explicit port of every endpoint of its host, including the ports of a range, so a node that must stay reachable on several ports should be listed with explicit endpoints instead of an SRV record.
 
    :::tip
    Nylon re-resolves DNS endpoints automatically: a background sweep runs every 15 seconds and a resolved address is cached for 1 minute, so a DDNS record change is picked up within about 15 seconds once the cached value is older than a minute. While a refresh is in flight (DNS queries time out after 5 seconds) and after a dropped link, nodes keep using the last known good address until a refresh succeeds.
@@ -508,13 +519,13 @@ If you've ever used BitTorrent, this is the same as being **"connectable."** Jus
 **No.** Nylon only needs *at least one* node with a public endpoint (either via port forwarding or a public static IP) to act as a point of entry for the mesh. However, the more nodes that have open ports, the more connected and resilient your network becomes.
 
 ### What if I use a different port?
-If you use a custom port, you should configure it in your `node.yaml` (for local port), specify it in the `endpoints` section of your node in `central.yaml` (for forwarded port), and update your router's port forwarding rule accordingly.
+If you use custom ports, configure the full list in your `node.yaml` (the local listen ports), forward each one, and list the external ports — individually or as a range — in the `endpoints` section of your node in `central.yaml`.
 
 **node.yaml**
 
 ```yaml
 id: my-node
-port: 12345 # This should match the internal port you forwarded
+port: [12345, 24400-24410] # local listen ports; the first is the primary
 ```
 
 **central.yaml**
@@ -524,7 +535,7 @@ routers:
   - id: my-node
     ...
     endpoints:
-      - "home.example.com:12345" # This should match the external port you forwarded
+      - "home.example.com:45300-45320" # one candidate per external port
 ```
 
 :::note
@@ -615,9 +626,9 @@ All metric names start with `nylon_`.
 | `nylon_wireguard_peer_receive_bytes_total` | Counter | `peer` | WireGuard bytes received from a peer. |
 | `nylon_wireguard_peer_latest_handshake_seconds` | Gauge | `peer` | Unix time of the peer's latest WireGuard handshake, or `0` before the first handshake. |
 | `nylon_device_send_errors_total` | Counter | `reason` | Packet batches the device failed to send. `message_too_long` means a full-size packet exceeds the underlay MTU; `unreachable` and `other` complete the set. |
-| `nylon_endpoint_active` | Gauge | `peer`, `endpoint` | `1` when the endpoint is active, otherwise `0`. |
-| `nylon_endpoint_metric` | Gauge | `peer`, `endpoint` | Current Babel endpoint metric: quantised RTT in microseconds multiplied by the packet-loss factor. |
-| `nylon_endpoint_rtt_seconds` | Gauge | `peer`, `endpoint` | Filtered endpoint round-trip time in seconds. |
+| `nylon_endpoint_active` | Gauge | `peer`, `endpoint`, `local_port` | `1` when the endpoint is active, otherwise `0`. |
+| `nylon_endpoint_metric` | Gauge | `peer`, `endpoint`, `local_port` | Current Babel endpoint metric: quantised RTT in microseconds multiplied by the packet-loss factor. |
+| `nylon_endpoint_rtt_seconds` | Gauge | `peer`, `endpoint`, `local_port` | Filtered endpoint round-trip time in seconds. |
 | `nylon_route_metric` | Gauge | `prefix`, `router`, `next_hop` | Metric of a selected Babel route. |
 | `nylon_route_switch_total` | Counter | `prefix` | Committed next-hop changes for a selected Babel route. |
 | `nylon_route_switch_delta_bucket` | Counter | `prefix`, `le` | Committed route switches by metric delta (old-new, microseconds), cumulative buckets. Switches from an infinite (lost) old metric are excluded. |
@@ -626,6 +637,8 @@ All metric names start with `nylon_`.
 | `nylon_route_switch_reasons_total` | Counter | `prefix`, `reason` | Route switch decisions by reason: better_metric, reinsert_after_loss, first_route, seqno_change. |
 
 The route-switch series explain every increment of `nylon_route_switch_total`. `nylon_route_switch_delta_bucket` is a cumulative histogram of the signed metric delta `old - new` in microseconds, positive when the new path is cheaper, with `le` bounds of `-5000`, `-2000`, `-1000`, `-500`, `-250`, `-100`, `-50`, `0`, `50`, `100`, `250`, `500`, `1000`, `2000`, `5000` and `+Inf`; `nylon_route_switch_delta_sum` and `nylon_route_switch_delta_count` carry its sum and count. A switch away from an infinite (lost) old metric has no delta: it counts in `nylon_route_switch_total` and `nylon_route_switch_reasons_total` but not in the delta series. The same decisions are logged as `route_switched` records at `info` level: once per committed next-hop change, and once when a neighbour route is first selected for a prefix, with reason `first_route`. In those records `hops_old` and `hops_new` are `1` when the route's origin is a direct neighbour and `0` for a transit path — the protocol carries no hop depth, so `0` means transit of unknown depth.
+
+The endpoint series carry a `local_port` label next to `peer` and `endpoint`: it is the listen port the node sends from, so one neighbour address appears once per local port that carries a link. The status response names the same fields: `listen_ports` repeats every listen port with the primary first (`listen_port` stays the primary), and each endpoint carries its `local_port`. `nylon status` renders them as `listening ports` and a `local port` column after each address.
 
 For example, alert when a node cannot be scraped or when a peer has not completed a handshake in the last five minutes:
 
@@ -754,6 +767,16 @@ The socket is named after the daemon's real interface (`<iface>.sock` under `/va
 | `nylon verify <central-config>` | Validate configs without starting the daemon (`--node <node-config>` also checks a node config); prints `Config is valid` or `Error: <reason>`. |
 
 `status`, `probe`, and `trace` accept `-i/--interface` (default `nylon`); `status` and `probe` also accept `--json` for machine-readable output; `reload` accepts `-i/--interface` and `--json` as well (with `--json` it prints the raw response as JSON). `trace` accepts no other flags.
+
+## Multi-port links
+
+On a node with more than one listen port, every neighbour has one link per (local port, endpoint) pair. `nylon status` lists the listen ports as `listening ports`, primary first, and gives each endpoint row a `local port` after its `address`.
+
+A pair that stops passing traffic looks like an endpoint that stays inactive while its retry gap grows. A link is declared dead after `link_dead_threshold` (5 s) of silence, leaves the WireGuard endpoint list at once, and is retried with a jittered exponential backoff: the first gaps are 1.5–3 s, 3–6 s, 6–12 s, 12–24 s and 24–48 s — about 95 s in total — then doubling up to `link_quarantine_max_delay` (1 h). A reply resets the link to the normal one-second probe. Because a silent pair receives no packet at all, a blocked 4-tuple is not kept alive by retries; the price is that a peer outage longer than about a minute waits for the next backoff step.
+
+While at least one pair to a neighbour is alive, dead detection stays within `link_dead_threshold`; the remaining pairs are explored one at a time per `probe_discovery_delay` (10 s), so rediscovery after a block depends on how many candidates remain. With no live pair, the node probes up to `probe_hot_links` (4) cold candidates per second.
+
+If startup fails with `router <peer> has <n> link candidates (<ports> listen ports x <endpoints> endpoint ports), more than max_link_candidates = 512`, the node's listen ports times one neighbour's endpoint ports exceed the cap: shrink the endpoint range, lower the listen count, or raise `max_link_candidates`.
 
 ## Debug flags
 
@@ -987,9 +1010,9 @@ url: /guides/genesis
 ---
 # Config Genesis
 
-`nylon-genesis` is the internal companion tool that generates obfuscation parameters for a nylon mesh. It asks the [amnezigo](/guides/development) parameter oracle for a validated shared profile, generates per-node handshake camouflage, and writes the result as a paste-ready YAML fragment for your `central.yaml`: a top-level `obf:` block plus `routers:` entries that carry only `id` and `obf`.
+`nylon-genesis` is the internal companion tool that generates obfuscation parameters for a nylon mesh. It asks the [amnezigo](/guides/development) parameter oracle for a validated shared profile, generates per-node handshake camouflage, and writes the result as a paste-ready YAML fragment for your `central.yaml`: a top-level `obf:` block plus `routers:` entries that carry only `id` and `obf`. With `--topology` it also derives each router's `endpoints` and each node's local `port` list from a mesh manifest — see [Topology mode](#topology-mode).
 
-The tool generates obfuscation parameters only. WireGuard keys are a separate concern handled by `nylon key` — see [Getting started](/guides/getting-started).
+Apart from those port fragments, the tool generates no keys: WireGuard keys are a separate concern handled by `nylon key` — see [Getting started](/guides/getting-started).
 
 ## What nylon-genesis generates
 
@@ -998,7 +1021,7 @@ Every run emits one fragment with two parts:
 - A mesh-wide shared profile under `obf:` — the junk (`jc`, `jmin`, `jmax`), padding sizes (`s1`–`s4`), and message-type header ranges (`h1`–`h4`) that every node in the mesh must share. An AWG 3.1 run (the default) also emits the four optional 3.1 keys: `header_protection_key`, `content_padding_addition`, `random_trailers` and `disable_cookies`.
 - One `routers:` entry per node you list, each carrying only that node's `id` and its sender-local `obf` block with `i1`–`i5` CPS strings.
 
-The fragment unmarshals cleanly into the central config structure, but it does not merge itself — you paste it into `central.yaml` by hand (see [Generate a profile](#generate-a-profile)). The shared profile is mesh-uniform by construction: one oracle call fixes S/H/J for the whole mesh, and every node receives every peer's `i1`–`i5` spec through the central config while sending only with its own.
+The fragment unmarshals cleanly into the central config structure, but it does not merge itself — you paste it into `central.yaml` by hand (see [Generate a profile](#generate-a-profile)). In topology mode it additionally writes one local-config fragment per router to `--out-dir`; see [Topology mode](#topology-mode). The shared profile is mesh-uniform by construction: one oracle call fixes S/H/J for the whole mesh, and every node receives every peer's `i1`–`i5` spec through the central config while sending only with its own.
 
 The following output is the real committed fixture from this repository (`e2e/testdata/obf-profile.yaml`), generated with `--awg-version 2.0` from the command shown in Step 6. Each additional id you pass to `--peers` appends another entry with the same shape:
 
@@ -1047,6 +1070,63 @@ obf:
 ```
 
 For the meaning of each field, see [Obfuscation](/guides/obfuscation).
+
+## Topology mode
+
+`--topology` turns a mesh manifest into the port plumbing: the central fragment gains every router's `endpoints`, and each router also gets a local-config fragment with its listen ports. The manifest lists each router once:
+
+```yaml
+routers:
+  - id: ruf
+    address: 203.0.113.7
+    ports: [24445, 24460-24470]
+  - id: flb
+    address: flb.example.org
+    ports: [45288, 45300-45320]
+```
+
+- `ports` is the single source of truth: it becomes both the router's `endpoints` and the node's local `port` list. The syntax matches `port` — integers mixed with `"min-max"` ranges, at most 32 ports, the first entry primary.
+- `id` follows the node-ID rules and must not contain `/` or `\`, because it names the output file; ids must be unique.
+- `address` must be a bare host or IP — no port and no scheme, since every generated endpoint appends `:<port>`.
+- `ports` must not be empty.
+
+Run it with `--out-dir` (required) and, optionally, `--out` for the central fragment:
+
+```bash
+bin/nylon-genesis --topology mesh.yaml --out-dir fragments --out central-fragment.yaml
+```
+
+`--peers` cannot be combined with `--topology`, because the manifest already lists every router. Every profile flag (`--preset`, `--random`, `--protocol`, `--mtu`, `--underlay-mtu`, `--awg-version`, `--compat`) applies as usual.
+
+The command writes two kinds of file:
+
+- The central fragment (stdout by default, or `--out`) carries `obf` plus one `routers:` entry per router with `id`, `endpoints`, and that router's `obf`. Endpoints are `<address>:<port>` for every port in ascending order, with an IPv6 address in brackets:
+
+  ```yaml
+  routers:
+  - id: ruf
+    endpoints:
+    - 203.0.113.7:24445
+    - 203.0.113.7:24460
+    - 203.0.113.7:24461
+    # ... the remaining ruf ports
+    obf:
+      protocol: random
+      i1: <b 0x41a84b9c9357ff><t><rd 23><r 38>
+      # ... generated per-node obf block
+  ```
+
+- One `<out-dir>/<id>.yaml` per router, holding only `port:` — a scalar for a single port, a list otherwise:
+
+  ```yaml
+  port:
+  - 24445
+  - 24460
+  - 24461
+  # ... the remaining ruf ports
+  ```
+
+Neither file merges itself: the generated `routers:` entries carry no `pubkey` or `addresses`, so merge `endpoints` and `obf` into the existing router entries, and merge each node fragment's `port` into that node's `node.yaml`.
 
 ## Build the tool first
 
@@ -1152,6 +1232,8 @@ make build
 | `--mtu` | `0` | MTU the mesh's nodes run with; bounds the generated I-packet sizes and feeds the transport budget, so `mtu + s4 + 63` must fit `--underlay-mtu`. `0` uses the preset's MTU. |
 | `--underlay-mtu` | `1500` | MTU of the path between nylon nodes; generation fails when `mtu + s4 + 63` exceeds it. |
 | `--peers` | empty | Comma-separated node ids to generate per-node I1–I5 for. |
+| `--topology` | empty | Read a topology manifest and generate each router's `endpoints` plus one per-node `port` fragment instead of using `--peers`; cannot be combined with `--peers`. |
+| `--out-dir` | empty | Directory the per-node `<id>.yaml` port fragments are written to; required with `--topology`. The central fragment still goes to stdout or `--out`. |
 | `--awg-version` | `3.1` | Wire generation to emit: `2.0`, `3.0`, or `3.1`. `3.0` adds header protection and the content-padding range; `3.1` also takes the preset's random trailers and cookie suppression. No effect on `--compat` output. |
 | `--compat` | `false` | Emit the fixed vanilla-compat profile; the output does not depend on `--preset`, `--protocol`, or `--awg-version`, but all three are still validated. |
 | `--out` | stdout | Write to `FILE` instead of stdout (file mode `0644`). |
@@ -1578,7 +1660,7 @@ Each node has its own `node.yaml` with local settings. Generate a keypair with `
 ```yaml
 key: 0NcrMcaS1tORCTA88L5ZPE+H6yUMV4e5vRp6iypnPW8= # private key (from `nylon key`)
 id: alice # must match this node's id in central.yaml
-port: 57175 # UDP port nylon listens on
+port: 57175 # UDP port nylon listens on (a scalar, or a list of ports and "min-max" ranges)
 
 # --- Optional fields below ---
 
@@ -1616,6 +1698,35 @@ post_down: []
 The `tun_*` fields size the TUN datapath and apply on Linux only; every other platform keeps the single-queue path. `tun_queues` drains the interface from several queues in parallel — the kernel steers each flow to one queue, so per-flow packet order is preserved and more queues mean more CPU parallelism for the drain. `tun_txqueuelen` is the kernel burst buffer the daemon reads from (one packet per unit, roughly 1.4 KB of kernel memory per queue at MTU 1420); it is programmed at interface creation and only takes effect when more than one queue is created. `tun_backpressure` asks the kernel to stop dropping when a queue is full and let the qdisc queue instead, trading dropped packets for added latency; it needs kernel >= 6.15 and is otherwise a silent no-op. Both counts are validated when the config is loaded: `tun_queues` must be 1–32 and `tun_txqueuelen` 0–1048576.
 
 When you set `dynamic_prefixes_dir`, the nylon daemon watches that directory and announces prefixes from JSON files that local writers (scripts, Kubernetes sidecars, the nylon-lb agent) place there. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the file contract.
+
+### Listen ports
+
+`port` takes a single UDP port or a list that mixes ports and inclusive `"min-max"` ranges:
+
+```yaml
+port: 57175
+```
+
+```yaml
+port: [57175, 24400-24410] # 57175 is the primary; 24400 through 24410 are secondary
+```
+
+- The first entry is the primary port: it stays the fallback source port and the value reported as `listen_port`.
+- A node listens on at most 32 ports. Every port must be between 1 and 65535 and may appear only once.
+- All ports are bound at startup, and a changed list needs a restart — a config reload does not rebind the sockets.
+- On Linux, secondary sockets use a receive batch of 16 buffers instead of the primary's 128, so a secondary socket holds about 1 MiB of receive buffers against about 8 MiB for the primary.
+
+### Router tunables
+
+`router_tunables` overrides router defaults for this node. The three keys that shape multi-port probing:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `probe_hot_links` | `4` | Hot links kept and probed every `probe_delay` per neighbour; the rest of the candidate space is explored more slowly. Must be at least `1`. |
+| `max_link_candidates` | `512` | Upper bound on this node's listen ports times one neighbour's expanded endpoint ports. Must be at least `1`. |
+| `link_quarantine_max_delay` | `1h` | Ceiling of the retry backoff for a link that went silent. Must be greater than `0` and at least `probe_recovery_delay` (default `1.5s`). |
+
+A node whose product exceeds `max_link_candidates` fails validation with `router <peer> has <n> link candidates (<ports> listen ports x <endpoints> endpoint ports), more than max_link_candidates = <cap>`; the check runs per neighbour at startup and on every config apply.
 
 ---
 
@@ -1689,6 +1800,7 @@ routers:
     endpoints:
       - "123.123.123.123:57175" # multiple endpoints; nylon picks the best one dynamically
       - "123.123.123.124:57175"
+      - "123.123.123.124:45300-45320" # a "min-max" range adds one candidate per port
 
 # --- Clients ---
 # Passive WireGuard clients that don't run nylon. Only static prefixes allowed.
@@ -1784,6 +1896,20 @@ timestamp: 1740832962209309000
 A `metric` override replaces only the healthy-path metric. On a `ping` entry the prefix still starts retracted and still retracts after `max_failures` consecutive failures; while probes succeed, the fixed value is advertised instead of the measured RTT. On an `http` entry the override replaces only the healthy request-duration metric, and failures still retract. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the full behavior.
 
 The `obf` profile and the per-node `i1`-`i5` specs are normally produced by `nylon-genesis`, which picks viable header ranges automatically. See [Obfuscation](/guides/obfuscation) for the wire-format background and [Genesis](/guides/genesis) for the generation workflow.
+
+### Endpoint port ranges
+
+The port position of a `routers[].endpoints` entry accepts an inclusive `"min-max"` range:
+
+```yaml
+routers:
+  - id: bob
+    endpoints:
+      - "198.51.100.7:45288"
+      - "198.51.100.7:45300-45320"
+```
+
+Every port of a range becomes one endpoint of that neighbour, so this node's candidate links to it are those endpoints crossed with this node's own `port` list; `max_link_candidates` caps the product. A range is accepted only in `routers[].endpoints` — a range anywhere else fails with `a port range is only allowed in routers[].endpoints`. Resolution stays per host: all ports of a host share one DNS lookup. An SRV record outranks the explicit port of every endpoint of its host, including the ports of a range, so a node that publishes `_nylon._udp.<host>` resolves to the record's port for the whole range — list explicit ports instead when the port set matters.
 
 ---
 
@@ -2186,7 +2312,7 @@ A curated list of traps that bite operators and config authors — surprising de
 - **Metric values are microseconds, quantised.** `HopCost` alone is `200`, and a real 0.7 ms link rounds to `750`: `DurationToMetric` rounds metrics to 250 µs buckets, and a challenger must beat the committed route by `RouteSwitchMinImprovement` (default `500`, yaml `router_tunables.route_switch_min_improvement`, `0` disables) in addition to the relative deadband. Until an endpoint has `MinimumConfidenceWindow = 15` samples (15 seconds at 1-second probes) it is scored pessimistically at 1 second (`1,000,000`); a measured ping of 0 is clamped to `100us` before quantising; `INF` is `4294967295`, with saturation at `INF - 1`.
 - **Packet loss multiplies the link metric.** `nylon_endpoint_metric` is the quantised RTT times `min(1 + gain·p/(1−p), cap)`, where `p` is a sustained probe-loss estimate (an EWMA with a two-minute time constant — one timed-out probe reads as 0.83% loss), `gain` is `LossMetricGain` (default `10`, yaml `router_tunables.loss_metric_gain`, `0` disables the factor; it replaces the linear `loss_penalty_gain`, which no longer exists) and `cap` is `LossMetricCap` (default `10`, at least `1`, yaml `router_tunables.loss_metric_cap`). On a 10 ms link that is 1% → 1.10×, 2% → 1.20×, 5% → 1.53×, 10% → 2.11×, 20% → 3.5×, 39% → 7.4×; a link with RTT under 125 µs (metric `0`) is charged the factor on one 250 µs bucket. The factor applies only once the endpoint has `MinimumConfidenceWindow` probe samples, and probe success below `LossDemotionThreshold` (`0.4`) still yields `INF` regardless of it. The factor feeds the selection rules, it does not bypass them: a clean path of equal latency displaces a lossy one once the factor reaches `LinkSwitchDeadband` and the gain clears `RouteSwitchMinImprovement` — sustained loss of about 4.8% under a deadband of 1.5 (base RTT ≈ 1 ms or more for the 500 µs floor), about 1% under the 1.1 default.
 
-- **Timing you must wait out.** A link is declared dead only after `LinkDeadThreshold = 5s` of silence, because probes are fire-and-forget (every 1 second, with no per-probe timeout). Inactive-endpoint recovery probes run every 1.5 seconds, discovery probes every 10 seconds, and state recomputes on probe replies and on GC every 1 second. When a source has no feasible route, starvation recovery broadcasts seqno requests every 100 ms at hop count 64 (deduped for 3 seconds), so routes can flap for seconds while the sequence-number cycle resolves.
+- **Timing you must wait out.** A link is declared dead only after `LinkDeadThreshold = 5s` of silence, because probes are fire-and-forget (hot links every 1 second with a per-link random offset, and no per-probe timeout). A link that went silent is quarantined: it leaves the WireGuard endpoint list immediately and is retried with a jittered exponential backoff, uniform in `[d(k), d(k+1)]` with `d(k) = min(probe_recovery_delay · 2^k, link_quarantine_max_delay)`, so the first gaps are 1.5–3, 3–6, 6–12, 12–24 and 24–48 seconds — about 95 s in total — before doubling towards the 1-hour cap; a reply resets the link. While no hot link is alive the planner bursts up to `probe_hot_links` (4) cold candidates per second; otherwise it explores one cold candidate per `probe_discovery_delay` (10 s) per neighbour. State recomputes on probe replies and on GC every 1 second. When a source has no feasible route, starvation recovery broadcasts seqno requests every 100 ms at hop count 64 (deduped for 3 seconds), so routes can flap for seconds while the sequence-number cycle resolves.
 
 - **Nylon is not Babel-on-the-wire.** It increases its own seqno by more than one on a seqno request (a documented RFC 8966 deviation, because it does not persist seqno state), and its control plane is a custom protobuf `Ny` message (protocol 8) — do not expect interoperability with other Babel implementations. Control messages coalesce into bundles up to `SafeMTU = 1200` and are sent high-priority; a single oversized message is still sent, fragmented.
 

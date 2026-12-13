@@ -5,9 +5,9 @@ sidebar:
   order: 7
 ---
 
-`nylon-genesis` is the internal companion tool that generates obfuscation parameters for a nylon mesh. It asks the [amnezigo](/guides/development) parameter oracle for a validated shared profile, generates per-node handshake camouflage, and writes the result as a paste-ready YAML fragment for your `central.yaml`: a top-level `obf:` block plus `routers:` entries that carry only `id` and `obf`.
+`nylon-genesis` is the internal companion tool that generates obfuscation parameters for a nylon mesh. It asks the [amnezigo](/guides/development) parameter oracle for a validated shared profile, generates per-node handshake camouflage, and writes the result as a paste-ready YAML fragment for your `central.yaml`: a top-level `obf:` block plus `routers:` entries that carry only `id` and `obf`. With `--topology` it also derives each router's `endpoints` and each node's local `port` list from a mesh manifest — see [Topology mode](#topology-mode).
 
-The tool generates obfuscation parameters only. WireGuard keys are a separate concern handled by `nylon key` — see [Getting started](/guides/getting-started).
+Apart from those port fragments, the tool generates no keys: WireGuard keys are a separate concern handled by `nylon key` — see [Getting started](/guides/getting-started).
 
 ## What nylon-genesis generates
 
@@ -16,7 +16,7 @@ Every run emits one fragment with two parts:
 - A mesh-wide shared profile under `obf:` — the junk (`jc`, `jmin`, `jmax`), padding sizes (`s1`–`s4`), and message-type header ranges (`h1`–`h4`) that every node in the mesh must share. An AWG 3.1 run (the default) also emits the four optional 3.1 keys: `header_protection_key`, `content_padding_addition`, `random_trailers` and `disable_cookies`.
 - One `routers:` entry per node you list, each carrying only that node's `id` and its sender-local `obf` block with `i1`–`i5` CPS strings.
 
-The fragment unmarshals cleanly into the central config structure, but it does not merge itself — you paste it into `central.yaml` by hand (see [Generate a profile](#generate-a-profile)). The shared profile is mesh-uniform by construction: one oracle call fixes S/H/J for the whole mesh, and every node receives every peer's `i1`–`i5` spec through the central config while sending only with its own.
+The fragment unmarshals cleanly into the central config structure, but it does not merge itself — you paste it into `central.yaml` by hand (see [Generate a profile](#generate-a-profile)). In topology mode it additionally writes one local-config fragment per router to `--out-dir`; see [Topology mode](#topology-mode). The shared profile is mesh-uniform by construction: one oracle call fixes S/H/J for the whole mesh, and every node receives every peer's `i1`–`i5` spec through the central config while sending only with its own.
 
 The following output is the real committed fixture from this repository (`e2e/testdata/obf-profile.yaml`), generated with `--awg-version 2.0` from the command shown in [Step 6](#step-6-run-the-tool). Each additional id you pass to `--peers` appends another entry with the same shape:
 
@@ -65,6 +65,63 @@ obf:
 ```
 
 For the meaning of each field, see [Obfuscation](/guides/obfuscation).
+
+## Topology mode
+
+`--topology` turns a mesh manifest into the port plumbing: the central fragment gains every router's `endpoints`, and each router also gets a local-config fragment with its listen ports. The manifest lists each router once:
+
+```yaml title="mesh.yaml"
+routers:
+  - id: ruf
+    address: 203.0.113.7
+    ports: [24445, 24460-24470]
+  - id: flb
+    address: flb.example.org
+    ports: [45288, 45300-45320]
+```
+
+- `ports` is the single source of truth: it becomes both the router's `endpoints` and the node's local `port` list. The syntax matches `port` — integers mixed with `"min-max"` ranges, at most 32 ports, the first entry primary.
+- `id` follows the node-ID rules and must not contain `/` or `\`, because it names the output file; ids must be unique.
+- `address` must be a bare host or IP — no port and no scheme, since every generated endpoint appends `:<port>`.
+- `ports` must not be empty.
+
+Run it with `--out-dir` (required) and, optionally, `--out` for the central fragment:
+
+```bash
+bin/nylon-genesis --topology mesh.yaml --out-dir fragments --out central-fragment.yaml
+```
+
+`--peers` cannot be combined with `--topology`, because the manifest already lists every router. Every profile flag (`--preset`, `--random`, `--protocol`, `--mtu`, `--underlay-mtu`, `--awg-version`, `--compat`) applies as usual.
+
+The command writes two kinds of file:
+
+- The central fragment (stdout by default, or `--out`) carries `obf` plus one `routers:` entry per router with `id`, `endpoints`, and that router's `obf`. Endpoints are `<address>:<port>` for every port in ascending order, with an IPv6 address in brackets:
+
+  ```yaml title="central fragment (excerpt)"
+  routers:
+  - id: ruf
+    endpoints:
+    - 203.0.113.7:24445
+    - 203.0.113.7:24460
+    - 203.0.113.7:24461
+    # ... the remaining ruf ports
+    obf:
+      protocol: random
+      i1: <b 0x41a84b9c9357ff><t><rd 23><r 38>
+      # ... generated per-node obf block
+  ```
+
+- One `<out-dir>/<id>.yaml` per router, holding only `port:` — a scalar for a single port, a list otherwise:
+
+  ```yaml title="fragments/ruf.yaml"
+  port:
+  - 24445
+  - 24460
+  - 24461
+  # ... the remaining ruf ports
+  ```
+
+Neither file merges itself: the generated `routers:` entries carry no `pubkey` or `addresses`, so merge `endpoints` and `obf` into the existing router entries, and merge each node fragment's `port` into that node's `node.yaml`.
 
 ## Build the tool first
 
@@ -170,6 +227,8 @@ Treat an obfuscation profile rollout as a maintenance action. The new parameters
 | `--mtu` | `0` | MTU the mesh's nodes run with; bounds the generated I-packet sizes and feeds the transport budget, so `mtu + s4 + 63` must fit `--underlay-mtu`. `0` uses the preset's MTU. |
 | `--underlay-mtu` | `1500` | MTU of the path between nylon nodes; generation fails when `mtu + s4 + 63` exceeds it. |
 | `--peers` | empty | Comma-separated node ids to generate per-node I1–I5 for. |
+| `--topology` | empty | Read a topology manifest and generate each router's `endpoints` plus one per-node `port` fragment instead of using `--peers`; cannot be combined with `--peers`. |
+| `--out-dir` | empty | Directory the per-node `<id>.yaml` port fragments are written to; required with `--topology`. The central fragment still goes to stdout or `--out`. |
 | `--awg-version` | `3.1` | Wire generation to emit: `2.0`, `3.0`, or `3.1`. `3.0` adds header protection and the content-padding range; `3.1` also takes the preset's random trailers and cookie suppression. No effect on `--compat` output. |
 | `--compat` | `false` | Emit the fixed vanilla-compat profile; the output does not depend on `--preset`, `--protocol`, or `--awg-version`, but all three are still validated. |
 | `--out` | stdout | Write to `FILE` instead of stdout (file mode `0644`). |

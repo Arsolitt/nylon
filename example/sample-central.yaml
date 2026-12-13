@@ -7,7 +7,7 @@ dist:
     - https://static.example.com/network1.nybundle # GET from a server
 routers:
   - id: alice
-    pubkey: xmfAovAKN4AY5ocK5s+/VsG9I27KrQ13Vzb0HOsLKAs==
+    pubkey: xmfAovAKN4AY5ocK5s+/VsG9I27KrQ13Vzb0HOsLKAs=
     addresses: [10.0.0.1] # this is the primary address of the nylon interface, it will be used when sending out packets from the interface
     prefixes:
       - type: static # here, we define a static prefix advertisement
@@ -30,6 +30,7 @@ routers:
     addresses: [10.0.0.2, 10.1.0.2] # you can advertise multiple addresses
     endpoints:
       - '192.168.1.1:57175'
+      - '192.168.1.1:24400-24410' # a "min-max" port range adds one candidate per port
       - 'nylon.example.org' # nylon will re-resolve this domain frequently to check for updates.
   - id: eve
     pubkey: 2mXTTD+FYdtJm/v1vSHz8qimvCucjW9vY+nLYacXJFE=

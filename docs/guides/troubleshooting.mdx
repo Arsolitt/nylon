@@ -75,6 +75,16 @@ The socket is named after the daemon's real interface (`<iface>.sock` under `/va
 
 `status`, `probe`, `trace`, and `reload` accept `-i/--interface` (default `nylon`); `status`, `probe`, and `reload` also accept `--json` for machine-readable output. `trace` accepts no other flags.
 
+## Multi-port links
+
+On a node with more than one listen port, every neighbour has one link per (local port, endpoint) pair. `nylon status` lists the listen ports as `listening ports`, primary first, and gives each endpoint row a `local port` after its `address`.
+
+A pair that stops passing traffic looks like an endpoint that stays inactive while its retry gap grows. A link is declared dead after `link_dead_threshold` (5 s) of silence, leaves the WireGuard endpoint list at once, and is retried with a jittered exponential backoff: the first gaps are 1.5–3 s, 3–6 s, 6–12 s, 12–24 s and 24–48 s — about 95 s in total — then doubling up to `link_quarantine_max_delay` (1 h). A reply resets the link to the normal one-second probe. Because a silent pair receives no packet at all, a blocked 4-tuple is not kept alive by retries; the price is that a peer outage longer than about a minute waits for the next backoff step.
+
+While at least one pair to a neighbour is alive, dead detection stays within `link_dead_threshold`; the remaining pairs are explored one at a time per `probe_discovery_delay` (10 s), so rediscovery after a block depends on how many candidates remain. With no live pair, the node probes up to `probe_hot_links` (4) cold candidates per second.
+
+If startup fails with `router <peer> has <n> link candidates (<ports> listen ports x <endpoints> endpoint ports), more than max_link_candidates = 512`, the node's listen ports times one neighbour's endpoint ports exceed the cap: shrink the endpoint range, lower the listen count, or raise `max_link_candidates`.
+
 ## Debug flags
 
 Flags for `nylon run`:

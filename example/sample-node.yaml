@@ -1,6 +1,6 @@
 key: 0NcrMcaS1tORCTA88L5ZPE+H6yUMV4e5vRp6iypnPW8=
 id: alice
-port: 57175 # Default: 57175 - UDP port that Nylon listens on
+port: [57175, 24400-24405] # Default: 57175 - UDP ports that Nylon listens on; the first is the primary, and a list may mix ports and "min-max" ranges
 
 # the following are optional
 use_system_routing: false # Default: false - all packets from peers will come out of the TUN interface

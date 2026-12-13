@@ -779,6 +779,81 @@ their only control. Stated explicitly: L4/L7 policy exists only where Cilium run
 
 ---
 
+## 10. Multi-port links, probing schedule and quarantine
+
+A node may listen on several UDP ports. The listen list is `port` in `node.yaml` — a scalar or a list
+mixing integers and `"min-max"` ranges, at most 32 entries, the first one primary. Every port is bound
+at startup, and a changed list needs a restart: local config is read once and a reload applies only the
+central config.
+
+### 10.1 Candidate model
+
+A link is one own listen port × one neighbour endpoint port. The local port is a property of the
+endpoint (0 denotes the primary port), the bind holds one socket per address family and local port,
+and a send goes through the socket of the endpoint's local port. Each node chooses the 4-tuple it
+sends from for every neighbour independently; the choice is never advertised, so the nylon protocol
+and `central.yaml` as the single source of truth are unchanged. The neighbour's ports live in
+`routers[].endpoints` (`host:min-max`), and the candidate space of a neighbour is the cross product of
+the node's listen ports and that neighbour's expanded endpoints, capped at `max_link_candidates` (512
+by default). The cap is checked at startup, because it needs the node's own list although the
+endpoints come from the shared config; the error names both numbers.
+
+Why the pair and not just the destination: in the operator reports, pass/fail is a property of the
+4-tuple in both directions, and roaming is disabled for routers, so outbound traffic follows nylon's
+own choice and no peer can redirect it.
+
+### 10.2 Probing schedule
+
+- Up to `probe_hot_links` (4) hot links per neighbour are probed every `probe_delay` (1 s) and kept in
+  the peer's WireGuard endpoint list, head first. Each hot link's probes are spread over the interval
+  with a per-link random offset instead of one salvo per tick.
+- While at least one hot link is alive, the remaining candidates are explored one per neighbour per
+  `probe_discovery_delay` (10 s), in a round-robin order reshuffled with a per-node seed whenever the
+  cold set changes.
+- With no hot link alive, a burst probes up to `probe_hot_links` cold candidates per `probe_delay`
+  tick and keeps that burst as the peer's endpoint list, so handshake initiations target exactly the
+  candidates being tried.
+
+Addresses heard on the wire join the candidate space as a row (all own ports × that address), and the
+4-tuple the packet arrived on starts warm. Dead detection stays within `link_dead_threshold` (5 s) as
+long as one hot link answers.
+
+### 10.3 Quarantine
+
+A link that was heard from and then stays silent for `link_dead_threshold` (5 s) is quarantined. It
+leaves the peer's WireGuard endpoint list immediately: no handshake initiation, keepalive, data packet
+or probe touches that 4-tuple. It is retried with a jittered exponential backoff; the k-th gap is
+uniform in `[d(k), d(k+1)]` with `d(k) = min(probe_recovery_delay · 2^k, link_quarantine_max_delay)`,
+so the first gaps are 1.5–3, 3–6, 6–12, 12–24 and 24–48 seconds — about 95 seconds in total — and then
+double up to the 1-hour cap. Any reply resets the link and its backoff. The rule applies to single-port
+meshes as well: before it, a dead endpoint stayed in the list and kept receiving handshake
+initiations, which is exactly what keeps a 5-tuple block alive.
+
+### 10.4 Sticky head
+
+The head of a neighbour's hot list is not re-sorted by metric on every sync. It stays while it is
+alive unless another alive link beats it by `link_switch_deadband` (1.1) for a sustained
+`route_switch_hold` (5 s). Dozens of port pairs on one path differ by microseconds, so re-sorting would
+flap traffic between 4-tuples across the 250 µs metric quantum.
+
+### 10.5 Socket memory
+
+Each receive function pre-fills a batch of `MaxMessageSize` buffers (65,535 B). On Linux the primary
+port's sockets keep the full batch of 128 — about 8 MiB per socket — while secondary sockets use a
+batch of 16, about 1 MiB per socket, with two sockets per port (IPv4 and IPv6). A 32-port node
+therefore costs about 78 MiB of receive buffers instead of about 0.5 GiB (arithmetic from the code,
+not measured). On the platforms whose std bind uses a single buffer (macOS and Windows) both sizes
+scale down, and the primary WinRing bind on Windows uses 32. Secondary sockets carry real traffic
+whenever a non-primary port is the head.
+
+### 10.6 Windows
+
+The Windows bind serves the primary port only; secondary ports use the portable std bind. Windows is
+cross-compiled in CI but neither released nor tested, so the limitation is documented rather than
+engineered around.
+
+---
+
 ## Appendix A — audit evidence
 
 ### A.1 Revisions

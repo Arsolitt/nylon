@@ -49,6 +49,8 @@ If you've ever used BitTorrent, this is the same as being **"connectable."** Jus
    - **Protocol**: `UDP`
    - **Internal IP**: The local IP address of the machine running nylon.
 
+   If the node listens on more than one port (`port: [57175, 24400-24410]`), create one rule per listen port. The external and internal ports may differ, as long as the endpoint in `central.yaml` names the external one.
+
 2. #### Handle Dynamic IPs (DDNS)
 
    If your home or office has a dynamic public IP address, you should use a **Dynamic DNS (DDNS)** service. This ensures that even when your IP changes, other nodes can still find you.
@@ -69,13 +71,22 @@ If you've ever used BitTorrent, this is the same as being **"connectable."** Jus
          - 10.0.0.1
    ```
 
+   If the node behind the forward listens on several ports, write a range instead of one line:
+
+   ```yaml title="central.yaml (range)"
+   routers:
+     - id: home-server
+       endpoints:
+         - "home.example.com:24400-24410" # one candidate per port, 24400 through 24410
+   ```
+
    Alternatively, publish the node as a DNS SRV record. When nylon resolves an endpoint hostname, it first looks up a `_nylon._udp.<hostname>` SRV record; if one exists, the record's target and port are used, taking precedence over the hostname's A/AAAA records. The forwarded port then lives in DNS instead of `central.yaml`, so it can be changed by updating the record alone:
 
    ```text title="DNS zone"
    _nylon._udp.home.example.com. 0 IN SRV 10 10 57175 home.example.com.
    ```
 
-   The SRV target must itself have an A/AAAA record, and the record is looked up again on every endpoint re-resolution, so DDNS-style updates to it are picked up automatically.
+   The SRV target must itself have an A/AAAA record, and the record is looked up again on every endpoint re-resolution, so DDNS-style updates to it are picked up automatically. One SRV record carries one port and outranks the explicit port of every endpoint of its host, including the ports of a range, so a node that must stay reachable on several ports should be listed with explicit endpoints instead of an SRV record.
 
    :::tip
    Nylon re-resolves DNS endpoints automatically: a background sweep runs every 15 seconds and a resolved address is cached for 1 minute, so a DDNS record change is picked up within about 15 seconds once the cached value is older than a minute. While a refresh is in flight (DNS queries time out after 5 seconds) and after a dropped link, nodes keep using the last known good address until a refresh succeeds.
@@ -93,13 +104,13 @@ If you've ever used BitTorrent, this is the same as being **"connectable."** Jus
 **No.** Nylon only needs *at least one* node with a public endpoint (either via port forwarding or a public static IP) to act as a point of entry for the mesh. However, the more nodes that have open ports, the more connected and resilient your network becomes.
 
 ### What if I use a different port?
-If you use a custom port, you should configure it in your `node.yaml` (for local port), specify it in the `endpoints` section of your node in `central.yaml` (for forwarded port), and update your router's port forwarding rule accordingly.
+If you use custom ports, configure the full list in your `node.yaml` (the local listen ports), forward each one, and list the external ports — individually or as a range — in the `endpoints` section of your node in `central.yaml`.
 
 <Tabs>
   <TabItem label="node.yaml">
     ```yaml
     id: my-node
-    port: 12345 # This should match the internal port you forwarded
+    port: [12345, 24400-24410] # local listen ports; the first is the primary
     ```
   </TabItem>
   <TabItem label="central.yaml">
@@ -108,7 +119,7 @@ If you use a custom port, you should configure it in your `node.yaml` (for local
       - id: my-node
         ...
         endpoints:
-          - "home.example.com:12345" # This should match the external port you forwarded
+          - "home.example.com:45300-45320" # one candidate per external port
     ```
   </TabItem>
 </Tabs>
