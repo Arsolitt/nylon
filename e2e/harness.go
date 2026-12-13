@@ -695,7 +695,7 @@ func SimpleLocal(id string, key state.NyPrivateKey) state.LocalCfg {
 	return state.LocalCfg{
 		Id:             state.NodeId(id),
 		Key:            key,
-		Port:           57175,
+		Port:           state.PortSpec{57175},
 		NoNetConfigure: false,
 		InterfaceName:  "nylon0",
 	}

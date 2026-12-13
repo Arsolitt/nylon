@@ -162,7 +162,7 @@ func (n *Nylon) initWireGuard() error {
 listen_port=%d
 `,
 			hex.EncodeToString(n.Key[:]),
-			n.Port,
+			n.Port.Primary(),
 		) + n.obfDeviceIPC(),
 	)
 	if err != nil {

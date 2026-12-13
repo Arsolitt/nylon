@@ -5,18 +5,28 @@ import "time"
 // RouterTunables contains all timing and algorithm parameters for the router.
 // These are set once at startup and should not be mutated after the Nylon instance starts.
 type RouterTunables struct {
-	HopCost               uint32 // per-hop cost in microseconds added to every neighbour link; a multi-hop path must beat a direct one by more than the measured per-hop jitter, not by loop-prevention epsilon (was 5 µs).
-	LargeChangeThreshold  uint32 // 100 milliseconds change
-	SeqnoRequestHopCount  uint8
-	RouteUpdateDelay      time.Duration
-	ProbeDelay            time.Duration
-	ProbeRecoveryDelay    time.Duration
-	ProbeDiscoveryDelay   time.Duration
-	StarvationDelay       time.Duration
-	SeqnoDedupTTL         time.Duration
-	NeighbourIOFlushDelay time.Duration
-	IPCDispatchTimeout    time.Duration
-	SafeMTU               int
+	HopCost              uint32 // per-hop cost in microseconds added to every neighbour link; a multi-hop path must beat a direct one by more than the measured per-hop jitter, not by loop-prevention epsilon (was 5 µs).
+	LargeChangeThreshold uint32 // 100 milliseconds change
+	SeqnoRequestHopCount uint8
+	RouteUpdateDelay     time.Duration
+	ProbeDelay           time.Duration
+	ProbeRecoveryDelay   time.Duration
+	ProbeDiscoveryDelay  time.Duration
+	// ProbeHotLinks is the number of links per neighbour kept hot: they are
+	// probed every ProbeDelay and listed as the peer's WireGuard endpoints.
+	// It is also the number of cold candidates probed per ProbeDelay while no
+	// hot link is alive.
+	ProbeHotLinks int
+	// MaxLinkCandidates caps own listen ports x neighbour endpoint ports.
+	MaxLinkCandidates int
+	// LinkQuarantineMaxDelay is the ceiling of the quarantine backoff, which
+	// starts at ProbeRecoveryDelay and doubles.
+	LinkQuarantineMaxDelay time.Duration
+	StarvationDelay        time.Duration
+	SeqnoDedupTTL          time.Duration
+	NeighbourIOFlushDelay  time.Duration
+	IPCDispatchTimeout     time.Duration
+	SafeMTU                int
 
 	// WindowSamples is the sliding window size
 	WindowSamples     int
@@ -110,18 +120,21 @@ func DefaultRouterTunables() RouterTunables {
 	// convergence.
 	holdDown := 5 * probeDelay
 	return RouterTunables{
-		HopCost:               200,
-		LargeChangeThreshold:  100 * 1000,
-		SeqnoRequestHopCount:  64,
-		RouteUpdateDelay:      routeUpdateDelay,
-		ProbeDelay:            probeDelay,
-		ProbeRecoveryDelay:    time.Millisecond * 1500,
-		ProbeDiscoveryDelay:   time.Second * 10,
-		StarvationDelay:       time.Millisecond * 100,
-		SeqnoDedupTTL:         time.Second * 3,
-		NeighbourIOFlushDelay: time.Millisecond * 500,
-		IPCDispatchTimeout:    time.Second,
-		SafeMTU:               1200,
+		HopCost:                200,
+		LargeChangeThreshold:   100 * 1000,
+		SeqnoRequestHopCount:   64,
+		RouteUpdateDelay:       routeUpdateDelay,
+		ProbeDelay:             probeDelay,
+		ProbeRecoveryDelay:     time.Millisecond * 1500,
+		ProbeDiscoveryDelay:    time.Second * 10,
+		ProbeHotLinks:          4,
+		MaxLinkCandidates:      512,
+		LinkQuarantineMaxDelay: time.Hour,
+		StarvationDelay:        time.Millisecond * 100,
+		SeqnoDedupTTL:          time.Second * 3,
+		NeighbourIOFlushDelay:  time.Millisecond * 500,
+		IPCDispatchTimeout:     time.Second,
+		SafeMTU:                1200,
 
 		WindowSamples:           int((time.Second * 60) / probeDelay),
 		OutlierPercentage:       0.05,
@@ -177,6 +190,15 @@ func ApplyTunablesOverrides(t *RouterTunables, o *TunablesOverrides) {
 	}
 	if o.ProbeDiscoveryDelay != nil {
 		t.ProbeDiscoveryDelay = *o.ProbeDiscoveryDelay
+	}
+	if o.ProbeHotLinks != nil {
+		t.ProbeHotLinks = *o.ProbeHotLinks
+	}
+	if o.MaxLinkCandidates != nil {
+		t.MaxLinkCandidates = *o.MaxLinkCandidates
+	}
+	if o.LinkQuarantineMaxDelay != nil {
+		t.LinkQuarantineMaxDelay = *o.LinkQuarantineMaxDelay
 	}
 	if o.GcDelay != nil {
 		t.GcDelay = *o.GcDelay

@@ -358,6 +358,9 @@ type TunablesOverrides struct {
 	ProbeDelay                 *time.Duration `yaml:"probe_delay,omitempty"`
 	ProbeRecoveryDelay         *time.Duration `yaml:"probe_recovery_delay,omitempty"`
 	ProbeDiscoveryDelay        *time.Duration `yaml:"probe_discovery_delay,omitempty"`
+	ProbeHotLinks              *int           `yaml:"probe_hot_links,omitempty"`
+	MaxLinkCandidates          *int           `yaml:"max_link_candidates,omitempty"`
+	LinkQuarantineMaxDelay     *time.Duration `yaml:"link_quarantine_max_delay,omitempty"`
 	GcDelay                    *time.Duration `yaml:"gc_delay,omitempty"`
 	LinkDeadThreshold          *time.Duration `yaml:"link_dead_threshold,omitempty"`
 	ProbeTimeout               *time.Duration `yaml:"probe_timeout,omitempty"`
@@ -381,7 +384,7 @@ type LocalCfg struct {
 	// Node Private Key
 	Key                NyPrivateKey
 	Id                 NodeId                // unique id for this node
-	Port               uint16                // Address that the data plane can be accessed by
+	Port               PortSpec              // UDP ports the data plane listens on; the first is the primary
 	Dist               *LocalDistributionCfg `yaml:",omitempty"`                     // distribution configuration
 	UseSystemRouting   bool                  `yaml:"use_system_routing,omitempty"`   // all packets from peers will come out of the TUN interface
 	NoTun              bool                  `yaml:"no_tun,omitempty"`               // relay-only mode; requires no advertised addresses or prefixes

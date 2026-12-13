@@ -163,7 +163,7 @@ func handleStatus(n *Nylon, req *protocol.StatusRequest) *protocol.IpcResponse {
 		rxBytes += stat.RxBytes
 	}
 
-	listenPort := uint32(n.Port)
+	listenPort := uint32(n.Port.Primary())
 	if n.Device != nil {
 		listenPort = uint32(n.Device.ListenPort())
 	}

@@ -47,8 +47,11 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 	if err != nil {
 		return err
 	}
-	if node.Port == 0 {
+	if node.Port.Len() == 0 {
 		return fmt.Errorf("port must be greater than 0")
+	}
+	if err := node.Port.Validate(); err != nil {
+		return err
 	}
 	if node.Key == [32]byte{} {
 		return fmt.Errorf("private key must not be empty")
@@ -161,6 +164,7 @@ func validateTunablesOverrides(o *TunablesOverrides) error {
 		"no_endpoint_warn_interval":     o.NoEndpointWarnInterval,
 		"handshake_stale_debounce":      o.HandshakeStaleDebounce,
 		"handshake_stale_warn_interval": o.HandshakeStaleWarnInterval,
+		"link_quarantine_max_delay":     o.LinkQuarantineMaxDelay,
 	}
 	for name, d := range positive {
 		if d != nil && *d <= 0 {
@@ -188,6 +192,12 @@ func validateTunablesOverrides(o *TunablesOverrides) error {
 	if o.RouteSwitchHold != nil && *o.RouteSwitchHold < 0 {
 		return fmt.Errorf("route_switch_hold must be at least 0, got %s", *o.RouteSwitchHold)
 	}
+	if o.ProbeHotLinks != nil && *o.ProbeHotLinks < 1 {
+		return fmt.Errorf("probe_hot_links must be at least 1, got %d", *o.ProbeHotLinks)
+	}
+	if o.MaxLinkCandidates != nil && *o.MaxLinkCandidates < 1 {
+		return fmt.Errorf("max_link_candidates must be at least 1, got %d", *o.MaxLinkCandidates)
+	}
 	def := DefaultRouterTunables()
 	ApplyTunablesOverrides(&def, o)
 	if def.HandshakeStaleWarn > 0 && def.HandshakeStaleDemote > 0 && def.HandshakeStaleWarn > def.HandshakeStaleDemote {
@@ -195,6 +205,9 @@ func validateTunablesOverrides(o *TunablesOverrides) error {
 	}
 	if def.LinkDeadThreshold <= def.ProbeDelay {
 		return fmt.Errorf("effective link_dead_threshold (%s) must be greater than probe_delay (%s)", def.LinkDeadThreshold, def.ProbeDelay)
+	}
+	if def.LinkQuarantineMaxDelay < def.ProbeRecoveryDelay {
+		return fmt.Errorf("effective link_quarantine_max_delay (%s) must be at least probe_recovery_delay (%s)", def.LinkQuarantineMaxDelay, def.ProbeRecoveryDelay)
 	}
 	return nil
 }

@@ -183,6 +183,9 @@ router_tunables:
   probe_delay: 1500ms
   probe_recovery_delay: 2s
   probe_discovery_delay: 15s
+  probe_hot_links: 6
+  max_link_candidates: 128
+  link_quarantine_max_delay: 30m
   gc_delay: 2s
   link_dead_threshold: 8s
   probe_timeout: 3s
@@ -206,6 +209,9 @@ router_tunables:
 		assert.Equal(t, 1500*time.Millisecond, *tr.ProbeDelay)
 		assert.Equal(t, 2*time.Second, *tr.ProbeRecoveryDelay)
 		assert.Equal(t, 15*time.Second, *tr.ProbeDiscoveryDelay)
+		assert.Equal(t, 6, *tr.ProbeHotLinks)
+		assert.Equal(t, 128, *tr.MaxLinkCandidates)
+		assert.Equal(t, 30*time.Minute, *tr.LinkQuarantineMaxDelay)
 		assert.Equal(t, 2*time.Second, *tr.GcDelay)
 		assert.Equal(t, 8*time.Second, *tr.LinkDeadThreshold)
 		assert.Equal(t, 3*time.Second, *tr.ProbeTimeout)
@@ -254,6 +260,10 @@ func TestTunablesOverridesRejected(t *testing.T) {
 		"router_tunables:\n  link_switch_deadband: 0.9\n",
 		"router_tunables:\n  route_switch_min_improvement: 10000001\n",
 		"router_tunables:\n  route_switch_hold: -1s\n",
+		"router_tunables:\n  probe_hot_links: 0\n",
+		"router_tunables:\n  max_link_candidates: 0\n",
+		"router_tunables:\n  link_quarantine_max_delay: 0s\n",
+		"router_tunables:\n  link_quarantine_max_delay: 1s\n",
 		"router_tunables:\n  handshake_stale_warn: 151s\n  handshake_stale_demote: 150s\n",
 		"router_tunables:\n  handshake_stale_warn: 160s\n",
 		"router_tunables:\n  link_dead_threshold: 1ms\n",
@@ -267,7 +277,7 @@ func TestTunablesOverridesRejected(t *testing.T) {
 		if !assert.NoError(t, yaml.Unmarshal([]byte(src), &cfg), src) {
 			continue
 		}
-		node := LocalCfg{Id: "node", Port: 1, Key: NyPrivateKey{1}}
+		node := LocalCfg{Id: "node", Port: PortSpec{1}, Key: NyPrivateKey{1}}
 		node.Tunables = cfg.Tunables
 		assert.Error(t, NodeConfigValidator(nil, &node), src)
 	}
@@ -277,7 +287,7 @@ func TestTunablesOverridesHappyPath(t *testing.T) {
 	var cfg LocalCfg
 	src := "router_tunables:\n  probe_timeout: 5s\n  loss_demotion_threshold: 0.25\n"
 	assert.NoError(t, yaml.Unmarshal([]byte(src), &cfg))
-	node := LocalCfg{Id: "node", Port: 1, Key: NyPrivateKey{1}}
+	node := LocalCfg{Id: "node", Port: PortSpec{1}, Key: NyPrivateKey{1}}
 	node.Tunables = cfg.Tunables
 	assert.NoError(t, NodeConfigValidator(nil, &node))
 	def := DefaultRouterTunables()
@@ -290,7 +300,7 @@ func TestTunablesOverridesHappyPath(t *testing.T) {
 	var cfg2 LocalCfg
 	src2 := "router_tunables:\n  handshake_stale_warn: 160s\n  handshake_stale_demote: 0s\n"
 	assert.NoError(t, yaml.Unmarshal([]byte(src2), &cfg2))
-	node2 := LocalCfg{Id: "node", Port: 1, Key: NyPrivateKey{1}}
+	node2 := LocalCfg{Id: "node", Port: PortSpec{1}, Key: NyPrivateKey{1}}
 	node2.Tunables = cfg2.Tunables
 	assert.NoError(t, NodeConfigValidator(nil, &node2))
 }
@@ -631,4 +641,11 @@ func TestExpandCentralConfigSkipsInvalidAddresses(t *testing.T) {
 	if assert.Len(t, cfg.Routers[0].Prefixes, 1) {
 		assert.Equal(t, AddrToPrefix(valid), cfg.Routers[0].Prefixes[0].GetPrefix())
 	}
+}
+
+func TestTunablesDefaultsMultiPort(t *testing.T) {
+	def := DefaultRouterTunables()
+	assert.Equal(t, 4, def.ProbeHotLinks)
+	assert.Equal(t, 512, def.MaxLinkCandidates)
+	assert.Equal(t, time.Hour, def.LinkQuarantineMaxDelay)
 }

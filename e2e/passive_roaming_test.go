@@ -94,7 +94,7 @@ func TestPassiveRoaming(t *testing.T) {
 		nodeCfg := state.LocalCfg{
 			Key:            keys[n],
 			Id:             state.NodeId(n),
-			Port:           51820,
+			Port:           state.PortSpec{51820},
 			InterfaceName:  "nylon",
 			NoNetConfigure: false,
 		}

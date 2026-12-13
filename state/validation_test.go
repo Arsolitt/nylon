@@ -29,30 +29,30 @@ func TestNameValidator_Invalid(t *testing.T) {
 func TestNodeConfigValidator_DnsResolver(t *testing.T) {
 	assert.NoError(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:           "valid-node",
-		Port:         5,
+		Port:         PortSpec{5},
 		Key:          [32]byte{1},
 		DnsResolvers: []string{"1.1.1.1:53"},
 	}))
 	assert.NoError(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:   "valid-node",
-		Port: 5,
+		Port: PortSpec{5},
 		Key:  [32]byte{1},
 	}))
 	assert.Error(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:           "invalid-node",
-		Port:         5,
+		Port:         PortSpec{5},
 		Key:          [32]byte{1},
 		DnsResolvers: []string{"google.com"},
 	}))
 	assert.Error(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:           "invalid-node",
-		Port:         5,
+		Port:         PortSpec{5},
 		Key:          [32]byte{1},
 		DnsResolvers: []string{"google.com:53"},
 	}))
 	assert.Error(t, NodeConfigValidator(nil, &LocalCfg{
 		Id:           "invalid-node",
-		Port:         5,
+		Port:         PortSpec{5},
 		Key:          [32]byte{1},
 		DnsResolvers: []string{"1.1.1.1"},
 	}))
@@ -61,7 +61,7 @@ func TestNodeConfigValidator_DnsResolver(t *testing.T) {
 func TestNodeConfigValidator_RejectsEmptyDistributionKey(t *testing.T) {
 	err := NodeConfigValidator(nil, &LocalCfg{
 		Id:   "valid-node",
-		Port: 5,
+		Port: PortSpec{5},
 		Key:  [32]byte{1},
 		Dist: &LocalDistributionCfg{Url: "https://example.com/bundle"},
 	})
@@ -78,7 +78,7 @@ func TestCentralConfigValidator_RejectsEmptyDistributionKey(t *testing.T) {
 func TestNodeConfigValidator_TunlessMode(t *testing.T) {
 	base := LocalCfg{
 		Id:    "relay",
-		Port:  57175,
+		Port:  PortSpec{57175},
 		Key:   [32]byte{1},
 		NoTun: true,
 	}
@@ -246,7 +246,7 @@ func TestNodeConfigValidator_TunKnobs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			err := NodeConfigValidator(nil, &LocalCfg{
 				Id:            "valid-node",
-				Port:          5,
+				Port:          PortSpec{5},
 				Key:           [32]byte{1},
 				TunQueues:     tt.tunQueues,
 				TunTxQueueLen: tt.txQueueLn,
@@ -316,7 +316,7 @@ func TestNodeConfigValidator_RejectsNonFiniteTunables(t *testing.T) {
 				set(o, value)
 				err := NodeConfigValidator(nil, &LocalCfg{
 					Id:       "valid-node",
-					Port:     5,
+					Port:     PortSpec{5},
 					Key:      [32]byte{1},
 					Tunables: o,
 				})
@@ -330,7 +330,7 @@ func TestNodeConfigValidator_InterfaceName(t *testing.T) {
 	validate := func(name string) error {
 		return NodeConfigValidator(nil, &LocalCfg{
 			Id:            "valid-node",
-			Port:          5,
+			Port:          PortSpec{5},
 			Key:           [32]byte{1},
 			InterfaceName: name,
 		})
@@ -378,7 +378,7 @@ func TestNodeConfigValidator_MTU(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &LocalCfg{Id: "router", Port: 5, Key: key, MTU: tt.mtu}
+			cfg := &LocalCfg{Id: "router", Port: PortSpec{5}, Key: key, MTU: tt.mtu}
 			err := NodeConfigValidator(tt.central, cfg)
 			if tt.wantErr {
 				assert.ErrorContains(t, err, "mtu must be between 576")
@@ -414,7 +414,7 @@ func TestNodeConfigValidator_UnderlayMTU(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &LocalCfg{Id: "router", Port: 5, Key: key, MTU: tt.mtu}
+			cfg := &LocalCfg{Id: "router", Port: PortSpec{5}, Key: key, MTU: tt.mtu}
 			err := NodeConfigValidator(tt.central, cfg)
 			if tt.wantErr != "" {
 				assert.ErrorContains(t, err, tt.wantErr)
@@ -459,19 +459,19 @@ func TestNodeConfigValidator_CentralKeyAndRole(t *testing.T) {
 	matching := &CentralCfg{Routers: []RouterCfg{{
 		NodeCfg: NodeCfg{Id: "node1", PubKey: key.Pubkey()},
 	}}}
-	assert.NoError(t, NodeConfigValidator(matching, &LocalCfg{Id: "node1", Port: 5, Key: key}))
+	assert.NoError(t, NodeConfigValidator(matching, &LocalCfg{Id: "node1", Port: PortSpec{5}, Key: key}))
 
 	wrongKey := &CentralCfg{Routers: []RouterCfg{{
 		NodeCfg: NodeCfg{Id: "node1", PubKey: other.Pubkey()},
 	}}}
-	err := NodeConfigValidator(wrongKey, &LocalCfg{Id: "node1", Port: 5, Key: key})
+	err := NodeConfigValidator(wrongKey, &LocalCfg{Id: "node1", Port: PortSpec{5}, Key: key})
 	assert.ErrorContains(t, err, "node1")
 	assert.ErrorContains(t, err, "public key")
 
 	clientOnly := &CentralCfg{Clients: []ClientCfg{{
 		NodeCfg: NodeCfg{Id: "node1", PubKey: key.Pubkey()},
 	}}}
-	err = NodeConfigValidator(clientOnly, &LocalCfg{Id: "node1", Port: 5, Key: key})
+	err = NodeConfigValidator(clientOnly, &LocalCfg{Id: "node1", Port: PortSpec{5}, Key: key})
 	assert.ErrorContains(t, err, "must be configured as a router")
 }
 

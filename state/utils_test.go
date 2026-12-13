@@ -86,7 +86,7 @@ func SampleConfigState(cfg *CentralCfg, keyStore map[string]NyPrivateKey, node N
 		LocalCfg: LocalCfg{
 			Key:            keyStore[string(node)],
 			Id:             node,
-			Port:           5000,
+			Port:           PortSpec{5000},
 			NoNetConfigure: false,
 		},
 	}

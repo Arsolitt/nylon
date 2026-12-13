@@ -137,7 +137,7 @@ func (v *VirtualHarness) NewNode(id state.NodeId, virtPrefix string) {
 	locCfg := state.LocalCfg{
 		Key:              privKey,
 		Id:               id,
-		Port:             25565,
+		Port:             state.PortSpec{25565},
 		NoNetConfigure:   true,
 		UseSystemRouting: !v.UntrackedRouting,
 	}
