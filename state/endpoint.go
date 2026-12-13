@@ -26,6 +26,14 @@ type Endpoint interface {
 	AsNylonEndpoint() *NylonEndpoint
 }
 
+// LinkKey identifies a link within one neighbour: two links may share a
+// destination address and differ only in the local port they send from.
+// LocalPort 0 means the node's primary port.
+type LinkKey struct {
+	Address   string
+	LocalPort uint16
+}
+
 type NylonEndpoint struct {
 	sync.RWMutex  // this mutex is for rtt smoothing and metric calculation
 	t             *RouterTunables
@@ -43,10 +51,15 @@ type NylonEndpoint struct {
 	remoteInit    bool
 	WgEndpoint    conn.Endpoint
 	Address       string
+	LocalPort     uint16 // own listen port this link sends from; 0 is the primary port
 }
 
 func (ep *NylonEndpoint) AsNylonEndpoint() *NylonEndpoint {
 	return ep
+}
+
+func (ep *NylonEndpoint) LinkKey() LinkKey {
+	return LinkKey{Address: ep.Address, LocalPort: ep.LocalPort}
 }
 
 func (ep *NylonEndpoint) GetWgEndpoint(device *device.Device, resolver *EndpointResolver) (conn.Endpoint, error) {
@@ -55,10 +68,10 @@ func (ep *NylonEndpoint) GetWgEndpoint(device *device.Device, resolver *Endpoint
 		return nil, err
 	}
 
-	if ep.WgEndpoint == nil || ep.WgEndpoint.DstIPPort() != ap {
-		wgEp, err := device.Bind().ParseEndpoint(ap.String())
+	if ep.WgEndpoint == nil || ep.WgEndpoint.DstIPPort() != ap || ep.WgEndpoint.LocalPort() != ep.LocalPort {
+		wgEp, err := conn.ParseEndpointOn(device.Bind(), ep.LocalPort, ap.String())
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse endpoint: %s, %v", ap.String(), err)
+			return nil, fmt.Errorf("failed to parse endpoint %s from local port %d: %w", ap.String(), ep.LocalPort, err)
 		}
 		ep.WgEndpoint = wgEp
 	}

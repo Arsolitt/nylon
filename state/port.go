@@ -47,6 +47,17 @@ func (p PortSpec) Ports() []uint16 {
 	return p
 }
 
+// LinkPorts returns the local ports of a link as NylonEndpoint.LocalPort
+// values: 0 for the primary port, then every other port.
+func (p PortSpec) LinkPorts() []uint16 {
+	ports := make([]uint16, 0, max(1, len(p)))
+	ports = append(ports, 0)
+	if len(p) < 2 {
+		return ports
+	}
+	return append(ports, p[1:]...)
+}
+
 func (p PortSpec) Validate() error {
 	if len(p) > MaxListenPorts {
 		return portSpecErrorf("at most %d listen ports are allowed, got %d", MaxListenPorts, len(p))
