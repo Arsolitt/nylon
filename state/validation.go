@@ -53,6 +53,9 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 	if err := node.Port.Validate(); err != nil {
 		return err
 	}
+	if err := LinkCandidateValidator(central, node); err != nil {
+		return err
+	}
 	if node.Key == [32]byte{} {
 		return fmt.Errorf("private key must not be empty")
 	}
@@ -134,6 +137,35 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 		}
 		if node.NoTun && (len(centralNode.Addresses) != 0 || len(centralNode.Prefixes) != 0) {
 			return fmt.Errorf("no_tun node %s cannot advertise addresses or prefixes", node.Id)
+		}
+	}
+	return nil
+}
+
+// LinkCandidateValidator rejects a node whose own listen ports times the
+// endpoint ports of one of its router peers would exceed max_link_candidates.
+func LinkCandidateValidator(central *CentralCfg, node *LocalCfg) error {
+	if central == nil || node.Port.Len() == 0 {
+		return nil
+	}
+	tunables := DefaultRouterTunables()
+	ApplyTunablesOverrides(&tunables, node.Tunables)
+	// A non-positive override is reported by validateTunablesOverrides.
+	if tunables.MaxLinkCandidates < 1 {
+		return nil
+	}
+	for _, peer := range central.GetPeers(node.Id) {
+		if !central.IsRouter(peer) {
+			continue
+		}
+		endpoints, err := ExpandEndpoints(central.GetRouter(peer).Endpoints)
+		if err != nil {
+			return err
+		}
+		candidates := node.Port.Len() * len(endpoints)
+		if candidates > tunables.MaxLinkCandidates {
+			return fmt.Errorf("router %s has %d link candidates (%d listen ports x %d endpoint ports), more than max_link_candidates = %d",
+				peer, candidates, node.Port.Len(), len(endpoints), tunables.MaxLinkCandidates)
 		}
 	}
 	return nil
@@ -255,7 +287,7 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 		}
 		pubKeys[node.PubKey] = node.Id
 		for _, endpoint := range node.Endpoints {
-			if _, _, err := parseEndpoint(endpoint); err != nil {
+			if _, _, err := parseEndpointSpec(endpoint); err != nil {
 				return fmt.Errorf("router %s has invalid endpoint: %w", node.Id, err)
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -75,6 +76,59 @@ func TestEndpointResolverPrunesUnusedAddresses(t *testing.T) {
 
 	_, err = resolver.Get(address)
 	assert.ErrorContains(t, err, "not resolved")
+}
+
+func TestEndpointResolverSharesResolutionAcrossPortRange(t *testing.T) {
+	dns := &countingDNSResolver{}
+	resolver := newEndpointResolver(dns)
+
+	const host = "router.example.com"
+	const firstPort, lastPort = 45300, 45320
+
+	type resolveResult struct {
+		addr netip.AddrPort
+		err  error
+	}
+	results := make([]resolveResult, lastPort-firstPort+1)
+	var wg sync.WaitGroup
+	for port := firstPort; port <= lastPort; port++ {
+		wg.Add(1)
+		go func(port int) {
+			defer wg.Done()
+			addr, err := resolver.Resolve(net.JoinHostPort(host, strconv.Itoa(port)), time.Hour)
+			results[port-firstPort] = resolveResult{addr: addr, err: err}
+		}(port)
+	}
+	wg.Wait()
+
+	for port := firstPort; port <= lastPort; port++ {
+		require.NoError(t, results[port-firstPort].err)
+		assert.Equal(t, netip.MustParseAddrPort(net.JoinHostPort("192.0.2.1", strconv.Itoa(port))), results[port-firstPort].addr)
+	}
+	assert.Equal(t, 1, dns.NameCalls())
+
+	addr, err := resolver.Get(host + ":45400")
+	require.NoError(t, err)
+	assert.Equal(t, netip.MustParseAddrPort("192.0.2.1:45400"), addr)
+	assert.Equal(t, 1, dns.NameCalls())
+
+	resolver.Retain(map[string]struct{}{host + ":45310": {}})
+	_, err = resolver.Get(host + ":45310")
+	require.NoError(t, err)
+
+	resolver.Retain(map[string]struct{}{})
+	_, err = resolver.Get(host + ":45310")
+	assert.ErrorContains(t, err, "not resolved")
+
+	srv := &expandSRVDNSResolver{target: "router-srv.example.com", port: 7777}
+	srvResolver := newEndpointResolver(srv)
+	for _, port := range []int{45300, 45301} {
+		addr, err := srvResolver.Resolve(net.JoinHostPort(host, strconv.Itoa(port)), time.Hour)
+		require.NoError(t, err)
+		assert.Equal(t, netip.MustParseAddrPort("192.0.2.1:7777"), addr)
+	}
+	assert.Equal(t, 1, srv.srvCalls)
+	assert.Equal(t, 1, srv.nameCalls)
 }
 
 func TestEndpointResolverGetDoesNotWaitForRefresh(t *testing.T) {
@@ -167,6 +221,23 @@ func (r *blockingDNSResolver) ResolveName(context.Context, string) ([]netip.Addr
 
 func (*blockingDNSResolver) ResolveSRV(context.Context, string, string, string) (string, uint16, error) {
 	return "", 0, errors.New("no SRV record")
+}
+
+type expandSRVDNSResolver struct {
+	target    string
+	port      uint16
+	srvCalls  int
+	nameCalls int
+}
+
+func (r *expandSRVDNSResolver) ResolveName(context.Context, string) ([]netip.Addr, error) {
+	r.nameCalls++
+	return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
+}
+
+func (r *expandSRVDNSResolver) ResolveSRV(context.Context, string, string, string) (string, uint16, error) {
+	r.srvCalls++
+	return r.target, r.port, nil
 }
 
 type srvTimeoutDNSResolver struct {

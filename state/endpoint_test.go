@@ -277,6 +277,11 @@ func TestParseEndpoint(t *testing.T) {
 			input:   "http://example.com/nylon",
 			wantErr: true,
 		},
+		{
+			name:    "Port range",
+			input:   "example.com:45300-45320",
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -289,6 +294,98 @@ func TestParseEndpoint(t *testing.T) {
 				assert.Equal(t, tt.expectedHost, host)
 				assert.Equal(t, tt.expectedPort, port)
 			}
+		})
+	}
+
+	t.Run("Port range accepted by spec", func(t *testing.T) {
+		host, ports, err := parseEndpointSpec("example.com:45300-45320")
+		if !assert.NoError(t, err) {
+			return
+		}
+		assert.Equal(t, "example.com", host)
+		expected := make([]uint16, 0, 21)
+		for port := 45300; port <= 45320; port++ {
+			expected = append(expected, uint16(port))
+		}
+		assert.Equal(t, expected, ports)
+	})
+}
+
+func TestExpandEndpoints(t *testing.T) {
+	hostPorts := func(host string, minPort, maxPort int) []string {
+		ports := make([]string, 0, maxPort-minPort+1)
+		for port := minPort; port <= maxPort; port++ {
+			ports = append(ports, host+":"+strconv.Itoa(port))
+		}
+		return ports
+	}
+
+	tests := []struct {
+		name     string
+		input    []string
+		expected []string
+		wantErr  string
+	}{
+		{
+			name:     "entries without a range unchanged",
+			input:    []string{"example.com:57175", "nylon.example.com", "192.0.2.1", "[2001:db8::1]:57175"},
+			expected: []string{"example.com:57175", "nylon.example.com", "192.0.2.1", "[2001:db8::1]:57175"},
+		},
+		{
+			name:     "IPv4 range of 21 ports",
+			input:    []string{"203.0.113.7:45300-45320"},
+			expected: hostPorts("203.0.113.7", 45300, 45320),
+		},
+		{
+			name:     "IPv6 range",
+			input:    []string{"[2001:db8::1]:45300-45302"},
+			expected: []string{"[2001:db8::1]:45300", "[2001:db8::1]:45301", "[2001:db8::1]:45302"},
+		},
+		{
+			name:     "single-port range",
+			input:    []string{"example.com:45300-45300"},
+			expected: []string{"example.com:45300"},
+		},
+		{
+			name:     "mixed list",
+			input:    []string{"example.com", "example.com:57175-57176", "192.0.2.1:45300-45301"},
+			expected: []string{"example.com", "example.com:57175", "example.com:57176", "192.0.2.1:45300", "192.0.2.1:45301"},
+		},
+		{
+			name:     "range keeps the written host",
+			input:    []string{"Router.Example.com.:45300-45301"},
+			expected: []string{"Router.Example.com.:45300", "Router.Example.com.:45301"},
+		},
+		{
+			name:     "upper bound 65535",
+			input:    []string{"example.com:65533-65535"},
+			expected: hostPorts("example.com", 65533, 65535),
+		},
+		{
+			name:    "reversed range",
+			input:   []string{"example.com:45320-45300"},
+			wantErr: "port range must be",
+		},
+		{
+			name:    "zero lower bound",
+			input:   []string{"example.com:0-10"},
+			wantErr: "port range must be",
+		},
+		{
+			name:    "upper bound out of range",
+			input:   []string{"example.com:45300-65536"},
+			wantErr: "port range must be",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			expanded, err := ExpandEndpoints(tt.input)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.expected, expanded)
 		})
 	}
 }

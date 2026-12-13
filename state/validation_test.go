@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"math"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -148,13 +149,76 @@ func TestCentralConfigValidator_Endpoint(t *testing.T) {
 				"example.com:57175",
 				"192.0.2.1",
 				"[2001:db8::1]:57175",
+				"203.0.113.7:45300-45320",
 			},
 		}},
 	}
 	assert.NoError(t, CentralConfigValidator(cfg))
 
+	cfg.Routers[0].Endpoints = []string{"203.0.113.7:45320-45300"}
+	assert.ErrorContains(t, CentralConfigValidator(cfg), "invalid endpoint")
+
 	cfg.Routers[0].Endpoints = []string{"http://example.com"}
 	assert.ErrorContains(t, CentralConfigValidator(cfg), "invalid endpoint")
+}
+
+func TestNodeConfigValidator_LinkCandidates(t *testing.T) {
+	key := GenerateKey()
+	peerKey := GenerateKey()
+	nonPeerKey := GenerateKey()
+
+	central := func(peerEndpoints, nonPeerEndpoints []string) *CentralCfg {
+		return &CentralCfg{
+			Graph: []string{"node1, node2"},
+			Routers: []RouterCfg{
+				{NodeCfg: NodeCfg{Id: "node1", PubKey: key.Pubkey()}},
+				{NodeCfg: NodeCfg{Id: "node2", PubKey: peerKey.Pubkey()}, Endpoints: peerEndpoints},
+				{NodeCfg: NodeCfg{Id: "node3", PubKey: nonPeerKey.Pubkey()}, Endpoints: nonPeerEndpoints},
+			},
+		}
+	}
+	node := func(ports PortSpec, tunables *TunablesOverrides) *LocalCfg {
+		return &LocalCfg{Id: "node1", Port: ports, Key: key, Tunables: tunables}
+	}
+
+	t.Run("limit reached", func(t *testing.T) {
+		cfg := central([]string{candPortRange("203.0.113.7", 45300, 45555)}, nil)
+		assert.NoError(t, NodeConfigValidator(cfg, node(PortSpec{57175, 57176}, nil)))
+	})
+
+	t.Run("over the limit", func(t *testing.T) {
+		cfg := central([]string{candPortRange("203.0.113.7", 45300, 45556)}, nil)
+		err := NodeConfigValidator(cfg, node(PortSpec{57175, 57176}, nil))
+		assert.ErrorContains(t, err, "router node2 has 514 link candidates (2 listen ports x 257 endpoint ports), more than max_link_candidates = 512")
+	})
+
+	t.Run("override raises the limit", func(t *testing.T) {
+		cfg := central([]string{candPortRange("203.0.113.7", 45300, 45556)}, nil)
+		tunables := &TunablesOverrides{MaxLinkCandidates: new(1024)}
+		assert.NoError(t, NodeConfigValidator(cfg, node(PortSpec{57175, 57176}, tunables)))
+	})
+
+	t.Run("non-peer router is not counted", func(t *testing.T) {
+		cfg := central(
+			[]string{candPortRange("203.0.113.7", 45300, 45555)},
+			[]string{candPortRange("203.0.113.8", 45300, 46000)},
+		)
+		assert.NoError(t, NodeConfigValidator(cfg, node(PortSpec{57175, 57176}, nil)))
+	})
+
+	t.Run("range counts by its size", func(t *testing.T) {
+		cfg := central([]string{"example.com:45300-45302"}, nil)
+		assert.NoError(t, NodeConfigValidator(cfg, node(PortSpec{57175, 57176, 57177}, nil)))
+
+		cfg = central([]string{"example.com:45300-45302"}, nil)
+		tunables := &TunablesOverrides{MaxLinkCandidates: new(8)}
+		err := NodeConfigValidator(cfg, node(PortSpec{57175, 57176, 57177}, tunables))
+		assert.ErrorContains(t, err, "9 link candidates (3 listen ports x 3 endpoint ports)")
+	})
+}
+
+func candPortRange(host string, minPort, maxPort int) string {
+	return host + ":" + strconv.Itoa(minPort) + "-" + strconv.Itoa(maxPort)
 }
 
 func TestCentralConfigValidator_PassiveClientNonStaticPrefix(t *testing.T) {
