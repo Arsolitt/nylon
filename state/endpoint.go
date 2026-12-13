@@ -3,6 +3,7 @@ package state
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -136,9 +137,32 @@ func (u *NylonEndpoint) Renew() {
 		u.probeSamples = 0
 	}
 	u.lastHeardBack = time.Now()
+	u.clearQuarantineUnlocked()
+}
+
+// clearQuarantineUnlocked drops the quarantine backoff bookkeeping.
+func (u *NylonEndpoint) clearQuarantineUnlocked() {
 	u.quarantinedAt = time.Time{}
 	u.nextRetry = time.Time{}
 	u.retries = 0
+}
+
+// UnquarantineIfMoved releases a quarantined link at once when its hostname
+// resolves to a different address. The quarantine belongs to the 4-tuple that
+// went silent, and the link has never been heard from at the new address: it
+// is released and its hearing reset, so it becomes a discovery candidate
+// instead of walking the backoff of an address it no longer uses. The cached
+// WireGuard endpoint still points at the address the link last used, which is
+// what makes the comparison possible.
+func (u *NylonEndpoint) UnquarantineIfMoved(ap netip.AddrPort) bool {
+	u.Lock()
+	defer u.Unlock()
+	if u.quarantinedAt.IsZero() || u.WgEndpoint == nil || u.WgEndpoint.DstIPPort() == ap {
+		return false
+	}
+	u.clearQuarantineUnlocked()
+	u.lastHeardBack = time.Time{}
+	return true
 }
 
 // IsQuarantined reports whether the link went silent after being heard and no

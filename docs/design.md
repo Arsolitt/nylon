@@ -825,7 +825,9 @@ leaves the peer's WireGuard endpoint list immediately: no handshake initiation, 
 or probe touches that 4-tuple. It is retried with a jittered exponential backoff; the k-th gap is
 uniform in `[d(k), d(k+1)]` with `d(k) = min(probe_recovery_delay · 2^k, link_quarantine_max_delay)`,
 so the first gaps are 1.5–3, 3–6, 6–12, 12–24 and 24–48 seconds — about 95 seconds in total — and then
-double up to the 1-hour cap. Any reply resets the link and its backoff. The rule applies to single-port
+double up to the 1-hour cap. Any reply resets the link and its backoff. A link whose hostname starts
+resolving to a different address is not held in quarantine: it is probed again at once, because the
+backoff belongs to the address that went silent. The rule applies to single-port
 meshes as well: before it, a dead endpoint stayed in the list and kept receiving handshake
 initiations, which is exactly what keeps a 5-tuple block alive.
 

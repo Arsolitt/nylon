@@ -2,9 +2,12 @@ package state
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/encodeous/nylon/polyamide/conn"
 )
 
 var schedBase = time.Date(2024, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -560,5 +563,86 @@ func TestSchedNow(t *testing.T) {
 	q := NewLinkPlanner(9, nil)
 	if q.Now().IsZero() {
 		t.Fatal("a nil clock must default to time.Now")
+	}
+}
+
+// schedWgEndpoint builds the endpoint state a link sent to addr would carry.
+func schedWgEndpoint(t *testing.T, addr string) conn.Endpoint {
+	t.Helper()
+	wgEp, err := conn.NewDefaultBind().ParseEndpoint(addr)
+	if err != nil {
+		t.Fatalf("parse endpoint %s: %v", addr, err)
+	}
+	return wgEp
+}
+
+// TestSchedUnquarantineIfMoved pins the quarantine to the tuple that went
+// silent: a link whose hostname resolves elsewhere is released at once, while
+// the same address and a link outside the quarantine are left alone.
+func TestSchedUnquarantineIfMoved(t *testing.T) {
+	tun := schedTunables()
+	p := schedPlanner(4, schedBase)
+	moved := schedLink(tun, "node2.example.com:4000", 0, 1000, schedBase)
+	moved.WgEndpoint = schedWgEndpoint(t, "203.0.113.99:4000")
+
+	quarantine := func(ep *NylonEndpoint) {
+		t.Helper()
+		n := &Neighbour{Id: "n", Eps: []Endpoint{ep}}
+		if !p.QuarantineSilent(n, tun, schedBase.Add(10*time.Second)) {
+			t.Fatal("the silent link was not quarantined")
+		}
+	}
+	quarantine(moved)
+
+	same, other := netip.MustParseAddrPort("203.0.113.99:4000"), netip.MustParseAddrPort("203.0.113.120:4000")
+	if moved.UnquarantineIfMoved(same) {
+		t.Fatal("the same address released the quarantine")
+	}
+	if !moved.IsQuarantined() {
+		t.Fatal("a matching address dropped the quarantine")
+	}
+	if !moved.UnquarantineIfMoved(other) {
+		t.Fatal("the moved link was not released")
+	}
+	if moved.IsQuarantined() {
+		t.Fatal("the released link is still quarantined")
+	}
+	if !moved.RetryAt().IsZero() {
+		t.Fatalf("the released link kept a retry time: %s", moved.RetryAt())
+	}
+	if moved.IsActive() {
+		t.Fatal("a moved link counts as heard at its new address")
+	}
+
+	// The silence it was quarantined for belongs to the old address, so the
+	// next pass must not quarantine it again; it is a discovery candidate.
+	silent := schedBase.Add(20 * time.Second)
+	if p.QuarantineSilent(&Neighbour{Id: "n", Eps: []Endpoint{moved}}, tun, silent) {
+		t.Fatal("the moved link was quarantined again at its new address")
+	}
+	if moved.IsQuarantined() {
+		t.Fatal("the moved link is quarantined at its new address")
+	}
+	due := p.DueProbes(&Neighbour{Id: "n", Eps: []Endpoint{moved}}, tun, silent)
+	if got := schedDueCount(due, moved); got != 1 {
+		t.Fatalf("the cold burst returned the moved link %d times, want 1", got)
+	}
+	if !moved.RetryAt().IsZero() {
+		t.Fatalf("the moved link was probed as a retry, retry time %s", moved.RetryAt())
+	}
+
+	active := schedLink(tun, "node2.example.com:4000", 0, 1000, schedBase)
+	active.WgEndpoint = schedWgEndpoint(t, "203.0.113.99:4000")
+	if active.UnquarantineIfMoved(other) {
+		t.Fatal("a link that was not quarantined reported a move")
+	}
+
+	unresolved := schedLink(tun, "node2.example.com:4000", 0, 1000, schedBase)
+	quarantine(unresolved)
+	if unresolved.UnquarantineIfMoved(other) {
+		t.Fatal("a link with no cached endpoint reported a move")
+	}
+	if !unresolved.IsQuarantined() {
+		t.Fatal("a link with no cached endpoint left the quarantine")
 	}
 }

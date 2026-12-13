@@ -333,6 +333,10 @@ func (n *Nylon) probeTick() error {
 	for _, neigh := range n.RouterState.Neighbours {
 		n.LinkPlanner.QuarantineSilent(neigh, &n.RouterTunables, now)
 	}
+	// After the quarantine pass, never before it: a released link is still
+	// silent by its last-heard record and would be quarantined again in the
+	// same tick. The link is cold once released, so DueProbes bursts it now.
+	n.unquarantineMovedLinks()
 	if err := n.syncWireGuardEndpoints(); err != nil {
 		return err
 	}
@@ -358,6 +362,29 @@ func (n *Nylon) probeTick() error {
 		}
 	}
 	return nil
+}
+
+// unquarantineMovedLinks releases the quarantined links whose hostname now
+// resolves to a different address. The backoff belongs to the address that
+// went silent, so a moved link must be probed at once instead of waiting it
+// out.
+func (n *Nylon) unquarantineMovedLinks() {
+	if n.EndpointResolver == nil {
+		return
+	}
+	for _, neigh := range n.RouterState.Neighbours {
+		for _, link := range neigh.Eps {
+			nep := link.AsNylonEndpoint()
+			if nep == nil || !nep.IsQuarantined() {
+				continue
+			}
+			ap, err := n.EndpointResolver.Get(nep.Address)
+			if err != nil {
+				continue
+			}
+			nep.UnquarantineIfMoved(ap)
+		}
+	}
 }
 
 // setColdBootstrap records the cold candidates of a neighbour with no hot link

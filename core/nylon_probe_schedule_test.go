@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/encodeous/nylon/polyamide/conn"
 	"github.com/encodeous/nylon/polyamide/conn/bindtest"
 	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/encodeous/nylon/polyamide/tun/tuntest"
@@ -313,6 +314,55 @@ func TestTickQuarantinesSilentLink(t *testing.T) {
 	}
 	if got := f.endpoints(); len(got) != 0 {
 		t.Fatalf("endpoints = %v while the only link is quarantined, want none", got)
+	}
+}
+
+// TestTickUnquarantinesLinkWhoseAddressMoved pins the dynamic-endpoint recovery
+// path: a link quarantined on an address its hostname no longer resolves to is
+// released and probed on the same tick, while a link that did not move keeps
+// waiting out its backoff.
+func TestTickUnquarantinesLinkWhoseAddressMoved(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	moved := f.link("203.0.113.120:4000", 10*time.Millisecond)
+	stale, err := conn.ParseEndpointOn(f.n.Device.Bind(), 0, "203.0.113.99:4000")
+	if err != nil {
+		t.Fatalf("parse stale endpoint: %v", err)
+	}
+	moved.WgEndpoint = stale
+
+	control := f.link("203.0.113.121:4000", 10*time.Millisecond)
+	matching, err := conn.ParseEndpointOn(f.n.Device.Bind(), 0, "203.0.113.121:4000")
+	if err != nil {
+		t.Fatalf("parse control endpoint: %v", err)
+	}
+	control.WgEndpoint = matching
+
+	f.neigh.Eps = []state.Endpoint{moved, control}
+	f.tickQuarantineOnly(moved)
+	f.tickQuarantineOnly(control)
+	// Tick at the instant the links are silent: a quarantined link is by
+	// definition past the dead threshold, so the released one is cold.
+	f.advance(tun.LinkDeadThreshold + tickDeadMargin)
+
+	// The old address's silence must not return the moved link to quarantine:
+	// it stays a cold candidate and is probed once per ProbeDelay window.
+	for i := range 3 {
+		if i > 0 {
+			f.advance(tun.ProbeDelay)
+		}
+		before := f.n.PingBuf.Len()
+		f.tick()
+		if moved.IsQuarantined() {
+			t.Fatalf("tick %d quarantined the moved link again behind the old backoff", i)
+		}
+		if got := f.n.PingBuf.Len() - before; got != 1 {
+			t.Fatalf("tick %d sent %d probes for the moved link, want one", i, got)
+		}
+	}
+	if !control.IsQuarantined() {
+		t.Fatal("the control link left the quarantine without moving")
 	}
 }
 
