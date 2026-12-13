@@ -7,6 +7,7 @@ package device
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
@@ -508,6 +509,92 @@ func TestMPStagedEndpointDroppedWithSession(t *testing.T) {
 	peer.stagedEndpoint.Unlock()
 	if left != nil {
 		t.Fatal("a live-session drain kept the staged endpoint for a later handshake")
+	}
+}
+
+// TestMPPinnedPeerRefusesUapiEndpoint proves a controller-owned endpoint list
+// survives `wg set <if> peer <pub> endpoint X` while pinned, and is writable
+// again once the list is handed back to the device.
+func TestMPPinnedPeerRefusesUapiEndpoint(t *testing.T) {
+	goroutineLeakCheck(t)
+
+	cfg, _ := genConfigs(t)
+	dev := NewDevice(tuntest.NewChannelTUN().TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, "mppin: "))
+	t.Cleanup(dev.Close)
+	if err := dev.IpcSet(cfg[0]); err != nil {
+		t.Fatalf("configure device: %v", err)
+	}
+	if err := dev.Up(); err != nil {
+		t.Fatalf("bring up device: %v", err)
+	}
+
+	peer := dev.GetPeers()[0]
+	managed, err := conn.ParseEndpointOn(dev.Bind(), 0, "127.0.0.1:31001")
+	if err != nil {
+		t.Fatalf("parse managed endpoint: %v", err)
+	}
+	peer.SetEndpoints([]conn.Endpoint{managed})
+	peer.PinEndpoints()
+
+	publicKey := peer.GetPublicKey()
+	setEndpoint := uapiCfg(
+		"public_key", hex.EncodeToString(publicKey[:]),
+		"endpoint", "127.0.0.1:31002",
+	)
+	err = dev.IpcSet(setEndpoint)
+	if err == nil {
+		t.Fatal("a pinned peer accepted a UAPI endpoint")
+	}
+	if !strings.Contains(err.Error(), "managed by nylon") {
+		t.Fatalf("error = %q, want it to name the endpoint list owner", err)
+	}
+	if got := peer.GetEndpoints(); len(got) != 1 || got[0] != managed {
+		t.Fatalf("endpoints = %v after the refused set, want the managed endpoint kept", got)
+	}
+
+	peer.UnpinEndpoints()
+	if err := dev.IpcSet(setEndpoint); err != nil {
+		t.Fatalf("an unpinned peer refused a UAPI endpoint: %v", err)
+	}
+	got := peer.GetEndpoints()
+	if len(got) != 1 || got[0].DstIPPort() != netip.MustParseAddrPort("127.0.0.1:31002") {
+		t.Fatalf("endpoints = %v after unpinning, want the UAPI endpoint", got)
+	}
+}
+
+// TestMPUnpinEndpointsRestoresRoaming proves a pinned, empty peer ignores a
+// wire-learned endpoint until the list is handed back to the device.
+func TestMPUnpinEndpointsRestoresRoaming(t *testing.T) {
+	goroutineLeakCheck(t)
+
+	cfg, _ := genConfigs(t)
+	dev := NewDevice(tuntest.NewChannelTUN().TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, "mpunpin: "))
+	t.Cleanup(dev.Close)
+	if err := dev.IpcSet(cfg[0]); err != nil {
+		t.Fatalf("configure device: %v", err)
+	}
+	if err := dev.Up(); err != nil {
+		t.Fatalf("bring up device: %v", err)
+	}
+
+	peer := dev.GetPeers()[0]
+	peer.SetEndpoints(nil)
+	peer.PinEndpoints()
+
+	learned, err := conn.ParseEndpointOn(dev.Bind(), 0, "127.0.0.1:31003")
+	if err != nil {
+		t.Fatalf("parse learned endpoint: %v", err)
+	}
+	peer.SetEndpointFromPacket(learned)
+	if got := peer.GetEndpoints(); len(got) != 0 {
+		t.Fatalf("a pinned peer took the wire-learned endpoint: %v", got)
+	}
+
+	peer.UnpinEndpoints()
+	peer.SetEndpointFromPacket(learned)
+	got := peer.GetEndpoints()
+	if len(got) != 1 || got[0] != learned {
+		t.Fatalf("endpoints = %v after unpinning, want the learned endpoint", got)
 	}
 }
 

@@ -449,15 +449,90 @@ func TestSyncLeavesUnchangedEndpoints(t *testing.T) {
 	f.neigh.Eps = []state.Endpoint{fast, slow}
 	f.sync()
 	first := f.endpoints()
-	keys := slices.Clone(f.n.peerEndpoints[tickPeer].keys)
+	applied := slices.Clone(f.n.peerEndpoints[tickPeer].endpoints)
 
 	f.sync()
 	f.sync()
 	if got := f.endpoints(); !slices.Equal(got, first) {
 		t.Fatalf("endpoints = %v after an unchanged sync, want %v", got, first)
 	}
-	if got := f.n.peerEndpoints[tickPeer].keys; !slices.Equal(got, keys) {
-		t.Fatalf("applied keys = %v after an unchanged sync, want %v", got, keys)
+	if got := f.n.peerEndpoints[tickPeer].endpoints; !slices.Equal(got, applied) {
+		t.Fatalf("applied endpoints = %v after an unchanged sync, want %v", got, applied)
+	}
+}
+
+// TestSyncAppliesRebuiltEndpoint pins the resolved-endpoint cache: a link whose
+// hostname answers with another address has its endpoint object rebuilt, and
+// the new object must reach the device even though the configured links did not
+// move.
+func TestSyncAppliesRebuiltEndpoint(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	hot := f.link("203.0.113.130:1000", 10*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{hot}
+	f.sync()
+	applied := f.wg.GetEndpoints()
+	if len(applied) != 1 {
+		t.Fatalf("endpoints = %v, want the hot link", f.endpoints())
+	}
+
+	// GetWgEndpoint rebuilds the endpoint when the resolver answers elsewhere
+	// and caches the new object on the link. Here it is built directly, for the
+	// same address, so the configured link key is unchanged while the object is
+	// not: exactly the DNS rotation the key cache used to miss.
+	fresh, err := conn.NewStdNetBind().ParseEndpoint("203.0.113.130:1000")
+	if err != nil {
+		t.Fatalf("parse fresh endpoint: %v", err)
+	}
+	if fresh == applied[0] {
+		t.Fatal("the fresh endpoint is the applied object")
+	}
+	hot.WgEndpoint = fresh
+
+	f.sync()
+	got := f.wg.GetEndpoints()
+	if len(got) != 1 || got[0] != fresh {
+		t.Fatalf("endpoints = %v after the rebuild, want the rebuilt object", got)
+	}
+}
+
+// TestSyncWireGuardUnpinsPeerThatBecameClient pins the role-change path: a
+// device peer reused across a reload that turns its node from a router into a
+// client must give the endpoint list back, or passive roaming stays silent.
+func TestSyncWireGuardUnpinsPeerThatBecameClient(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	hot := f.link("203.0.113.140:1000", 10*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{hot}
+	if err := f.n.SyncWireGuard(); err != nil {
+		t.Fatalf("sync wireguard: %v", err)
+	}
+
+	learned, err := conn.ParseEndpointOn(f.n.Device.Bind(), 0, "203.0.113.150:1000")
+	if err != nil {
+		t.Fatalf("parse learned endpoint: %v", err)
+	}
+	f.wg.SetEndpointFromPacket(learned)
+	if got := f.wg.GetEndpoints(); len(got) != 1 || got[0].DstIPPort() != netip.MustParseAddrPort("203.0.113.140:1000") {
+		t.Fatalf("endpoints = %v while the router peer is pinned, want the hot link kept", f.endpoints())
+	}
+
+	// Reload: the peer is now a client, so the device owns its list again.
+	f.n.CentralCfg = state.CentralCfg{
+		Routers: []state.RouterCfg{{NodeCfg: state.NodeCfg{Id: tickSelf, PubKey: tickSelfKey.Pubkey()}}},
+		Clients: []state.ClientCfg{{NodeCfg: state.NodeCfg{Id: tickPeer, PubKey: tickPeerKey.Pubkey()}}},
+		Graph:   []string{"tick-self, tick-peer"},
+	}
+	if err := f.n.SyncWireGuard(); err != nil {
+		t.Fatalf("sync wireguard after the role change: %v", err)
+	}
+
+	f.wg.SetEndpointFromPacket(learned)
+	got := f.wg.GetEndpoints()
+	if len(got) != 1 || got[0].DstIPPort() != learned.DstIPPort() {
+		t.Fatalf("endpoints = %v after the role change, want the learned endpoint", got)
 	}
 }
 
@@ -593,6 +668,7 @@ func TestColdBootstrapDropsQuarantinedLink(t *testing.T) {
 	first := f.link("203.0.113.90:1000", 10*time.Millisecond)
 	second := f.cold("203.0.113.91:1000")
 	f.neigh.Eps = []state.Endpoint{first, second}
+	f.sync()
 	f.advance(tun.LinkDeadThreshold + tickDeadMargin)
 	if !f.n.LinkPlanner.QuarantineSilent(f.neigh, &f.n.RouterTunables, f.clock.now) {
 		t.Fatal("silent link was not quarantined")

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/encodeous/nylon/perf"
+	"github.com/encodeous/nylon/polyamide/conn"
 	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/encodeous/nylon/polyamide/tun"
 	"github.com/encodeous/nylon/state"
@@ -35,8 +36,8 @@ type Nylon struct {
 	RouterState *state.RouterState
 	// LinkPlanner drives probing, quarantine and the hot link lists handed to
 	// the WireGuard peers; peerEndpoints caches what the device was last given
-	// per neighbour, so a tick with no change touches neither the device nor
-	// the resolver.
+	// per neighbour, so a tick whose resolved endpoints did not change leaves
+	// the device alone.
 	LinkPlanner        *state.LinkPlanner
 	peerEndpoints      map[state.NodeId]*peerEndpointList
 	AppliedSystem      AppliedSystemState
@@ -101,13 +102,17 @@ type Nylon struct {
 }
 
 // peerEndpointList is the endpoint state last applied to one neighbour's
-// device peer. peer identifies the device peer the keys were applied to, so a
-// recreated peer (pubkey rotation) is noticed and given the list again.
+// device peer. peer identifies the device peer the endpoints were applied to,
+// so a recreated peer (pubkey rotation) is noticed and given the list again;
+// endpoints stores the resolved objects themselves, so a link that resolves
+// elsewhere is applied instead of looking unchanged, and hot is the link list
+// they were resolved from, re-resolved on every tick while the hot set holds.
 type peerEndpointList struct {
-	peer     *device.Peer
-	keys     []state.LinkKey
-	cold     []state.Endpoint
-	hotEmpty bool
+	peer      *device.Peer
+	endpoints []conn.Endpoint
+	hot       []state.Endpoint
+	cold      []state.Endpoint
+	hotEmpty  bool
 }
 
 type AppliedSystemState struct {

@@ -388,30 +388,14 @@ func (n *Nylon) unquarantineMovedLinks() {
 }
 
 // setColdBootstrap records the cold candidates of a neighbour with no hot link
-// and reports whether the burst changed. An empty burst leaves the peer's
-// endpoint list empty: a quarantined link gets no traffic at all.
+// and reports whether the burst changed. It is only called with a non-empty
+// burst, for a peer whose endpoint cache entry already exists (probeTick checks
+// peerHotEmpty and the burst length first). A quarantined link gets no traffic
+// at all, so a burst without cold candidates leaves the list empty.
 func (n *Nylon) setColdBootstrap(peer state.NodeId, burst []state.Endpoint) bool {
 	entry := n.peerEndpoints[peer]
-	var prev []state.Endpoint
-	if entry != nil {
-		prev = entry.cold
-	}
-	if len(burst) == 0 {
-		if len(prev) == 0 {
-			return false
-		}
-		entry.cold = nil
-		return true
-	}
-	if sameLinkSet(prev, burst) {
+	if sameLinkSet(entry.cold, burst) {
 		return false
-	}
-	if entry == nil {
-		if n.peerEndpoints == nil {
-			n.peerEndpoints = make(map[state.NodeId]*peerEndpointList)
-		}
-		entry = &peerEndpointList{}
-		n.peerEndpoints[peer] = entry
 	}
 	entry.cold = burst
 	return true

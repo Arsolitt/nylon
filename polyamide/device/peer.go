@@ -411,13 +411,21 @@ func (peer *Peer) SetPreferRoaming(val bool) {
 }
 
 // PinEndpoints hands the endpoint list to the controller: an endpoint learned
-// from a received packet no longer joins or replaces the list, so the list can
-// be left empty to stop every default-addressed send to the peer. The setting
-// survives a UAPI reconfiguration, which only touches roaming.
+// from a received packet no longer joins or replaces the list, and the UAPI
+// endpoint setter refuses to replace it, so the list can be left empty to stop
+// every default-addressed send to the peer.
 func (peer *Peer) PinEndpoints() {
 	peer.endpoints.Lock()
 	defer peer.endpoints.Unlock()
 	peer.endpoints.pinned = true
+}
+
+// UnpinEndpoints returns the endpoint list to the device: the UAPI endpoint
+// setter and endpoints learned from received packets may write it again.
+func (peer *Peer) UnpinEndpoints() {
+	peer.endpoints.Lock()
+	defer peer.endpoints.Unlock()
+	peer.endpoints.pinned = false
 }
 
 func (peer *Peer) GetPreferRoaming() bool {

@@ -592,6 +592,9 @@ func (device *Device) handlePeerLine(peer *ipcSetPeer, key, value string) error 
 		}
 		peer.endpoints.Lock()
 		defer peer.endpoints.Unlock()
+		if peer.endpoints.pinned {
+			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set endpoint: the endpoint list of this peer is managed by nylon")
+		}
 		peer.endpoints.val = []conn.Endpoint{endpoint}
 
 	case "persistent_keepalive_interval":

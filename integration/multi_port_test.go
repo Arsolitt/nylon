@@ -79,7 +79,11 @@ func TestMultiPortBlockedPairIsLeftWithinDeadThreshold(t *testing.T) {
 	require.True(t, mpLinkActive(a, "b", key), "the pair in use was not active before blocking")
 	mpSetPairLoss(t, m.vh, m.a, key, 1)
 
-	deadline := m.tun.LinkDeadThreshold + m.tun.ProbeDelay
+	// The behavioural bound is LinkDeadThreshold + ProbeDelay, measured from the
+	// last renewal before the block. Observation is granular: quarantine lands
+	// on the next probe tick (ProbeDelay/8) and the deadline is unobservable
+	// until the next 10 ms poll, so two probe ticks are allowed on top.
+	deadline := m.tun.LinkDeadThreshold + m.tun.ProbeDelay + 2*(m.tun.ProbeDelay/8)
 	require.True(t, mpWaitFor(t, deadline, 10*time.Millisecond, func() bool {
 		return !mpEndpointListed(a, "b", key)
 	}), "the blocked pair stayed in a's endpoint list for longer than %v", deadline)
@@ -219,7 +223,11 @@ func TestSinglePortNodeWithSeveralEndpointsQuarantines(t *testing.T) {
 	out, back := mpPairLinks(t, m.vh, m.a, key)
 	mpSetPairLoss(t, m.vh, m.a, key, 1)
 
-	deadline := m.tun.LinkDeadThreshold + m.tun.ProbeDelay
+	// The behavioural bound is LinkDeadThreshold + ProbeDelay, measured from the
+	// last renewal before the block. Observation is granular: quarantine lands
+	// on the next probe tick (ProbeDelay/8) and the deadline is unobservable
+	// until the next 10 ms poll, so two probe ticks are allowed on top.
+	deadline := m.tun.LinkDeadThreshold + m.tun.ProbeDelay + 2*(m.tun.ProbeDelay/8)
 	require.True(t, mpWaitFor(t, deadline, 10*time.Millisecond, func() bool {
 		return !mpEndpointListed(a, "b", key)
 	}), "the blocked pair stayed in a's endpoint list for longer than %v", deadline)

@@ -299,6 +299,12 @@ func (n *Nylon) SyncWireGuard() error {
 		}
 		if n.IsClient(peer) {
 			wgPeer.SetPreferRoaming(true)
+			// A device peer is reused by public key across reloads: a peer that
+			// changes role from router to client must give its list back, or
+			// passive roaming stays silent until a restart. The device may
+			// rewrite a client's list, so the cached one is dropped with it.
+			wgPeer.UnpinEndpoints()
+			n.forgetPeerEndpoints(peer, nil)
 		} else {
 			// Router lists belong to the controller: a quarantined neighbour's
 			// list can be left empty, and inbound roaming must not refill it.
@@ -346,8 +352,10 @@ func (n *Nylon) syncWireGuardEndpoints() error {
 }
 
 // syncPeerEndpoints hands the peer the planner's hot links, head first, or the
-// current cold burst while it has no hot link. Both are compared against what
-// the device already has, so an unchanged tick does not touch it.
+// current cold burst while it has no hot link. The list last handed over is
+// re-resolved on every tick, because a probe from a rotated address rewrites a
+// link's endpoint without changing its key; applyPeerEndpoints compares the
+// resolved objects, so an unchanged tick still does not touch the device.
 func (n *Nylon) syncPeerEndpoints(peer state.NodeId, now time.Time) {
 	wgPeer := n.Device.LookupPeer(device.NoisePublicKey(n.GetRouter(peer).PubKey))
 	neigh := n.RouterState.GetNeighbour(peer)
@@ -361,8 +369,9 @@ func (n *Nylon) syncPeerEndpoints(peer state.NodeId, now time.Time) {
 		// handed to the new identity.
 		n.forgetPeerEndpoints(peer, neigh)
 	}
-	entry, _ := n.endpointEntry(peer, wgPeer)
+	entry, created := n.endpointEntry(peer, wgPeer)
 	if neigh == nil {
+		entry.hot = nil
 		entry.cold = nil
 		entry.hotEmpty = true
 		n.applyPeerEndpoints(peer, wgPeer, nil)
@@ -374,16 +383,24 @@ func (n *Nylon) syncPeerEndpoints(peer state.NodeId, now time.Time) {
 	// recovers after every hot link died still gets applied.
 	applied := n.LinkPlanner.ApplyHotLinks(neigh, &n.RouterTunables, now, func(links []state.Endpoint) {
 		if len(links) > 0 {
+			entry.hot = links
 			entry.cold = nil
 			entry.hotEmpty = false
 			n.applyPeerEndpoints(peer, wgPeer, links)
 			return
 		}
+		entry.hot = nil
 		entry.hotEmpty = true
 		n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, entry.cold))
 	})
-	if !applied && entry.hotEmpty {
-		n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, entry.cold))
+	// A fresh entry has no list to re-resolve; the planner applies the hot set
+	// to it on a key change.
+	if !applied && !created {
+		if entry.hotEmpty {
+			n.applyPeerEndpoints(peer, wgPeer, coldBootstrapLinks(neigh, entry.cold))
+			return
+		}
+		n.applyPeerEndpoints(peer, wgPeer, entry.hot)
 	}
 }
 
@@ -417,24 +434,24 @@ func (n *Nylon) endpointEntry(peer state.NodeId, wgPeer *device.Peer) (entry *pe
 }
 
 // applyPeerEndpoints resolves links and calls SetEndpoints only when the list
-// of resolvable links differs from the one the peer already has. A link that
-// does not resolve is retried on the next call instead of being cached.
+// of resolvable endpoints differs from the one the peer already has. A link
+// that does not resolve is retried on the next call instead of being cached,
+// and a link that resolves elsewhere yields a new endpoint object, so a rotated
+// DNS answer reaches the device even though the configured links did not move.
 func (n *Nylon) applyPeerEndpoints(peer state.NodeId, wgPeer *device.Peer, links []state.Endpoint) {
-	keys := make([]state.LinkKey, 0, len(links))
 	endpoints := make([]conn.Endpoint, 0, len(links))
 	for _, link := range links {
 		nep, err := link.AsNylonEndpoint().GetWgEndpoint(n.Device, n.EndpointResolver)
 		if err != nil {
 			continue
 		}
-		keys = append(keys, link.AsNylonEndpoint().LinkKey())
 		endpoints = append(endpoints, nep)
 	}
 	entry, created := n.endpointEntry(peer, wgPeer)
-	if !created && len(endpoints) == len(links) && slices.Equal(entry.keys, keys) {
+	if !created && len(endpoints) == len(links) && slices.Equal(entry.endpoints, endpoints) {
 		return
 	}
-	entry.keys = keys
+	entry.endpoints = endpoints
 	wgPeer.SetEndpoints(endpoints)
 }
 
