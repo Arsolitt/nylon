@@ -800,7 +800,9 @@ endpoints come from the shared config; the error names both numbers.
 
 Why the pair and not just the destination: in the operator reports, pass/fail is a property of the
 4-tuple in both directions, and roaming is disabled for routers, so outbound traffic follows nylon's
-own choice and no peer can redirect it.
+own choice and no peer can redirect it. The WireGuard endpoint list of a router peer therefore belongs
+to the daemon: an address learned from a received packet never joins it, and `wg set` cannot change it
+(the command answers that the list is managed by nylon).
 
 ### 10.2 Probing schedule
 
@@ -826,8 +828,9 @@ or probe touches that 4-tuple. It is retried with a jittered exponential backoff
 uniform in `[d(k), d(k+1)]` with `d(k) = min(probe_recovery_delay · 2^k, link_quarantine_max_delay)`,
 so the first gaps are 1.5–3, 3–6, 6–12, 12–24 and 24–48 seconds — about 95 seconds in total — and then
 double up to the 1-hour cap. Any reply resets the link and its backoff. A link whose hostname starts
-resolving to a different address is not held in quarantine: it is probed again at once, because the
-backoff belongs to the address that went silent. The rule applies to single-port
+resolving to a different address is not held in quarantine, because the backoff belongs to the address
+that went silent: it becomes a cold candidate, probed at once while no link to that neighbour is alive
+and otherwise on the next exploration step. The rule applies to single-port
 meshes as well: before it, a dead endpoint stayed in the list and kept receiving handshake
 initiations, which is exactly what keeps a 5-tuple block alive.
 
