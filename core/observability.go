@@ -263,7 +263,11 @@ func writePrometheusMetrics(w io.Writer, status *protocol.StatusResponse, sendEr
 			metrics.Metric("nylon_peer_handshake_staleness_seconds", "Seconds since the latest WireGuard handshake.", "gauge", labels, time.Since(time.Unix(0, wg.LatestHandshakeUnix)).Seconds())
 		}
 		for _, endpoint := range neigh.Endpoints {
-			epLabels := map[string]string{"peer": neigh.PeerId, "endpoint": endpoint.Address}
+			epLabels := map[string]string{
+				"peer":       neigh.PeerId,
+				"endpoint":   endpoint.Address,
+				"local_port": strconv.FormatUint(uint64(endpoint.LocalPort), 10),
+			}
 			active := float64(0)
 			if endpoint.Active {
 				active = 1

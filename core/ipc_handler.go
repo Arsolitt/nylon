@@ -167,6 +167,17 @@ func handleStatus(n *Nylon, req *protocol.StatusRequest) *protocol.IpcResponse {
 	if n.Device != nil {
 		listenPort = uint32(n.Device.ListenPort())
 	}
+	listenPorts := make([]uint32, 0, max(1, n.Port.Len()))
+	for _, port := range n.Port.Ports() {
+		listenPorts = append(listenPorts, uint32(port))
+	}
+	if len(listenPorts) == 0 {
+		if listenPort > 0 {
+			listenPorts = append(listenPorts, listenPort)
+		}
+	} else {
+		listenPorts[0] = listenPort
+	}
 
 	return &protocol.IpcResponse{
 		Ok: true,
@@ -176,6 +187,7 @@ func handleStatus(n *Nylon, req *protocol.StatusRequest) *protocol.IpcResponse {
 				Interface:       n.Interface,
 				PublicKey:       keyString(n.Key.Pubkey()),
 				ListenPort:      listenPort,
+				ListenPorts:     listenPorts,
 				ConfigTimestamp: n.Timestamp,
 				TraceEnabled:    n.DBG_trace_tc,
 				Advertised:      buildAdvertisements(n),
@@ -256,15 +268,24 @@ func buildNeighbours(n *Nylon, wgStats map[state.NyPublicKey]device.PeerStatus) 
 }
 
 func (n *Nylon) buildEndpoints(neigh *state.Neighbour) []*protocol.EndpointInfo {
+	primaryPort := uint32(n.Port.Primary())
+	if n.Device != nil {
+		primaryPort = uint32(n.Device.ListenPort())
+	}
 	eps := make([]*protocol.EndpointInfo, 0, len(neigh.Eps))
 	for _, ep := range neigh.Eps {
 		nep := ep.AsNylonEndpoint()
+		localPort := uint32(nep.LocalPort)
+		if localPort == 0 {
+			localPort = primaryPort
+		}
 		var resolved *string
 		if ap, err := n.EndpointResolver.Get(nep.Address); err == nil {
 			resolved = new(ap.String())
 		}
 		eps = append(eps, &protocol.EndpointInfo{
 			Address:         nep.Address,
+			LocalPort:       localPort,
 			Resolved:        resolved,
 			Active:          ep.IsActive(),
 			RemoteInit:      ep.IsRemote(),
@@ -279,7 +300,10 @@ func (n *Nylon) buildEndpoints(neigh *state.Neighbour) []*protocol.EndpointInfo 
 		if cmpMetric := cmp.Compare(a.Metric, b.Metric); cmpMetric != 0 {
 			return cmpMetric
 		}
-		return cmp.Compare(a.Address, b.Address)
+		if cmpAddress := cmp.Compare(a.Address, b.Address); cmpAddress != 0 {
+			return cmpAddress
+		}
+		return cmp.Compare(a.LocalPort, b.LocalPort)
 	})
 	return eps
 }

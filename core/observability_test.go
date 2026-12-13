@@ -312,6 +312,33 @@ func metricSamples(output, name string) []string {
 	return samples
 }
 
+// TestPrometheusEndpointLocalPort: every endpoint series carries the local
+// port the link sends from, so two links to the same peer stay distinct.
+func TestPrometheusEndpointLocalPort(t *testing.T) {
+	status := &protocol.StatusResponse{
+		Node: &protocol.NodeStatus{Stats: &protocol.NodeStats{}},
+		Neighbours: []*protocol.NeighbourInfo{{
+			PeerId:    "bob",
+			Wireguard: &protocol.WireGuardPeerStats{},
+			Endpoints: []*protocol.EndpointInfo{
+				{Address: "203.0.113.7:45300", LocalPort: 24400, Active: true, Metric: 1500},
+				{Address: "203.0.113.8:45300", LocalPort: 57175},
+			},
+		}},
+	}
+	var buf bytes.Buffer
+	writePrometheusMetrics(&buf, status, device.SendErrors{})
+	output := buf.String()
+	require.Equal(t, []string{
+		`nylon_endpoint_active{endpoint="203.0.113.7:45300",local_port="24400",peer="bob"} 1`,
+		`nylon_endpoint_active{endpoint="203.0.113.8:45300",local_port="57175",peer="bob"} 0`,
+	}, metricSamples(output, "nylon_endpoint_active"))
+	require.Equal(t, []string{
+		`nylon_endpoint_metric{endpoint="203.0.113.7:45300",local_port="24400",peer="bob"} 1500`,
+		`nylon_endpoint_metric{endpoint="203.0.113.8:45300",local_port="57175",peer="bob"} 0`,
+	}, metricSamples(output, "nylon_endpoint_metric"))
+}
+
 // TestPrometheusRouteSwitchDeltaMetrics: the decisions recorded for a
 // selected route render as a cumulative histogram whose top bucket equals the
 // count, plus sum, count and sorted reason counters. A route without recorded

@@ -60,7 +60,7 @@ func renderStatus(s *protocol.StatusResponse, opts statusRenderOptions) {
 	fmt.Println(p.header("interface") + ": " + node.Interface)
 	printKV(p, 1, "node", node.NodeId)
 	printKV(p, 1, "public key", node.PublicKey)
-	printKV(p, 1, "listening port", fmt.Sprint(node.ListenPort))
+	printKV(p, 1, "listening ports", listenPortsText(node))
 	printKV(p, 1, "config timestamp", fmt.Sprint(node.ConfigTimestamp))
 	printKV(p, 1, "trace enabled", fmt.Sprint(node.TraceEnabled))
 	printTable(p, 1,
@@ -223,8 +223,20 @@ func bestEndpoint(endpoints []*protocol.EndpointInfo) *protocol.EndpointInfo {
 	return best
 }
 
+func listenPortsText(node *protocol.NodeStatus) string {
+	ports := node.GetListenPorts()
+	if len(ports) == 0 {
+		return fmt.Sprint(node.GetListenPort())
+	}
+	parts := make([]string, 0, len(ports))
+	for _, port := range ports {
+		parts = append(parts, fmt.Sprint(port))
+	}
+	return strings.Join(parts, ", ")
+}
+
 func printEndpoints(p paletteValues, endpoints []*protocol.EndpointInfo, best *protocol.EndpointInfo, full bool) {
-	headers := []string{"address", "resolved", "metric", "state"}
+	headers := []string{"address", "local port", "resolved", "metric", "state"}
 	if full {
 		headers = append(headers, "rtt", "stable rtt")
 	}
@@ -234,7 +246,7 @@ func printEndpoints(p paletteValues, endpoints []*protocol.EndpointInfo, best *p
 		if ep.Resolved != nil {
 			resolved = *ep.Resolved
 		}
-		row := []string{ep.Address, resolved, metricText(p, ep.Metric), endpointFlags(p, ep, best)}
+		row := []string{ep.Address, fmt.Sprint(ep.LocalPort), resolved, metricText(p, ep.Metric), endpointFlags(p, ep, best)}
 		if full {
 			row = append(row, formatDurationNs(ep.FilteredRttNs), formatDurationNs(ep.StabilizedRttNs))
 		}

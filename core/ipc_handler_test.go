@@ -4,13 +4,113 @@ import (
 	"bufio"
 	"errors"
 	"net"
+	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/encodeous/nylon/polyamide/conn"
 	"github.com/encodeous/nylon/polyamide/device"
+	"github.com/encodeous/nylon/polyamide/tun/tuntest"
 	"github.com/encodeous/nylon/protocol"
+	"github.com/encodeous/nylon/state"
+	"github.com/gaissmai/bart"
 )
+
+// statusTestNylon builds a status fixture whose device listens on 57175 while
+// the configured port list and the neighbour links use different primary and
+// secondary ports.
+func statusTestNylon(t *testing.T, ports state.PortSpec, localPorts []uint16) *Nylon {
+	t.Helper()
+	tunables := state.DefaultRouterTunables()
+	dev := device.NewDevice(tuntest.NewChannelTUN().TUN(), conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, "status-test: "))
+	t.Cleanup(dev.Close)
+	if err := dev.IpcSet("listen_port=57175\n"); err != nil {
+		t.Fatalf("set device listen port: %v", err)
+	}
+
+	eps := make([]state.Endpoint, 0, len(localPorts))
+	for i, localPort := range localPorts {
+		address := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.7"), uint16(45300+i)).String()
+		ep := state.NewEndpoint(address, false, nil, &tunables)
+		ep.LocalPort = localPort
+		eps = append(eps, ep)
+	}
+
+	n := &Nylon{
+		ConfigState: state.ConfigState{
+			CentralCfg: state.CentralCfg{
+				Routers: []state.RouterCfg{
+					{NodeCfg: state.NodeCfg{Id: "alice"}},
+					{NodeCfg: state.NodeCfg{Id: "bob"}},
+				},
+				Graph: []string{"alice, bob"},
+			},
+			LocalCfg: state.LocalCfg{Id: "alice", Port: ports},
+		},
+		RouterState: &state.RouterState{
+			RouterTunables: &tunables,
+			Id:             "alice",
+			SelfSeqno:      map[netip.Prefix]uint16{},
+			Routes:         map[netip.Prefix]state.SelRoute{},
+			Sources:        map[state.Source]state.FD{},
+			Advertised:     map[netip.Prefix]state.Advertisement{},
+			Neighbours: []*state.Neighbour{{
+				Id:     "bob",
+				Routes: map[netip.Prefix]state.NeighRoute{},
+				Eps:    eps,
+			}},
+		},
+		EndpointResolver: state.NewEndpointResolver(nil),
+		Device:           dev,
+	}
+	n.router.Tables.Store(&ForwardingTables{
+		Forward: &bart.Table[RouteTableEntry]{},
+		Exit:    &bart.Table[RouteTableEntry]{},
+	})
+	return n
+}
+
+func TestHandleStatusReportsListenAndLocalPorts(t *testing.T) {
+	n := statusTestNylon(t, state.PortSpec{57175, 24400}, []uint16{0, 24400})
+	resp := handleStatus(n, &protocol.StatusRequest{})
+	if !resp.Ok {
+		t.Fatalf("status failed: %s", resp.Error)
+	}
+	node := resp.GetStatus().GetNode()
+	if want := []uint32{57175, 24400}; !slices.Equal(node.ListenPorts, want) {
+		t.Fatalf("listen ports = %v, want %v", node.ListenPorts, want)
+	}
+	if node.ListenPort != 57175 {
+		t.Fatalf("listen port = %d, want 57175", node.ListenPort)
+	}
+
+	endpoints := resp.GetStatus().GetNeighbours()[0].Endpoints
+	localPorts := make([]uint32, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		localPorts = append(localPorts, endpoint.LocalPort)
+	}
+	if want := []uint32{57175, 24400}; !slices.Equal(localPorts, want) {
+		t.Fatalf("endpoint local ports = %v, want %v", localPorts, want)
+	}
+}
+
+func TestHandleStatusReportsSingleDevicePortWhenUnconfigured(t *testing.T) {
+	n := statusTestNylon(t, nil, []uint16{0})
+	resp := handleStatus(n, &protocol.StatusRequest{})
+	if !resp.Ok {
+		t.Fatalf("status failed: %s", resp.Error)
+	}
+	node := resp.GetStatus().GetNode()
+	if want := []uint32{57175}; !slices.Equal(node.ListenPorts, want) {
+		t.Fatalf("listen ports = %v, want %v", node.ListenPorts, want)
+	}
+	endpoints := resp.GetStatus().GetNeighbours()[0].Endpoints
+	if got := endpoints[0].LocalPort; got != 57175 {
+		t.Fatalf("endpoint local port = %d, want 57175", got)
+	}
+}
 
 func TestIPCProbeTimeout(t *testing.T) {
 	tests := []struct {
