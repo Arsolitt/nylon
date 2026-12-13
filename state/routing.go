@@ -205,6 +205,8 @@ type Neighbour struct {
 	Id     NodeId
 	Routes map[netip.Prefix]NeighRoute
 	Eps    []Endpoint
+	// Plan is the probe schedule state for this neighbour's links.
+	Plan LinkPlan
 	// HsStale excludes the neighbour from selection while the WireGuard
 	// handshake is stale; HsStaleSince is the zero time while not stale.
 	HsStale      bool

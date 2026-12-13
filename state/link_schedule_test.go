@@ -1,0 +1,535 @@
+package state
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+)
+
+var schedBase = time.Date(2024, 3, 1, 12, 0, 0, 0, time.UTC)
+
+func schedTunables() *RouterTunables {
+	t := DefaultRouterTunables()
+	return &t
+}
+
+func schedPlanner(seed uint64, clock time.Time) *LinkPlanner {
+	return NewLinkPlanner(seed, func() time.Time { return clock })
+}
+
+func schedSetMetric(ep *NylonEndpoint, metric uint32) {
+	d := MetricToDuration(metric)
+	ep.Lock()
+	defer ep.Unlock()
+	ep.history = make([]time.Duration, ep.t.WindowSamples)
+	for i := range ep.history {
+		ep.history[i] = d
+	}
+	ep.histSort = slices.Clone(ep.history)
+	slices.Sort(ep.histSort)
+	ep.expRTT = float64(d)
+	ep.dirty = false
+}
+
+func schedLink(t *RouterTunables, addr string, port uint16, metric uint32, heard time.Time) *NylonEndpoint {
+	ep := NewEndpoint(addr, true, nil, t)
+	ep.LocalPort = port
+	schedSetMetric(ep, metric)
+	ep.lastHeardBack = heard
+	return ep
+}
+
+func schedKeys(eps []Endpoint) []LinkKey {
+	keys := make([]LinkKey, len(eps))
+	for i, ep := range eps {
+		keys[i] = linkKeyOf(ep)
+	}
+	return keys
+}
+
+// schedBackoff is the d(k) of the contract, capped while doubling so the test
+// itself cannot overflow on large k.
+func schedBackoff(recovery, maxDelay time.Duration, k int) time.Duration {
+	d := recovery
+	for range k {
+		if d >= maxDelay || d > maxDelay/2 {
+			return maxDelay
+		}
+		d *= 2
+	}
+	return min(d, maxDelay)
+}
+
+type schedApply struct {
+	calls int
+	last  []Endpoint
+}
+
+func (a *schedApply) fn(links []Endpoint) {
+	a.calls++
+	a.last = links
+}
+
+func TestSchedQuarantineBackoff(t *testing.T) {
+	tun := schedTunables()
+	cap := tun.LinkQuarantineMaxDelay
+	d := func(k int) time.Duration { return schedBackoff(tun.ProbeRecoveryDelay, cap, k) }
+
+	var first, second []time.Duration
+	for seed := range uint64(50) {
+		p := NewLinkPlanner(seed, func() time.Time { return schedBase })
+		seq := make([]time.Duration, 40)
+		for k := range 40 {
+			g := p.gap(tun, k)
+			lo, hi := d(k), d(k+1)
+			if g < lo || g > hi {
+				t.Fatalf("seed %d attempt %d: gap %s outside [%s, %s]", seed, k, g, lo, hi)
+			}
+			if g > cap {
+				t.Fatalf("seed %d attempt %d: gap %s above cap %s", seed, k, g, cap)
+			}
+			if lo == cap && g != cap {
+				t.Fatalf("seed %d attempt %d: capped bound produced gap %s", seed, k, g)
+			}
+			seq[k] = g
+		}
+		switch seed {
+		case 0:
+			first = seq
+		case 1:
+			second = seq
+		}
+	}
+	if slices.Equal(first, second) {
+		t.Fatal("different seeds produced the same backoff sequence")
+	}
+}
+
+func TestSchedHotSet(t *testing.T) {
+	tun := schedTunables()
+	tun.ProbeHotLinks = 2
+	p := schedPlanner(1, schedBase)
+	dead := schedLink(tun, "dead:1", 0, 500, schedBase.Add(-time.Minute))
+	slow := schedLink(tun, "slow:1", 0, 3000, schedBase)
+	fast := schedLink(tun, "fast:1", 0, 1000, schedBase)
+	mid := schedLink(tun, "mid:1", 0, 2000, schedBase)
+	n := &Neighbour{Id: "n", Eps: []Endpoint{dead, slow, fast, mid}}
+
+	var got []Endpoint
+	if !p.ApplyHotLinks(n, tun, schedBase, func(links []Endpoint) { got = links }) {
+		t.Fatal("the first evaluation must apply the hot set")
+	}
+	want := []LinkKey{fast.LinkKey(), mid.LinkKey()}
+	if keys := schedKeys(got); !slices.Equal(keys, want) {
+		t.Fatalf("hot set = %v, want %v", keys, want)
+	}
+}
+
+func TestSchedStickyHead(t *testing.T) {
+	setup := func(t *testing.T, hold time.Duration) (*RouterTunables, *LinkPlanner, *Neighbour, *schedApply) {
+		t.Helper()
+		tun := schedTunables()
+		tun.ProbeHotLinks = 4
+		tun.RouteSwitchHold = hold
+		return tun, schedPlanner(2, schedBase), &Neighbour{Id: "n"}, &schedApply{}
+	}
+
+	t.Run("deadband rejects challenger", func(t *testing.T) {
+		tun, p, n, ap := setup(t, 300*time.Millisecond)
+		head := schedLink(tun, "head:1", 0, 1000, schedBase)
+		n.Eps = []Endpoint{head}
+		p.ApplyHotLinks(n, tun, schedBase, ap.fn)
+		challenger := schedLink(tun, "chal:1", 0, 950, schedBase)
+		n.Eps = append(n.Eps, challenger)
+		if !p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+			t.Fatal("adding a hot link must apply")
+		}
+		before := ap.calls
+		for _, dt := range []time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond, time.Second} {
+			if p.ApplyHotLinks(n, tun, schedBase.Add(dt), ap.fn) {
+				t.Fatalf("inferior challenger displaced the head after %s", dt)
+			}
+		}
+		if ap.calls != before {
+			t.Fatalf("apply ran %d times without a hot-set change", ap.calls-before)
+		}
+		if ap.last[0].AsNylonEndpoint() != head {
+			t.Fatal("head is no longer first")
+		}
+	})
+
+	t.Run("superior challenger switches after hold", func(t *testing.T) {
+		tun, p, n, ap := setup(t, 300*time.Millisecond)
+		head := schedLink(tun, "head:1", 0, 1000, schedBase)
+		challenger := schedLink(tun, "chal:1", 0, 500, schedBase)
+		n.Eps = []Endpoint{head}
+		p.ApplyHotLinks(n, tun, schedBase, ap.fn)
+		n.Eps = append(n.Eps, challenger)
+		if !p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+			t.Fatal("adding a hot link must apply")
+		}
+		if p.ApplyHotLinks(n, tun, schedBase.Add(300*time.Millisecond-time.Nanosecond), ap.fn) {
+			t.Fatal("head switched before the hold elapsed")
+		}
+		if !p.ApplyHotLinks(n, tun, schedBase.Add(300*time.Millisecond), ap.fn) {
+			t.Fatal("head did not switch once the hold elapsed")
+		}
+		if keys := schedKeys(ap.last); !slices.Equal(keys, []LinkKey{challenger.LinkKey(), head.LinkKey()}) {
+			t.Fatalf("hot set = %v, want challenger first", keys)
+		}
+	})
+
+	t.Run("superiority breaking inside the hold restarts it", func(t *testing.T) {
+		tun, p, n, ap := setup(t, 300*time.Millisecond)
+		head := schedLink(tun, "head:1", 0, 1000, schedBase)
+		challenger := schedLink(tun, "chal:1", 0, 500, schedBase)
+		n.Eps = []Endpoint{head}
+		p.ApplyHotLinks(n, tun, schedBase, ap.fn)
+		n.Eps = append(n.Eps, challenger)
+		p.ApplyHotLinks(n, tun, schedBase, ap.fn)
+
+		schedSetMetric(challenger, 1000)
+		if p.ApplyHotLinks(n, tun, schedBase.Add(150*time.Millisecond), ap.fn) {
+			t.Fatal("a challenger inside the deadband must not switch")
+		}
+		schedSetMetric(challenger, 500)
+		if p.ApplyHotLinks(n, tun, schedBase.Add(300*time.Millisecond), ap.fn) {
+			t.Fatal("the restarted window must not switch at the old deadline")
+		}
+		if ap.last[0].AsNylonEndpoint() != head {
+			t.Fatal("head changed while the challenger window restarted")
+		}
+		if !p.ApplyHotLinks(n, tun, schedBase.Add(600*time.Millisecond), ap.fn) {
+			t.Fatal("head did not switch after the restarted hold")
+		}
+		if ap.last[0].AsNylonEndpoint() != challenger {
+			t.Fatal("challenger is not the new head")
+		}
+	})
+
+	t.Run("dead head is replaced at once", func(t *testing.T) {
+		tun, p, n, ap := setup(t, 300*time.Millisecond)
+		head := schedLink(tun, "head:1", 0, 1000, schedBase)
+		other := schedLink(tun, "other:1", 0, 2000, schedBase)
+		n.Eps = []Endpoint{head, other}
+		p.ApplyHotLinks(n, tun, schedBase, ap.fn)
+		head.Lock()
+		head.lastHeardBack = schedBase.Add(-time.Minute)
+		head.Unlock()
+		if !p.ApplyHotLinks(n, tun, schedBase.Add(time.Millisecond), ap.fn) {
+			t.Fatal("the death of the head must apply a new hot set")
+		}
+		if keys := schedKeys(ap.last); !slices.Equal(keys, []LinkKey{other.LinkKey()}) {
+			t.Fatalf("hot set = %v, want only the surviving link", keys)
+		}
+	})
+
+	t.Run("zero hold switches at once", func(t *testing.T) {
+		tun, p, n, ap := setup(t, 0)
+		head := schedLink(tun, "head:1", 0, 1000, schedBase)
+		challenger := schedLink(tun, "chal:1", 0, 500, schedBase)
+		n.Eps = []Endpoint{head}
+		p.ApplyHotLinks(n, tun, schedBase, ap.fn)
+		n.Eps = append(n.Eps, challenger)
+		if !p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+			t.Fatal("zero hold did not switch at once")
+		}
+		if ap.last[0].AsNylonEndpoint() != challenger {
+			t.Fatal("challenger is not the new head")
+		}
+	})
+}
+
+func schedDueHas(due []Endpoint, ep Endpoint) bool {
+	key := linkKeyOf(ep)
+	count := 0
+	for _, got := range due {
+		if linkKeyOf(got) == key {
+			count++
+		}
+	}
+	return count > 0
+}
+
+func schedDueCount(due []Endpoint, ep Endpoint) int {
+	key := linkKeyOf(ep)
+	count := 0
+	for _, got := range due {
+		if linkKeyOf(got) == key {
+			count++
+		}
+	}
+	return count
+}
+
+func TestSchedQuarantine(t *testing.T) {
+	tun := schedTunables()
+	p := schedPlanner(3, schedBase)
+	d := func(k int) time.Duration {
+		return schedBackoff(tun.ProbeRecoveryDelay, tun.LinkQuarantineMaxDelay, k)
+	}
+	heard := schedLink(tun, "heard:1", 0, 1000, schedBase)
+	never := schedLink(tun, "never:1", 0, 0, time.Time{})
+	n := &Neighbour{Id: "n", Eps: []Endpoint{heard, never}}
+
+	now := schedBase.Add(10 * time.Second)
+	if !p.QuarantineSilent(n, tun, now) {
+		t.Fatal("a silent heard link must be quarantined")
+	}
+	if !heard.IsQuarantined() {
+		t.Fatal("the silent link is not quarantined")
+	}
+	if never.IsQuarantined() {
+		t.Fatal("a never-heard link must not be quarantined")
+	}
+	retry := heard.RetryAt()
+	if retry.Before(now.Add(d(0))) || retry.After(now.Add(d(1))) {
+		t.Fatalf("first retry %s is not one first backoff step from %s", retry, now)
+	}
+	if p.QuarantineSilent(n, tun, now) {
+		t.Fatal("re-quarantining the same link must not report a change")
+	}
+
+	if schedDueHas(p.DueProbes(n, tun, retry.Add(-time.Nanosecond)), heard) {
+		t.Fatal("a quarantined link was probed before its retry")
+	}
+	due := p.DueProbes(n, tun, retry)
+	if got := schedDueCount(due, heard); got != 1 {
+		t.Fatalf("retry tick returned the quarantined link %d times, want 1", got)
+	}
+	next := heard.RetryAt()
+	if delta := next.Sub(retry); delta < d(1) || delta > d(2) {
+		t.Fatalf("second gap %s outside [%s, %s]", delta, d(1), d(2))
+	}
+	if schedDueHas(p.DueProbes(n, tun, retry), heard) {
+		t.Fatal("the retry was returned twice")
+	}
+
+	prevLo := d(1)
+	prev := next
+	for k := 2; k <= 5; k++ {
+		due := p.DueProbes(n, tun, prev)
+		if got := schedDueCount(due, heard); got != 1 {
+			t.Fatalf("retry %d returned the link %d times, want 1", k, got)
+		}
+		next = heard.RetryAt()
+		delta := next.Sub(prev)
+		lo, hi := d(k), d(k+1)
+		if delta < lo || delta > hi {
+			t.Fatalf("gap %d = %s outside [%s, %s]", k, delta, lo, hi)
+		}
+		if lo < prevLo {
+			t.Fatalf("retry %d lowered the backoff bound to %s from %s", k, lo, prevLo)
+		}
+		if lo == prevLo && lo != tun.LinkQuarantineMaxDelay {
+			t.Fatalf("retry %d kept the same backoff bound %s", k, lo)
+		}
+		prevLo = lo
+		prev = next
+	}
+
+	heard.Renew()
+	if heard.IsQuarantined() {
+		t.Fatal("Renew did not clear the quarantine")
+	}
+	if !heard.RetryAt().IsZero() {
+		t.Fatal("Renew left a retry time behind")
+	}
+	heard.Lock()
+	heard.lastHeardBack = schedBase
+	heard.Unlock()
+	again := schedBase.Add(10 * time.Second)
+	if !p.QuarantineSilent(n, tun, again) {
+		t.Fatal("the link did not go back to quarantine after Renew")
+	}
+	if delta := heard.RetryAt().Sub(again); delta < d(0) || delta > d(1) {
+		t.Fatalf("backoff after Renew = %s, want the first gap [%s, %s]", delta, d(0), d(1))
+	}
+	if p.QuarantineSilent(n, tun, again) {
+		t.Fatal("a second pass must not quarantine anything")
+	}
+}
+
+func TestSchedSpread(t *testing.T) {
+	tun := schedTunables()
+	tun.ProbeHotLinks = 3
+	p := schedPlanner(7, schedBase)
+	eps := []*NylonEndpoint{
+		schedLink(tun, "a:1", 0, 1000, schedBase),
+		schedLink(tun, "b:1", 0, 2000, schedBase),
+		schedLink(tun, "c:1", 0, 3000, schedBase),
+	}
+	n := &Neighbour{Id: "n", Eps: []Endpoint{eps[0], eps[1], eps[2]}}
+
+	counts := make(map[LinkKey]int, len(eps))
+	firstTick := 0
+	for step := range 1001 {
+		now := schedBase.Add(time.Duration(step) * time.Millisecond)
+		due := p.DueProbes(n, tun, now)
+		if step == 0 {
+			firstTick = len(due)
+		}
+		for _, ep := range due {
+			counts[linkKeyOf(ep)]++
+		}
+	}
+	for _, ep := range eps {
+		if got := counts[ep.LinkKey()]; got != 1 {
+			t.Fatalf("link %s probed %d times in one ProbeDelay window, want 1", ep.Address, got)
+		}
+	}
+	if firstTick >= len(eps) {
+		t.Fatalf("all %d hot links probed on the first tick", len(eps))
+	}
+}
+
+func TestSchedExploration(t *testing.T) {
+	tun := schedTunables()
+	tun.ProbeDiscoveryDelay = 10 * time.Second
+	tun.LinkDeadThreshold = time.Hour
+	p := schedPlanner(11, schedBase)
+	hot := schedLink(tun, "hot:1", 0, 1000, schedBase)
+	cold := []*NylonEndpoint{
+		schedLink(tun, "c0:1", 0, 0, time.Time{}),
+		schedLink(tun, "c1:1", 0, 0, time.Time{}),
+		schedLink(tun, "c2:1", 0, 0, time.Time{}),
+	}
+	n := &Neighbour{Id: "n", Eps: []Endpoint{hot, cold[0], cold[1], cold[2]}}
+	coldSet := make(map[LinkKey]struct{}, len(cold))
+	for _, ep := range cold {
+		coldSet[ep.LinkKey()] = struct{}{}
+	}
+
+	var picked []LinkKey
+	for step := range 4 {
+		now := schedBase.Add(time.Duration(step) * tun.ProbeDiscoveryDelay)
+		perTick := 0
+		for _, ep := range p.DueProbes(n, tun, now) {
+			key := linkKeyOf(ep)
+			if _, ok := coldSet[key]; ok {
+				picked = append(picked, key)
+				perTick++
+			}
+		}
+		if perTick != 1 {
+			t.Fatalf("discovery interval %d explored %d cold links, want 1", step, perTick)
+		}
+	}
+	if len(picked) != 4 {
+		t.Fatalf("picked %d cold links over four discovery intervals, want 4", len(picked))
+	}
+	if picked[0] == picked[1] || picked[0] == picked[2] || picked[1] == picked[2] {
+		t.Fatalf("cold links repeated before all were explored: %v", picked[:3])
+	}
+	if picked[3] != picked[0] {
+		t.Fatalf("round robin did not wrap: picked %v", picked)
+	}
+}
+
+func TestSchedBurst(t *testing.T) {
+	tun := schedTunables()
+	tun.ProbeHotLinks = 3
+	p := schedPlanner(5, schedBase)
+	eps := make([]Endpoint, 5)
+	for i := range eps {
+		eps[i] = schedLink(tun, fmt.Sprintf("c%d:1", i), 0, 0, time.Time{})
+	}
+	n := &Neighbour{Id: "n", Eps: eps}
+
+	due := p.DueProbes(n, tun, schedBase)
+	if len(due) != 3 {
+		t.Fatalf("first burst probed %d cold links, want 3", len(due))
+	}
+	if due := p.DueProbes(n, tun, schedBase.Add(tun.ProbeDelay-time.Nanosecond)); len(due) != 0 {
+		t.Fatalf("mid-interval tick probed %d links, want 0", len(due))
+	}
+	if due := p.DueProbes(n, tun, schedBase.Add(tun.ProbeDelay)); len(due) != 3 {
+		t.Fatalf("second burst probed %d cold links, want 3", len(due))
+	}
+}
+
+func TestSchedApplyHotLinks(t *testing.T) {
+	tun := schedTunables()
+	tun.RouteSwitchHold = 0
+	p := schedPlanner(6, schedBase)
+	n := &Neighbour{Id: "n"}
+	ap := &schedApply{}
+
+	if !p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+		t.Fatal("a neighbour without links must apply an empty list first")
+	}
+	if ap.calls != 1 || len(ap.last) != 0 {
+		t.Fatalf("first apply = %d calls, %d links", ap.calls, len(ap.last))
+	}
+	if p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+		t.Fatal("an unchanged empty list applied again")
+	}
+
+	a := schedLink(tun, "a:1", 0, 1000, schedBase)
+	n.Eps = []Endpoint{a}
+	if !p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+		t.Fatal("a new hot link must apply")
+	}
+	if keys := schedKeys(ap.last); !slices.Equal(keys, []LinkKey{a.LinkKey()}) {
+		t.Fatalf("applied %v, want [a]", keys)
+	}
+	if p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+		t.Fatal("an unchanged hot list applied again")
+	}
+
+	b := schedLink(tun, "b:1", 0, 500, schedBase)
+	n.Eps = []Endpoint{a, b}
+	if !p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+		t.Fatal("a reordered hot list must apply")
+	}
+	if keys := schedKeys(ap.last); !slices.Equal(keys, []LinkKey{b.LinkKey(), a.LinkKey()}) {
+		t.Fatalf("applied %v, want [b a]", keys)
+	}
+	if p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+		t.Fatal("an unchanged reordered list applied again")
+	}
+
+	n.Eps = []Endpoint{a}
+	if !p.ApplyHotLinks(n, tun, schedBase, ap.fn) {
+		t.Fatal("a removed hot link must apply")
+	}
+	if keys := schedKeys(ap.last); !slices.Equal(keys, []LinkKey{a.LinkKey()}) {
+		t.Fatalf("applied %v, want [a]", keys)
+	}
+}
+
+// TestSchedPlannerClock proves liveness is read from the instant the planner is
+// given, not from the endpoint's wall clock.
+func TestSchedPlannerClock(t *testing.T) {
+	tun := schedTunables()
+	// lastHeardBack sits in 2024, so the wall clock sees a dead link.
+	ep := schedLink(tun, "a:1", 0, 1000, schedBase)
+	p := schedPlanner(12, time.Now())
+	n := &Neighbour{Id: "n", Eps: []Endpoint{ep}}
+
+	var got []Endpoint
+	if !p.ApplyHotLinks(n, tun, schedBase.Add(time.Second), func(links []Endpoint) { got = links }) {
+		t.Fatal("the caller's clock says the link is alive; the hot set must apply")
+	}
+	if len(got) != 1 {
+		t.Fatalf("planner treated a link alive at its clock as dead: %d hot links", len(got))
+	}
+	if !p.ApplyHotLinks(n, tun, schedBase.Add(10*time.Second), func(links []Endpoint) { got = links }) {
+		t.Fatal("the caller's clock says the link is dead; the hot set must change")
+	}
+	if len(got) != 0 {
+		t.Fatalf("dead link left in the hot set: %d links", len(got))
+	}
+}
+
+func TestSchedNow(t *testing.T) {
+	p := NewLinkPlanner(9, func() time.Time { return schedBase })
+	if !p.Now().Equal(schedBase) {
+		t.Fatalf("Now() = %s, want %s", p.Now(), schedBase)
+	}
+	q := NewLinkPlanner(9, nil)
+	if q.Now().IsZero() {
+		t.Fatal("a nil clock must default to time.Now")
+	}
+}

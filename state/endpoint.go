@@ -42,6 +42,10 @@ type NylonEndpoint struct {
 	dirty         bool
 	prevMedian    time.Duration
 	lastHeardBack time.Time
+	quarantinedAt time.Time
+	nextRetry     time.Time
+	retries       int
+	nextProbe     time.Time
 	probeLoss     float64
 	lossAlpha     float64
 	probeSuccess  float64
@@ -96,6 +100,19 @@ func (u *NylonEndpoint) isActiveUnlocked() bool {
 	return time.Since(u.lastHeardBack) <= u.t.LinkDeadThreshold
 }
 
+// isActiveAtUnlocked is IsActive measured against a caller-supplied clock and
+// with a never-heard link counted as dead even when that clock sits near the
+// zero time.
+func (u *NylonEndpoint) isActiveAtUnlocked(now time.Time) bool {
+	return !u.lastHeardBack.IsZero() && now.Sub(u.lastHeardBack) <= u.t.LinkDeadThreshold
+}
+
+func (u *NylonEndpoint) isActiveAt(now time.Time) bool {
+	u.RLock()
+	defer u.RUnlock()
+	return u.isActiveAtUnlocked(now)
+}
+
 func (u *NylonEndpoint) lossDeadUnlocked() bool {
 	return u.t.ProbeTimeout > 0 && u.t.LossDemotionThreshold > 0 &&
 		u.probeSamples >= uint32(u.t.MinimumConfidenceWindow) && u.probeSuccess < u.t.LossDemotionThreshold
@@ -119,6 +136,25 @@ func (u *NylonEndpoint) Renew() {
 		u.probeSamples = 0
 	}
 	u.lastHeardBack = time.Now()
+	u.quarantinedAt = time.Time{}
+	u.nextRetry = time.Time{}
+	u.retries = 0
+}
+
+// IsQuarantined reports whether the link went silent after being heard and no
+// probe may be sent until RetryAt.
+func (u *NylonEndpoint) IsQuarantined() bool {
+	u.RLock()
+	defer u.RUnlock()
+	return !u.quarantinedAt.IsZero()
+}
+
+// RetryAt is when the quarantined link is probed next; it is the zero time when
+// the link is not quarantined.
+func (u *NylonEndpoint) RetryAt() time.Time {
+	u.RLock()
+	defer u.RUnlock()
+	return u.nextRetry
 }
 
 func (u *NylonEndpoint) RecordProbe(success bool) {
@@ -222,12 +258,19 @@ func (u *NylonEndpoint) UpdatePing(ping time.Duration) {
 }
 
 func (u *NylonEndpoint) Metric() uint32 {
+	return u.metricAt(time.Now())
+}
+
+// metricAt is Metric evaluated against a caller-supplied clock, so the link
+// planner and its caller agree on which links are dead.
+func (u *NylonEndpoint) metricAt(now time.Time) uint32 {
 	u.RLock()
 	lossDead := u.lossDeadUnlocked()
 	confident := u.probeSamples >= uint32(u.t.MinimumConfidenceWindow)
 	loss := u.probeLoss
+	active := u.isActiveAtUnlocked(now)
 	u.RUnlock()
-	if !u.IsActive() || lossDead {
+	if !active || lossDead {
 		return INF
 	}
 	base := DurationToMetric(u.StabilizedPing())
