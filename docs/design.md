@@ -822,17 +822,21 @@ long as one hot link answers.
 
 ### 10.3 Quarantine
 
-A link that was heard from and then stays silent for `link_dead_threshold` (5 s) is quarantined. It
-leaves the peer's WireGuard endpoint list immediately: no handshake initiation, keepalive, data packet
-or probe touches that 4-tuple. It is retried with a jittered exponential backoff; the k-th gap is
-uniform in `[d(k), d(k+1)]` with `d(k) = min(probe_recovery_delay · 2^k, link_quarantine_max_delay)`,
-so the first gaps are 1.5–3, 3–6, 6–12, 12–24 and 24–48 seconds — about 95 seconds in total — and then
-double up to the 1-hour cap. Any reply resets the link and its backoff. A link whose hostname starts
-resolving to a different address is not held in quarantine, because the backoff belongs to the address
-that went silent: it becomes a cold candidate, probed at once while no link to that neighbour is alive
-and otherwise on the next exploration step. The rule applies to single-port
-meshes as well: before it, a dead endpoint stayed in the list and kept receiving handshake
-initiations, which is exactly what keeps a 5-tuple block alive.
+A link that is in a neighbour's applied hot set and then stays silent for `link_dead_threshold`
+(5 s) is quarantined. It leaves the peer's WireGuard endpoint list immediately: no handshake
+initiation, keepalive, data packet or probe touches that 4-tuple. It is retried with a jittered
+exponential backoff; the k-th gap is uniform in `[d(k), d(k+1)]` with
+`d(k) = min(probe_recovery_delay · 2^k, link_quarantine_max_delay)`, so the first gaps are 1.5–3,
+3–6, 6–12, 12–24 and 24–48 seconds — about 95 seconds in total — and then double up to the 1-hour
+cap. A reply to a hot link resets the link and its backoff. A link that was heard from but is not in
+the applied hot set (an explored candidate that did not make the top of the list) is not
+quarantined: it returns to the cold pool and is probed again only when exploration reaches it, or
+while no hot link is alive when the cold burst runs. A link whose hostname starts resolving to a
+different address is not held in quarantine, because the backoff belongs to the address that went
+silent: it becomes a cold candidate, probed at once while no link to that neighbour is alive and
+otherwise on the next exploration step. The rule applies to single-port meshes as well: before it, a
+dead endpoint stayed in the list and kept receiving handshake initiations, which is exactly what
+keeps a 5-tuple block alive.
 
 ### 10.4 Sticky head
 

@@ -76,7 +76,7 @@ port: [57175, 24400-24410] # 57175 is the primary; 24400 through 24410 are secon
 | --- | --- | --- |
 | `probe_hot_links` | `4` | Hot links kept and probed every `probe_delay` per neighbour; the rest of the candidate space is explored more slowly. Must be at least `1`. |
 | `max_link_candidates` | `512` | Upper bound on this node's listen ports times one neighbour's expanded endpoint ports. Must be at least `1`. |
-| `link_quarantine_max_delay` | `1h` | Ceiling of the retry backoff for a link that went silent. Must be greater than `0` and at least `probe_recovery_delay` (default `1.5s`). |
+| `link_quarantine_max_delay` | `1h` | Ceiling of the retry backoff for a hot link that went silent. Must be greater than `0` and at least `probe_recovery_delay` (default `1.5s`). |
 
 A node whose product exceeds `max_link_candidates` fails validation with `router <peer> has <n> link candidates (<ports> listen ports x <endpoints> endpoint ports), more than max_link_candidates = <cap>`; the check runs per neighbour at startup and on every config apply.
 
