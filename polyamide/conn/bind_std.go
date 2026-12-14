@@ -92,7 +92,8 @@ func NewStdNetBind() Bind {
 }
 
 // newLightStdNetBind returns a bind for a secondary MultiBind port: a small
-// receive batch, no receive offload, and endpoints stamped with port.
+// receive batch, sockets created without UDP_GRO, and endpoints stamped with
+// port.
 func newLightStdNetBind(port uint16) *StdNetBind {
 	b := NewStdNetBind().(*StdNetBind)
 	b.batchSize = min(SecondaryBatchSize, stdNetBatchSize())
@@ -157,8 +158,8 @@ func (e *StdNetEndpoint) LocalPort() uint16 {
 	return e.localPort
 }
 
-func listenNet(network string, port int) (*net.UDPConn, int, error) {
-	conn, err := listenConfig().ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
+func listenNet(network string, port int, gro bool) (*net.UDPConn, int, error) {
+	conn, err := listenConfig(gro).ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -186,6 +187,12 @@ func (s *StdNetBind) Open(uport uint16) ([]ReceiveFunc, uint16, error) {
 		return nil, 0, ErrBindAlreadyOpen
 	}
 
+	// UDP_GRO is opt-in at socket creation and only for a bind whose receive
+	// path splits coalesced datagrams. A light bind's batch of 16 is smaller
+	// than the largest GRO group and its receive path reads without splitting,
+	// so its sockets must keep UDP_GRO off.
+	gro := s.batchSize >= IdealBatchSize
+
 	// Attempt to open ipv4 and ipv6 listeners on the same port.
 	// If uport is 0, we can retry on failure.
 again:
@@ -194,13 +201,13 @@ again:
 	var v4pc *ipv4.PacketConn
 	var v6pc *ipv6.PacketConn
 
-	v4conn, port, err = listenNet("udp4", port)
+	v4conn, port, err = listenNet("udp4", port, gro)
 	if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
 		return nil, 0, err
 	}
 
 	// Listen on the same port as we're using for ipv4.
-	v6conn, port, err = listenNet("udp6", port)
+	v6conn, port, err = listenNet("udp6", port, gro)
 	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
 		v4conn.Close()
 		tries++
@@ -215,7 +222,8 @@ again:
 		s.ipv4TxOffload, s.ipv4RxOffload = supportsUDPOffload(v4conn)
 		if s.batchSize < IdealBatchSize {
 			// GRO yields up to IdealBatchSize messages, more than a light bind's
-			// caller supplies buffers for.
+			// caller supplies buffers for; the socket was created without
+			// UDP_GRO.
 			s.ipv4RxOffload = false
 		}
 		if runtime.GOOS == "linux" || runtime.GOOS == "android" {

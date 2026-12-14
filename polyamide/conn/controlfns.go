@@ -26,15 +26,29 @@ type controlFn func(network, address string, c syscall.RawConn) error
 // that can apply socket options.
 var controlFns = []controlFn{}
 
+// groControlFns applies the receive-offload socket option. It is applied only
+// when listening with gro set: a socket whose receive path does not split
+// coalesced datagrams must not have UDP_GRO enabled, or the kernel merges
+// datagrams into one message that the receive path treats as a single packet.
+var groControlFns = []controlFn{}
+
 // listenConfig returns a net.ListenConfig that applies the controlFns to the
 // socket prior to bind. This is used to apply socket buffer sizing and packet
-// information OOB configuration for sticky sockets.
-func listenConfig() *net.ListenConfig {
+// information OOB configuration for sticky sockets. When gro is true, the
+// groControlFns are applied as well.
+func listenConfig(gro bool) *net.ListenConfig {
 	return &net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {
 			for _, fn := range controlFns {
 				if err := fn(network, address, c); err != nil {
 					return err
+				}
+			}
+			if gro {
+				for _, fn := range groControlFns {
+					if err := fn(network, address, c); err != nil {
+						return err
+					}
 				}
 			}
 			return nil

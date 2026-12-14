@@ -457,18 +457,34 @@ func TestMultiBindSecondaryDisablesReceiveOffload(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
 		t.Skip("receive offload is enabled on Linux only")
 	}
+	if !groKernelSupported() {
+		t.Skip("the kernel does not support UDP GRO")
+	}
 	probe := NewStdNetBind().(*StdNetBind)
 	if _, _, err := probe.Open(0); err != nil {
 		t.Fatal(err)
 	}
 	probe.mu.Lock()
-	groSupported := probe.ipv4RxOffload || probe.ipv6RxOffload
+	rx4, rx6 := probe.ipv4RxOffload, probe.ipv6RxOffload
+	probeConns := []*net.UDPConn{probe.ipv4, probe.ipv6}
 	probe.mu.Unlock()
+	if !rx4 && !rx6 {
+		t.Fatal("full bind does not enable receive offload")
+	}
+	for _, conn := range probeConns {
+		if conn == nil {
+			continue
+		}
+		opt, err := udpGROOption(conn)
+		if err != nil {
+			t.Fatalf("reading UDP_GRO on the full bind: %v", err)
+		}
+		if opt != 1 {
+			t.Fatalf("full bind has UDP_GRO=%d, want 1", opt)
+		}
+	}
 	if err := probe.Close(); err != nil {
 		t.Fatal(err)
-	}
-	if !groSupported {
-		t.Skip("the kernel does not support UDP GRO")
 	}
 	ports := multiFreePorts(t, 2)
 	b := NewMultiBind(ports)
@@ -481,9 +497,22 @@ func TestMultiBindSecondaryDisablesReceiveOffload(t *testing.T) {
 		sb := sub.(*StdNetBind)
 		sb.mu.Lock()
 		rx4, rx6 := sb.ipv4RxOffload, sb.ipv6RxOffload
+		conns := []*net.UDPConn{sb.ipv4, sb.ipv6}
 		sb.mu.Unlock()
 		if rx4 || rx6 {
 			t.Fatalf("secondary bind %d enables receive offload", i+1)
+		}
+		for _, conn := range conns {
+			if conn == nil {
+				continue
+			}
+			opt, err := udpGROOption(conn)
+			if err != nil {
+				t.Fatalf("secondary bind %d: reading UDP_GRO: %v", i+1, err)
+			}
+			if opt != 0 {
+				t.Fatalf("secondary bind %d has UDP_GRO=%d, want 0", i+1, opt)
+			}
 		}
 	}
 }
