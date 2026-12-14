@@ -153,23 +153,6 @@ func tickAddr(address string) string {
 	return fmt.Sprintf("%s/0", address)
 }
 
-// tickQuarantineOnly quarantines one link at a time past the dead threshold
-// without touching the others: the planner only iterates the neighbour it is
-// given, so a throwaway neighbour selects the victim.
-func (f *tickFixture) tickQuarantineOnly(link *state.NylonEndpoint) {
-	f.t.Helper()
-	base := f.clock.now
-	f.clock.now = base.Add(f.n.LinkDeadThreshold + tickDeadMargin)
-	victim := &state.Neighbour{Id: tickPeer, Eps: []state.Endpoint{link}}
-	if !f.n.LinkPlanner.QuarantineSilent(victim, &f.n.RouterTunables, f.clock.now) {
-		f.t.Fatal("the silent link was not quarantined")
-	}
-	f.clock.now = base
-	if !link.RetryAt().After(base) {
-		f.t.Fatalf("retry %s is not in the future of %s", link.RetryAt(), base)
-	}
-}
-
 func TestTickProbesDueHotLinks(t *testing.T) {
 	tun := tickTunables()
 	tun.ProbeHotLinks = 4
@@ -197,22 +180,33 @@ func TestTickProbesDueRetriesOnly(t *testing.T) {
 	f := tickNew(t, tun)
 
 	due := f.link("203.0.113.11:1000", 10*time.Millisecond)
-	later := f.link("203.0.113.12:1000", 20*time.Millisecond)
-	f.neigh.Eps = []state.Endpoint{due, later}
+	f.neigh.Eps = []state.Endpoint{due}
+	f.sync()
 
-	// Quarantine the two links three seconds apart, so the first retry is due
-	// strictly before the second one can be.
+	// Quarantine the first link six seconds before the second, so the first
+	// retry is due strictly before the second one can be.
 	base := f.clock.now
-	quarantine := func(link *state.NylonEndpoint, at time.Time) {
-		t.Helper()
-		f.clock.now = at
-		victim := &state.Neighbour{Id: tickPeer, Eps: []state.Endpoint{link}}
-		if !f.n.LinkPlanner.QuarantineSilent(victim, &f.n.RouterTunables, at) {
-			t.Fatal("the silent link was not quarantined")
-		}
+	t1 := base.Add(tun.LinkDeadThreshold + tickDeadMargin)
+	if !f.n.LinkPlanner.QuarantineSilent(f.neigh, &f.n.RouterTunables, t1) {
+		t.Fatal("the silent link was not quarantined")
 	}
-	quarantine(due, base.Add(tun.LinkDeadThreshold+tickDeadMargin))
-	quarantine(later, base.Add(tun.LinkDeadThreshold+tickDeadMargin+3*time.Second))
+
+	// The second link is created and applied while the fixture clock is still
+	// within one dead threshold of wall time, so it is alive in the applied
+	// set and can be quarantined at its own instant.
+	f.clock.now = base.Add(time.Second)
+	later := f.link("203.0.113.12:1000", 20*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{later}
+	f.sync()
+	f.neigh.Eps = []state.Endpoint{due, later}
+	t2 := t1.Add(6 * time.Second)
+	f.clock.now = t2
+	if !f.n.LinkPlanner.QuarantineSilent(f.neigh, &f.n.RouterTunables, t2) {
+		t.Fatal("the second silent link was not quarantined")
+	}
+	if !due.IsQuarantined() || !later.IsQuarantined() {
+		t.Fatal("both silent hot links must be quarantined")
+	}
 	if !later.RetryAt().After(due.RetryAt()) {
 		t.Fatalf("retries do not straddle the tick: due %s, later %s", due.RetryAt(), later.RetryAt())
 	}
@@ -343,11 +337,18 @@ func TestTickUnquarantinesLinkWhoseAddressMoved(t *testing.T) {
 	control.WgEndpoint = matching
 
 	f.neigh.Eps = []state.Endpoint{moved, control}
-	f.tickQuarantineOnly(moved)
-	f.tickQuarantineOnly(control)
-	// Tick at the instant the links are silent: a quarantined link is by
-	// definition past the dead threshold, so the released one is cold.
+	f.sync()
+	// Keep the cached WireGuard endpoint on the old address: the resolver
+	// answers with the link's configured address, so the cached one is stale.
+	moved.WgEndpoint = stale
+	control.WgEndpoint = matching
 	f.advance(tun.LinkDeadThreshold + tickDeadMargin)
+	if !f.n.LinkPlanner.QuarantineSilent(f.neigh, &f.n.RouterTunables, f.clock.now) {
+		t.Fatal("the silent links were not quarantined")
+	}
+	if !moved.IsQuarantined() || !control.IsQuarantined() {
+		t.Fatal("both silent hot links must be quarantined")
+	}
 
 	// The old address's silence must not return the moved link to quarantine:
 	// it stays a cold candidate and is probed once per ProbeDelay window.
@@ -604,8 +605,16 @@ func TestSendEndpointProbesSkipsQuarantined(t *testing.T) {
 
 	quarantined := f.link("203.0.113.70:1000", 10*time.Millisecond)
 	live := f.link("203.0.113.71:1000", 20*time.Millisecond)
-	f.neigh.Eps = []state.Endpoint{quarantined, live}
-	f.tickQuarantineOnly(quarantined)
+	f.neigh.Eps = []state.Endpoint{quarantined}
+	f.sync()
+	f.advance(tun.LinkDeadThreshold + tickDeadMargin)
+	if !f.n.LinkPlanner.QuarantineSilent(f.neigh, &f.n.RouterTunables, f.clock.now) {
+		t.Fatal("the silent link was not quarantined")
+	}
+	if !quarantined.IsQuarantined() {
+		t.Fatal("the applied hot link was not quarantined")
+	}
+	f.neigh.Eps = append(f.neigh.Eps, live)
 
 	probes, err := f.n.sendEndpointProbes(tickPeer, 0)
 	if err != nil {
@@ -644,8 +653,7 @@ func TestSyncRecoversHeadFromColdFallback(t *testing.T) {
 	// The head dies; the hot set is emptied and applied before any burst.
 	base := f.clock.now
 	f.clock.now = base.Add(tun.LinkDeadThreshold + tickDeadMargin)
-	victim := &state.Neighbour{Id: tickPeer, Eps: []state.Endpoint{head}}
-	if !f.n.LinkPlanner.QuarantineSilent(victim, &f.n.RouterTunables, f.clock.now) {
+	if !f.n.LinkPlanner.QuarantineSilent(f.neigh, &f.n.RouterTunables, f.clock.now) {
 		t.Fatal("the silent head was not quarantined")
 	}
 	f.sync()

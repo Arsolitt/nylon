@@ -53,15 +53,20 @@ func (p *LinkPlanner) Now() time.Time {
 	return p.now()
 }
 
-// QuarantineSilent quarantines every link that was heard from, is silent for
-// longer than LinkDeadThreshold and is not quarantined yet. The first retry is
-// scheduled one first backoff step out.
+// QuarantineSilent quarantines every link in the neighbour's applied hot set
+// that was heard from, is silent for longer than LinkDeadThreshold and is not
+// quarantined yet. A heard link outside the applied set was only explored; it
+// returns to the cold pool instead of entering the quarantine retry loop. The
+// first retry is scheduled one first backoff step out.
 func (p *LinkPlanner) QuarantineSilent(neigh *Neighbour, t *RouterTunables, now time.Time) (changed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, ep := range neigh.Eps {
 		nep := ep.AsNylonEndpoint()
 		if nep == nil {
+			continue
+		}
+		if !slices.Contains(neigh.Plan.applied, nep.LinkKey()) {
 			continue
 		}
 		nep.Lock()
