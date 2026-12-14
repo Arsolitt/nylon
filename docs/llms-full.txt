@@ -1717,6 +1717,7 @@ port: [57175, 24400-24410] # 57175 is the primary; 24400 through 24410 are secon
 - A node listens on at most 32 ports. Every port must be between 1 and 65535 and may appear only once.
 - All ports are bound at startup, and a changed list needs a restart — a config reload does not rebind the sockets.
 - On Linux, secondary sockets use a receive batch of 16 buffers instead of the primary's 128, so a secondary socket holds about 1 MiB of receive buffers against about 8 MiB for the primary.
+- Secondary sockets never enable `UDP_GRO`: their receive path does not split coalesced datagrams, so the kernel would hand it a merged group as one oversized message. Only the primary port's sockets enable GRO.
 
 ### Router tunables
 

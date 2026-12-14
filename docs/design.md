@@ -853,7 +853,10 @@ batch of 16, about 1 MiB per socket, with two sockets per port (IPv4 and IPv6). 
 therefore costs about 78 MiB of receive buffers instead of about 0.5 GiB (arithmetic from the code,
 not measured). On the platforms whose std bind uses a single buffer (macOS and Windows) both sizes
 scale down, and the primary WinRing bind on Windows uses 32. Secondary sockets carry real traffic
-whenever a non-primary port is the head.
+whenever a non-primary port is the head. Secondary sockets never enable `UDP_GRO`: their receive path
+reads a batch of 16 without splitting coalesced datagrams, so the kernel would merge datagrams into
+one message that the receive path treats as a single packet and drops. `UDP_GRO` is therefore
+opt-in when the socket is created, not switched on for every listener.
 
 ### 10.6 Windows
 
