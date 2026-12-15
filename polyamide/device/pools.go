@@ -47,6 +47,9 @@ func (p *WaitPool) Put(x any) {
 }
 
 func (device *Device) PopulatePools() {
+	if device.messageBuffers.budget == 0 {
+		device.messageBuffers.budget = DefaultMessageBufferBudget
+	}
 	device.pool.inboundElementsContainer = NewWaitPool(PreallocatedBuffersPerPool, func() any {
 		s := make([]*QueueInboundElement, 0, device.BatchSize())
 		return &QueueInboundElementsContainer{elems: s}
@@ -97,14 +100,111 @@ func (device *Device) PutOutboundElementsContainer(c *QueueOutboundElementsConta
 	device.pool.outboundElementsContainer.Put(c)
 }
 
-func (device *Device) GetMessageBuffer() *[MaxMessageSize]byte {
+const DefaultMessageBufferBudget = 1024
+
+// DeviceOptions configures optional device limits.
+type DeviceOptions struct {
+	// MessageBufferBudget caps the message buffers in flight. Values <= 0
+	// use DefaultMessageBufferBudget.
+	MessageBufferBudget int
+}
+
+// MessageBufferStats reports the current message-buffer token usage.
+type MessageBufferStats struct {
+	InFlight uint64
+	Budget   uint64
+}
+
+func normalizeMessageBufferBudget(budget int) uint64 {
+	if budget <= 0 {
+		return DefaultMessageBufferBudget
+	}
+	return uint64(budget)
+}
+
+func (device *Device) messageBufferBudgetValue() uint64 {
+	if device.messageBuffers.budget == 0 {
+		return DefaultMessageBufferBudget
+	}
+	return device.messageBuffers.budget
+}
+
+func (device *Device) messageBufferDataLimit() uint64 {
+	budget := device.messageBufferBudgetValue()
+	reserve := budget / 4
+	if reserve > 32 {
+		reserve = 32
+	}
+	return budget - reserve
+}
+
+func (device *Device) reserveMessageBuffer(limit uint64) bool {
+	inFlight := &device.messageBuffers.inFlight
+	for {
+		current := inFlight.Load()
+		if current >= limit {
+			return false
+		}
+		if inFlight.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+func (device *Device) tryReserveMessageBufferData() bool {
+	return device.reserveMessageBuffer(device.messageBufferDataLimit())
+}
+
+func (device *Device) tryReserveMessageBufferControl() bool {
+	return device.reserveMessageBuffer(device.messageBufferBudgetValue())
+}
+
+func (device *Device) tryAcquireMessageBufferData() (*[MaxMessageSize]byte, bool) {
+	if !device.tryReserveMessageBufferData() {
+		return nil, false
+	}
+	return device.getScratchMessageBuffer(), true
+}
+
+func (device *Device) tryAcquireMessageBufferControl() (*[MaxMessageSize]byte, bool) {
+	if !device.tryReserveMessageBufferControl() {
+		return nil, false
+	}
+	return device.getScratchMessageBuffer(), true
+}
+
+func (device *Device) releaseMessageBufferToken() {
+	device.messageBuffers.inFlight.Add(^uint64(0))
+}
+
+func (device *Device) getScratchMessageBuffer() *[MaxMessageSize]byte {
 	return device.pool.messageBuffers.Get().(*[MaxMessageSize]byte)
+}
+
+func (device *Device) putScratchMessageBuffer(msg *[MaxMessageSize]byte) {
+	if msg == nil {
+		return
+	}
+	device.pool.messageBuffers.Put(msg)
+}
+
+func (device *Device) MessageBufferStats() MessageBufferStats {
+	return MessageBufferStats{
+		InFlight: device.messageBuffers.inFlight.Load(),
+		Budget:   device.messageBufferBudgetValue(),
+	}
+}
+
+func (device *Device) GetMessageBuffer() *[MaxMessageSize]byte {
+	msg, _ := device.tryAcquireMessageBufferControl()
+	return msg
 }
 
 func (device *Device) PutMessageBuffer(msg *[MaxMessageSize]byte) {
 	if msg == nil {
 		return
 	}
+	device.releaseMessageBufferToken()
 	device.pool.messageBuffers.Put(msg)
 }
 

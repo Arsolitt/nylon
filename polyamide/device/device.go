@@ -81,6 +81,13 @@ type Device struct {
 		tcElements                *WaitPool
 	}
 
+	messageBuffers struct {
+		budget   uint64
+		inFlight atomic.Uint64
+	}
+
+	dataActivity atomic.Uint64
+
 	queue struct {
 		encryption *outboundQueue
 		decryption *inboundQueue
@@ -332,7 +339,12 @@ func (device *Device) SetPrivateKey(sk NoisePrivateKey) error {
 }
 
 func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger) *Device {
+	return NewDeviceWithOptions(tunDevice, bind, logger, DeviceOptions{})
+}
+
+func NewDeviceWithOptions(tunDevice tun.Device, bind conn.Bind, logger *Logger, opts DeviceOptions) *Device {
 	device := new(Device)
+	device.messageBuffers.budget = normalizeMessageBufferBudget(opts.MessageBufferBudget)
 	device.state.state.Store(uint32(deviceStateDown))
 	device.closed = make(chan struct{})
 	device.Log = logger
@@ -444,6 +456,12 @@ func (device *Device) GetPeers() []*Peer {
 // packet producers must reserve the same prefix.
 func (device *Device) TransportPadding() uint32 {
 	return device.paddings.transport.Load()
+}
+
+// Activity returns a monotonic count of data-plane activity units: frames read
+// from the TUN plus decrypted IPv4/IPv6 transport packets.
+func (device *Device) Activity() uint64 {
+	return device.dataActivity.Load()
 }
 
 func (device *Device) RemovePeer(key NoisePublicKey) {

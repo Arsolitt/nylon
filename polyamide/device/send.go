@@ -63,8 +63,12 @@ type QueueOutboundElementsContainer struct {
 }
 
 func (device *Device) NewOutboundElement() *QueueOutboundElement {
+	buffer, ok := device.tryAcquireMessageBufferControl()
+	if !ok {
+		return nil
+	}
 	elem := device.GetOutboundElement()
-	elem.buffer = device.GetMessageBuffer()
+	elem.buffer = buffer
 	elem.nonce = 0
 	elem.padding = device.paddings.transport.Load()
 	elem.isKeepalive = false
@@ -90,16 +94,18 @@ func (elem *QueueOutboundElement) clearPointers() {
 func (peer *Peer) SendKeepalive() {
 	if len(peer.queue.staged) == 0 && peer.isRunning.Load() {
 		elem := peer.device.NewOutboundElement()
-		elem.isKeepalive = true
-		elemsContainer := peer.device.GetOutboundElementsContainer()
-		elemsContainer.elems = append(elemsContainer.elems, elem)
-		select {
-		case peer.queue.staged <- elemsContainer:
-			peer.device.Log.Verbosef("%v - Sending keepalive packet", peer)
-		default:
-			peer.device.PutMessageBuffer(elem.buffer)
-			peer.device.PutOutboundElement(elem)
-			peer.device.PutOutboundElementsContainer(elemsContainer)
+		if elem != nil {
+			elem.isKeepalive = true
+			elemsContainer := peer.device.GetOutboundElementsContainer()
+			elemsContainer.elems = append(elemsContainer.elems, elem)
+			select {
+			case peer.queue.staged <- elemsContainer:
+				peer.device.Log.Verbosef("%v - Sending keepalive packet", peer)
+			default:
+				peer.device.PutMessageBuffer(elem.buffer)
+				peer.device.PutOutboundElement(elem)
+				peer.device.PutOutboundElementsContainer(elemsContainer)
+			}
 		}
 	}
 	peer.notifyStaged()
@@ -378,9 +384,17 @@ func (device *Device) RoutineReadFromTUN(q int) {
 	)
 
 	for i := 0; i < batchSize; i++ {
-		bufs[i] = device.GetMessageBuffer()
+		bufs[i] = device.getScratchMessageBuffer()
 		rBufs[i] = bufs[i][:]
 	}
+	defer func() {
+		for i := range bufs {
+			if bufs[i] != nil {
+				device.putScratchMessageBuffer(bufs[i])
+				bufs[i] = nil
+			}
+		}
+	}()
 
 	for {
 		padding := device.paddings.transport.Load()
@@ -397,10 +411,15 @@ func (device *Device) RoutineReadFromTUN(q int) {
 		if count > 0 {
 			perf.TunReadBatchSize.Add(float64(count))
 			perf.TunReadFramesTotal.Add(uint64(count))
+			device.dataActivity.Add(uint64(count))
 		}
 
 		for i := 0; i < count; i++ {
 			if sizes[i] < 1 {
+				continue
+			}
+			if !device.tryReserveMessageBufferData() {
+				perf.MessageBufferDropsTun.Add(1)
 				continue
 			}
 			tce := device.GetTCElement()
@@ -409,7 +428,7 @@ func (device *Device) RoutineReadFromTUN(q int) {
 			tce.Padding = padding
 			tcBufs = append(tcBufs, tce)
 
-			bufs[i] = device.GetMessageBuffer()
+			bufs[i] = device.getScratchMessageBuffer()
 			rBufs[i] = bufs[i][:]
 		}
 

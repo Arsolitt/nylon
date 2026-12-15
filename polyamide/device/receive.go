@@ -96,14 +96,14 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 	)
 
 	for i := range bufsArrs {
-		bufsArrs[i] = device.GetMessageBuffer()
+		bufsArrs[i] = device.getScratchMessageBuffer()
 		bufs[i] = bufsArrs[i][:]
 	}
 
 	defer func() {
 		for i := 0; i < maxBatchSize; i++ {
 			if bufsArrs[i] != nil {
-				device.PutMessageBuffer(bufsArrs[i])
+				device.putScratchMessageBuffer(bufsArrs[i])
 			}
 		}
 	}()
@@ -193,6 +193,11 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 					continue
 				}
 
+				if !device.tryReserveMessageBufferData() {
+					perf.MessageBufferDropsInbound.Add(1)
+					continue
+				}
+
 				// create work element
 				peer := value.peer
 				elem := device.GetInboundElement()
@@ -210,7 +215,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 					elemsByPeer[peer] = elemsForPeer
 				}
 				elemsForPeer.elems = append(elemsForPeer.elems, elem)
-				bufsArrs[i] = device.GetMessageBuffer()
+				bufsArrs[i] = device.getScratchMessageBuffer()
 				bufs[i] = bufsArrs[i][:]
 				continue
 
@@ -245,6 +250,10 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				continue
 			}
 
+			if !device.tryReserveMessageBufferData() {
+				perf.MessageBufferDropsInbound.Add(1)
+				continue
+			}
 			select {
 			case device.queue.handshake.c <- QueueHandshakeElement{
 				msgType:  msgType,
@@ -252,9 +261,10 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				packet:   packet,
 				endpoint: endpoints[i],
 			}:
-				bufsArrs[i] = device.GetMessageBuffer()
+				bufsArrs[i] = device.getScratchMessageBuffer()
 				bufs[i] = bufsArrs[i][:]
 			default:
+				device.releaseMessageBufferToken()
 			}
 		}
 		for peer, elemsContainer := range elemsByPeer {
@@ -494,6 +504,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 		elemsContainer.Lock()
 		validTailPacket := -1
 		dataPacketReceived := false
+		dataActivity := uint64(0)
 		rxBytesLen := uint64(0)
 		rxPkts := 0
 
@@ -525,6 +536,9 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				device.Log.Verbosef("%v - Receiving keepalive packet", peer)
 				continue
 			}
+			if version := elem.packet[0] >> 4; version == 4 || version == 6 {
+				dataActivity++
+			}
 			dataPacketReceived = true
 
 			tce := device.GetTCElement()
@@ -537,6 +551,9 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 			tce.FromPeer = peer
 
 			tcBufs = append(tcBufs, tce)
+		}
+		if dataActivity > 0 {
+			device.dataActivity.Add(dataActivity)
 		}
 
 		// pass to traffic control

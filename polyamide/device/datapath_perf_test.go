@@ -278,10 +278,16 @@ func (pair *holTestPair) burst(tb testing.TB, from, to int, pkt []byte, n int) {
 }
 
 // newHOLTestPair builds the three-device topology with holTun devices. queues is
-// the queue count reported by each fake TUN. The returned bind is installed in
-// front of device 1's bind and blocks sends to device 2's endpoint once armed.
-func newHOLTestPair(tb testing.TB, queues int) (pair holTestPair, stall *stallingBind) {
+// the queue count reported by each fake TUN. opts optionally overrides the
+// device defaults. The returned bind is installed in front of device 1's bind
+// and blocks sends to device 2's endpoint once armed.
+func newHOLTestPair(tb testing.TB, queues int, opts ...DeviceOptions) (pair holTestPair, stall *stallingBind) {
 	tb.Helper()
+
+	var deviceOpts DeviceOptions
+	for _, opt := range opts {
+		deviceOpts = opt
+	}
 
 	var keys [3]NoisePrivateKey
 	var pubs [3]NoisePublicKey
@@ -333,7 +339,7 @@ func newHOLTestPair(tb testing.TB, queues int) (pair holTestPair, stall *stallin
 			stall = newStallingBind(bind)
 			bind = stall
 		}
-		p.dev = NewDevice(p.tun, bind, NewLogger(level, fmt.Sprintf("dev%d: ", i)))
+		p.dev = NewDeviceWithOptions(p.tun, bind, NewLogger(level, fmt.Sprintf("dev%d: ", i)), deviceOpts)
 		if err := p.dev.IpcSet(cfgs[i]); err != nil {
 			tb.Fatalf("failed to configure device %d: %v", i, err)
 		}
@@ -474,7 +480,9 @@ func TestSlowPeerDoesNotStallTUNReader(t *testing.T) {
 	// Registered first so that its check runs after the devices and pushers of
 	// this test are torn down.
 	goroutineLeakCheck(t)
-	pair, stall := newHOLTestPair(t, 1)
+	// The flood must overflow the bounded queues (and count staged drops), not
+	// hit the message-buffer budget, so give this fixture headroom above it.
+	pair, stall := newHOLTestPair(t, 1, DeviceOptions{MessageBufferBudget: holFloodPackets * 2})
 	start := time.Now()
 
 	var (

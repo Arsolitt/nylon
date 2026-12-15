@@ -106,8 +106,12 @@ func (elem *TCElement) clearPointers() {
 }
 
 func (device *Device) NewTCElement() *TCElement {
+	buffer, ok := device.tryAcquireMessageBufferControl()
+	if !ok {
+		return nil
+	}
 	elem := device.GetTCElement()
-	elem.Buffer = device.GetMessageBuffer()
+	elem.Buffer = buffer
 	return elem
 }
 

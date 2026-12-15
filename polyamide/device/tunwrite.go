@@ -198,13 +198,24 @@ func (device *Device) tunGROCapable() bool {
 // the pooled buffers once the write has consumed them. A TUN that cannot
 // coalesce is handed the right-sized frames directly, without a copy.
 func (device *Device) prepareGROBatch(batch []tunWriteFrame, dst []tunWriteFrame, pooled []*[MaxMessageSize]byte) ([]tunWriteFrame, []*[MaxMessageSize]byte) {
+	clear(dst)
 	dst = dst[:0]
+	clear(pooled)
 	pooled = pooled[:0]
 	if !device.tunGROCapable() {
 		return append(dst, batch...), pooled
 	}
 	for _, frame := range batch {
-		mb := device.GetMessageBuffer()
+		mb, ok := device.tryAcquireMessageBufferData()
+		if !ok {
+			for i, used := range pooled {
+				device.PutMessageBuffer(used)
+				pooled[i] = nil
+			}
+			pooled = pooled[:0]
+			dst = dst[:0]
+			return append(dst, batch...), pooled
+		}
 		copy(mb[:len(frame.buf)], frame.buf)
 		dst = append(dst, tunWriteFrame{buf: mb[:len(frame.buf)], offset: frame.offset})
 		pooled = append(pooled, mb)
