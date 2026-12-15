@@ -83,6 +83,7 @@ func TestApplyMemoryLimit(t *testing.T) {
 		{name: "max", path: func() string { return write("max.max", "max\n") }},
 		{name: "invalid", path: func() string { return write("invalid.max", "not-a-number\n") }},
 		{name: "zero", path: func() string { return write("zero.max", "0\n") }},
+		{name: "one byte floors to zero", path: func() string { return write("one.max", "1\n") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			called := false

@@ -35,6 +35,9 @@ func applyMemoryLimit(path string, lookupEnv func(string) (string, bool), setLim
 	}
 	// floor(total * 4 / 5) without overflowing int64.
 	limit := total/5*4 + total%5*4/5
+	if limit == 0 {
+		return 0, false
+	}
 	setLimit(limit)
 	return limit, true
 }
