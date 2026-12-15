@@ -895,9 +895,10 @@ Reader scratch buffers are pinned at start and allocated outside the budget, as 
 At startup, when `GOMEMLIMIT` is unset, nylon reads `/sys/fs/cgroup/memory.max`. A finite positive
 value sets the Go soft memory limit to 80% of it, leaving headroom for kernel socket buffers and the
 page cache, which the Go runtime does not account for but the cgroup does. When the file holds `max`,
-is missing, is invalid or is non-positive, no limit is set. cgroup v1 is not read. When `GOMEMLIMIT`
-is set, to any value including empty or `off`, it takes precedence and nylon does not derive a limit.
-`GOMEMLIMIT` is an environment variable, not a `node.yaml` key.
+is missing, is invalid or is non-positive, no limit is set. A finite value whose 80% floors to zero
+(such as the 1-byte edge `memory.max=1`) is also treated as no limit. cgroup v1 is not read. When
+`GOMEMLIMIT` is set, to any value including empty or `off`, it takes precedence and nylon does not
+derive a limit. `GOMEMLIMIT` is an environment variable, not a `node.yaml` key.
 
 ### 11.3 Idle heap release
 

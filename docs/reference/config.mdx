@@ -59,7 +59,7 @@ When you set `dynamic_prefixes_dir`, the nylon daemon watches that directory and
 
 `memory_idle_release` is the interval without data-plane traffic after which nylon calls `debug.FreeOSMemory()` once to return unused heap to the OS; the default is `5m` and the value must be positive. Data-plane traffic re-arms the interval; routing control probes and keepalives do not count as data traffic.
 
-`GOMEMLIMIT` controls the Go soft memory limit and is an environment variable, not a `node.yaml` key. When it is set (to any value, including empty or `off`), nylon leaves it in effect. Otherwise nylon reads the cgroup v2 `/sys/fs/cgroup/memory.max` at startup and, when it holds a finite limit, sets the Go memory limit to 80% of it. An unlimited, missing, invalid or non-positive value sets no limit; cgroup v1 is not read.
+`GOMEMLIMIT` controls the Go soft memory limit and is an environment variable, not a `node.yaml` key. When it is set (to any value, including empty or `off`), nylon leaves it in effect. Otherwise nylon reads the cgroup v2 `/sys/fs/cgroup/memory.max` at startup and, when it holds a finite limit, sets the Go memory limit to 80% of it. An unlimited, missing, invalid or non-positive value sets no limit, and a finite value whose 80% floors to zero (such as the 1-byte edge `memory.max=1`) is also treated as no limit; cgroup v1 is not read.
 
 ### Listen ports
 
