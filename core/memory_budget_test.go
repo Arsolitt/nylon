@@ -33,6 +33,7 @@ func TestSendNylonBundleReportsExhaustedBudget(t *testing.T) {
 	n := &Nylon{Device: dev}
 	err := n.SendNylonBundle(&protocol.TransportBundle{}, nil, nil)
 	require.Error(t, err)
+	require.ErrorIs(t, err, errMessageBufferBudgetExhausted)
 	require.Contains(t, err.Error(), "message buffer budget exhausted")
 
 	dev.PutMessageBuffer(held)

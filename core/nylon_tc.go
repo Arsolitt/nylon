@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 
@@ -14,6 +15,12 @@ import (
 // NyProtoId is the pseudo IP version carried by nylon control frames; it
 // aliases the device constant so the two definitions cannot drift.
 const NyProtoId = device.ProtoVersion
+
+// errMessageBufferBudgetExhausted marks a transient SendNylonBundle failure
+// when the control message-buffer budget has no free buffer. Callers that
+// retry on a schedule must leave pending work queued and not treat it as
+// fatal.
+var errMessageBufferBudgetExhausted = errors.New("message buffer budget exhausted")
 
 // isIPVersion reports whether ver carries an IPv4 or IPv6 packet. NyProtoId
 // frames use a different version and must not enter IP routing: GetDst reports
@@ -174,7 +181,7 @@ func (n *Nylon) SendNylon(pkt *protocol.Ny, endpoint conn.Endpoint, peer *device
 func (n *Nylon) SendNylonBundle(pkt *protocol.TransportBundle, endpoint conn.Endpoint, peer *device.Peer) error {
 	tce := n.Device.NewTCElement()
 	if tce == nil {
-		return fmt.Errorf("message buffer budget exhausted")
+		return errMessageBufferBudgetExhausted
 	}
 	padding := n.Device.TransportPadding()
 	tce.Padding = padding

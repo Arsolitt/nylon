@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"net/netip"
 	"time"
 
@@ -478,6 +479,9 @@ func (n *Nylon) flushIO() error {
 			for {
 				bundle := &protocol.TransportBundle{}
 				tLength := 0
+				var seqnoKeys []state.Source
+				var updateKeys []netip.Prefix
+				var ackKeys []netip.Prefix
 
 				// we can coalesce messages, but we need to make sure we don't fragment our UDP packet
 				// if a single proto message is somehow larger than SafeMTU, we still send it, but it will get fragmented
@@ -495,7 +499,7 @@ func (n *Nylon) flushIO() error {
 					if tLength != 0 && tLength+proto.Size(req) >= n.SafeMTU {
 						goto send
 					}
-					delete(nio.SeqnoReq, seqR)
+					seqnoKeys = append(seqnoKeys, seqR)
 					bundle.Packets = append(bundle.Packets, req)
 					tLength += proto.Size(req)
 				}
@@ -507,7 +511,7 @@ func (n *Nylon) flushIO() error {
 					if tLength != 0 && tLength+proto.Size(req) >= n.SafeMTU {
 						goto send
 					}
-					delete(nio.Updates, id)
+					updateKeys = append(updateKeys, id)
 					bundle.Packets = append(bundle.Packets, req)
 					tLength += proto.Size(req)
 				}
@@ -522,7 +526,7 @@ func (n *Nylon) flushIO() error {
 					if tLength != 0 && tLength+proto.Size(req) >= n.SafeMTU {
 						goto send
 					}
-					delete(nio.Acks, prefix)
+					ackKeys = append(ackKeys, prefix)
 					bundle.Packets = append(bundle.Packets, req)
 					tLength += proto.Size(req)
 				}
@@ -533,7 +537,20 @@ func (n *Nylon) flushIO() error {
 			send:
 				err := n.SendNylonBundle(bundle, nil, peer)
 				if err != nil {
+					if errors.Is(err, errMessageBufferBudgetExhausted) {
+						// The next scheduled flush retries the pending entries.
+						return nil
+					}
 					return err
+				}
+				for _, seqR := range seqnoKeys {
+					delete(nio.SeqnoReq, seqR)
+				}
+				for _, id := range updateKeys {
+					delete(nio.Updates, id)
+				}
+				for _, prefix := range ackKeys {
+					delete(nio.Acks, prefix)
 				}
 			}
 		}
