@@ -866,6 +866,47 @@ engineered around.
 
 ---
 
+## 11. Memory model
+
+A queued packet pins a full message buffer (65,535 B), so the depth of the per-peer and device queues
+previously bounded the memory footprint only loosely. Nylon now bounds the message buffers in flight,
+derives a Go soft memory limit from the container's cgroup, and returns unused heap to the OS after an
+idle period. The pinned receive and TUN reader buffers described in §10.5 are separate and are not
+counted against the budget.
+
+### 11.1 In-flight buffer budget
+
+`message_buffer_budget` caps the number of message buffers in flight across the data path. The
+default is 1024 buffers, 64 MiB at 65,535 B per buffer; the minimum is 1. Data-plane readers reserve
+a buffer before taking one and drop the packet when the budget is exhausted instead of blocking.
+Drops are counted by reason: `inbound` for a packet received from a socket, `tun` for a frame read
+from the TUN device. Routing control-plane sends (probes and route updates) draw from a reserve
+instead: a quarter of the budget, capped at 32 buffers, is kept outside the data-plane limit so
+control traffic is not starved when data traffic fills the budget.
+
+The TUN writer's GRO batch also takes buffers from the budget; when the budget is exhausted it falls
+back to the non-GRO write rather than dropping already-decrypted packets. Reader scratch buffers are
+pinned at start and allocated outside the budget, as described in §10.5.
+
+### 11.2 Memory limit from cgroup v2
+
+At startup, when `GOMEMLIMIT` is unset, nylon reads `/sys/fs/cgroup/memory.max`. A finite positive
+value sets the Go soft memory limit to 80% of it, leaving headroom for kernel socket buffers and the
+page cache, which the Go runtime does not account for but the cgroup does. When the file holds `max`,
+is missing, is invalid or is non-positive, no limit is set. cgroup v1 is not read. When `GOMEMLIMIT`
+is set, to any value including empty or `off`, it takes precedence and nylon does not derive a limit.
+`GOMEMLIMIT` is an environment variable, not a `node.yaml` key.
+
+### 11.3 Idle heap release
+
+After `memory_idle_release` (default 5m, must be positive) with no data-plane traffic, nylon calls
+`debug.FreeOSMemory()` once to return unused heap pages to the OS. Data-plane activity — TUN frames
+read and decrypted transport packets — re-arms the timer; routing control probes and keepalives do
+not count as data traffic. The release fires once per idle period, not repeatedly while the node
+stays idle.
+
+---
+
 ## Appendix A — audit evidence
 
 ### A.1 Revisions

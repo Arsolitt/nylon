@@ -637,10 +637,16 @@ All metric names start with `nylon_`.
 | `nylon_route_switch_delta_sum` | Counter | `prefix` | Sum of metric deltas (old-new, microseconds) over committed route switches with finite old and new metrics. |
 | `nylon_route_switch_delta_count` | Counter | `prefix` | Committed route switches with finite old and new metrics. |
 | `nylon_route_switch_reasons_total` | Counter | `prefix`, `reason` | Route switch decisions by reason: better_metric, reinsert_after_loss, first_route, seqno_change. |
+| `nylon_process_heap_inuse_bytes` | Gauge | — | Go heap bytes currently in use (`runtime.MemStats.HeapAlloc`). |
+| `nylon_process_rss_bytes` | Gauge | — | Resident set size in bytes, read from Linux `/proc/self/statm`; `0` when RSS is unavailable. |
+| `nylon_message_buffers_in_flight` | Gauge | — | Message buffers currently in flight against the configured budget. |
+| `nylon_message_buffer_drops_total` | Counter | `reason` | Message buffers dropped because the in-flight budget was exhausted, by reason: `inbound` for packets received from a socket, `tun` for frames read from the TUN device. |
 
 The route-switch series explain every increment of `nylon_route_switch_total`. `nylon_route_switch_delta_bucket` is a cumulative histogram of the signed metric delta `old - new` in microseconds, positive when the new path is cheaper, with `le` bounds of `-5000`, `-2000`, `-1000`, `-500`, `-250`, `-100`, `-50`, `0`, `50`, `100`, `250`, `500`, `1000`, `2000`, `5000` and `+Inf`; `nylon_route_switch_delta_sum` and `nylon_route_switch_delta_count` carry its sum and count. A switch away from an infinite (lost) old metric has no delta: it counts in `nylon_route_switch_total` and `nylon_route_switch_reasons_total` but not in the delta series. The same decisions are logged as `route_switched` records at `info` level: once per committed next-hop change, and once when a neighbour route is first selected for a prefix, with reason `first_route`. In those records `hops_old` and `hops_new` are `1` when the route's origin is a direct neighbour and `0` for a transit path — the protocol carries no hop depth, so `0` means transit of unknown depth.
 
 The endpoint series carry a `local_port` label next to `peer` and `endpoint`: it is the listen port the node sends from, so one neighbour address appears once per local port that carries a link. The status response names the same fields: `listen_ports` repeats every listen port with the primary first (`listen_port` stays the primary), and each endpoint carries its `local_port`. `nylon status` renders them as `listening ports` and a `local port` column after each address.
+
+The process and buffer metrics are sampled on each scrape. `nylon_process_heap_inuse_bytes` reports the Go heap currently allocated and in use rather than the reserved heap, `nylon_process_rss_bytes` reports resident memory from Linux `/proc/self/statm` and exports `0` when RSS is unavailable, and `nylon_message_buffers_in_flight` tracks the data-plane message buffers held against `message_buffer_budget`. `nylon_message_buffer_drops_total` increments when the budget is exhausted and a packet is dropped instead of queued; the `reason` label is `inbound` for packets received from a socket and `tun` for frames read from the TUN device.
 
 For example, alert when a node cannot be scraped or when a peer has not completed a handshake in the last five minutes:
 
@@ -1677,6 +1683,8 @@ mtu: 1420 # TUN interface MTU, validated as 576..(device message buffer - 19 - s
 tun_queues: 4 # TUN queues drained in parallel (default: min(CPU count, 4)); Linux only
 tun_txqueuelen: 10000 # kernel tx queue length per TUN queue (default: 10000; 0 = kernel default 500)
 tun_backpressure: false # request IFF_BACKPRESSURE (default: false; requires kernel >= 6.15)
+message_buffer_budget: 1024 # max data-plane message buffers in flight (default: 1024 = 64 MiB at 65,535 B per buffer; minimum 1)
+memory_idle_release: 5m # release idle heap to the OS after this period without data traffic (default: 5m; must be positive)
 dynamic_prefixes_dir: "" # directory watched for dynamic prefix JSON files, e.g. /etc/nylon/prefixes.d (empty = disabled)
 
 # Bootstrap: fetch central.yaml from a remote bundle on first start
@@ -1700,6 +1708,14 @@ post_down: []
 The `tun_*` fields size the TUN datapath and apply on Linux only; every other platform keeps the single-queue path. `tun_queues` drains the interface from several queues in parallel — the kernel steers each flow to one queue, so per-flow packet order is preserved and more queues mean more CPU parallelism for the drain. `tun_txqueuelen` is the kernel burst buffer the daemon reads from (one packet per unit, roughly 1.4 KB of kernel memory per queue at MTU 1420); it is programmed at interface creation and only takes effect when more than one queue is created. `tun_backpressure` asks the kernel to stop dropping when a queue is full and let the qdisc queue instead, trading dropped packets for added latency; it needs kernel >= 6.15 and is otherwise a silent no-op. Both counts are validated when the config is loaded: `tun_queues` must be 1–32 and `tun_txqueuelen` 0–1048576.
 
 When you set `dynamic_prefixes_dir`, the nylon daemon watches that directory and announces prefixes from JSON files that local writers (scripts, Kubernetes sidecars, the nylon-lb agent) place there. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the file contract.
+
+### Memory
+
+`message_buffer_budget` caps the number of data-plane message buffers (65,535 B each) in flight at once. The default `1024` budgets 64 MiB and the minimum is `1`. When the budget is exhausted, new packets are dropped rather than blocking the datapath: inbound socket packets are counted with reason `inbound` and TUN reads with reason `tun` in `nylon_message_buffer_drops_total`. Routing control-plane sends draw from a small reserve — a quarter of the budget, capped at 32 buffers — so they are not starved when data traffic fills the budget. A GRO batch that cannot get a buffer falls back to a non-GRO write instead of dropping already-decrypted packets. Pinned socket receive buffers and TUN reader scratch buffers are outside the budget.
+
+`memory_idle_release` is the interval without data-plane traffic after which nylon calls `debug.FreeOSMemory()` once to return unused heap to the OS; the default is `5m` and the value must be positive. Data-plane traffic re-arms the interval; routing control probes and keepalives do not count as data traffic.
+
+`GOMEMLIMIT` controls the Go soft memory limit and is an environment variable, not a `node.yaml` key. When it is set (to any value, including empty or `off`), nylon leaves it in effect. Otherwise nylon reads the cgroup v2 `/sys/fs/cgroup/memory.max` at startup and, when it holds a finite limit, sets the Go memory limit to 80% of it. An unlimited, missing, invalid or non-positive value sets no limit; cgroup v1 is not read.
 
 ### Listen ports
 

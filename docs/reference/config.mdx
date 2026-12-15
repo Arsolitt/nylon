@@ -27,6 +27,8 @@ mtu: 1420 # TUN interface MTU, validated as 576..(device message buffer - 19 - s
 tun_queues: 4 # TUN queues drained in parallel (default: min(CPU count, 4)); Linux only
 tun_txqueuelen: 10000 # kernel tx queue length per TUN queue (default: 10000; 0 = kernel default 500)
 tun_backpressure: false # request IFF_BACKPRESSURE (default: false; requires kernel >= 6.15)
+message_buffer_budget: 1024 # max data-plane message buffers in flight (default: 1024 = 64 MiB at 65,535 B per buffer; minimum 1)
+memory_idle_release: 5m # release idle heap to the OS after this period without data traffic (default: 5m; must be positive)
 dynamic_prefixes_dir: "" # directory watched for dynamic prefix JSON files, e.g. /etc/nylon/prefixes.d (empty = disabled)
 
 # Bootstrap: fetch central.yaml from a remote bundle on first start
@@ -50,6 +52,14 @@ post_down: []
 The `tun_*` fields size the TUN datapath and apply on Linux only; every other platform keeps the single-queue path. `tun_queues` drains the interface from several queues in parallel — the kernel steers each flow to one queue, so per-flow packet order is preserved and more queues mean more CPU parallelism for the drain. `tun_txqueuelen` is the kernel burst buffer the daemon reads from (one packet per unit, roughly 1.4 KB of kernel memory per queue at MTU 1420); it is programmed at interface creation and only takes effect when more than one queue is created. `tun_backpressure` asks the kernel to stop dropping when a queue is full and let the qdisc queue instead, trading dropped packets for added latency; it needs kernel >= 6.15 and is otherwise a silent no-op. Both counts are validated when the config is loaded: `tun_queues` must be 1–32 and `tun_txqueuelen` 0–1048576.
 
 When you set `dynamic_prefixes_dir`, the nylon daemon watches that directory and announces prefixes from JSON files that local writers (scripts, Kubernetes sidecars, the nylon-lb agent) place there. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the file contract.
+
+### Memory
+
+`message_buffer_budget` caps the number of data-plane message buffers (65,535 B each) in flight at once. The default `1024` budgets 64 MiB and the minimum is `1`. When the budget is exhausted, new packets are dropped rather than blocking the datapath: inbound socket packets are counted with reason `inbound` and TUN reads with reason `tun` in `nylon_message_buffer_drops_total`. Routing control-plane sends draw from a small reserve — a quarter of the budget, capped at 32 buffers — so they are not starved when data traffic fills the budget. A GRO batch that cannot get a buffer falls back to a non-GRO write instead of dropping already-decrypted packets. Pinned socket receive buffers and TUN reader scratch buffers are outside the budget.
+
+`memory_idle_release` is the interval without data-plane traffic after which nylon calls `debug.FreeOSMemory()` once to return unused heap to the OS; the default is `5m` and the value must be positive. Data-plane traffic re-arms the interval; routing control probes and keepalives do not count as data traffic.
+
+`GOMEMLIMIT` controls the Go soft memory limit and is an environment variable, not a `node.yaml` key. When it is set (to any value, including empty or `off`), nylon leaves it in effect. Otherwise nylon reads the cgroup v2 `/sys/fs/cgroup/memory.max` at startup and, when it holds a finite limit, sets the Go memory limit to 80% of it. An unlimited, missing, invalid or non-positive value sets no limit; cgroup v1 is not read.
 
 ### Listen ports
 
