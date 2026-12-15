@@ -11,10 +11,12 @@ func TestSnapshotNamesAndLabels(t *testing.T) {
 	// seed known values into the live package counters
 	SendBatchSize.Add(7)
 	SendsPerSecond.Add(42)
+	MessageBufferDropsInbound.Store(11)
+	MessageBufferDropsTun.Store(23)
 
 	samples := Snapshot()
-	if len(samples) != len(perfHistograms)*3+len(perfCounters)+len(perfTotals)+2 {
-		t.Fatalf("Snapshot returned %d samples, want %d", len(samples), len(perfHistograms)*3+len(perfCounters)+len(perfTotals)+2)
+	if len(samples) != len(perfHistograms)*3+len(perfCounters)+len(perfTotals)+6 {
+		t.Fatalf("Snapshot returned %d samples, want %d", len(samples), len(perfHistograms)*3+len(perfCounters)+len(perfTotals)+6)
 	}
 
 	totalNames := map[string]bool{}
@@ -26,7 +28,7 @@ func TestSnapshotNamesAndLabels(t *testing.T) {
 	for _, s := range samples {
 		switch {
 		case s.Type == "gauge":
-		case s.Type == "counter" && totalNames[s.Name]:
+		case s.Type == "counter" && (totalNames[s.Name] || s.Name == "nylon_message_buffer_drops_total"):
 		default:
 			t.Fatalf("sample %s has type %q, want gauge or counter", s.Name, s.Type)
 		}
@@ -78,6 +80,44 @@ func TestSnapshotNamesAndLabels(t *testing.T) {
 			t.Fatalf("total %s has type %q and labels %+v, want an unlabeled counter", total.name, got[0].Type, got[0].Labels)
 		}
 	}
+	// message-buffer drops are a labeled counter with one sample per reason
+	drops := byLabel["nylon_message_buffer_drops_total"]
+	if len(drops) != 2 {
+		t.Fatalf("nylon_message_buffer_drops_total produced %d samples, want 2", len(drops))
+	}
+	dropReasons := map[string]float64{}
+	for _, s := range drops {
+		if s.Type != "counter" || len(s.Labels) != 1 {
+			t.Fatalf("message-buffer drop sample has type %q and labels %+v, want a labeled counter", s.Type, s.Labels)
+		}
+		reason := s.Labels["reason"]
+		if _, seen := dropReasons[reason]; seen {
+			t.Fatalf("duplicate reason label %q on nylon_message_buffer_drops_total", reason)
+		}
+		dropReasons[reason] = s.Value
+	}
+	for reason, want := range map[string]float64{"inbound": 11, "tun": 23} {
+		got, ok := dropReasons[reason]
+		if !ok {
+			t.Fatalf("nylon_message_buffer_drops_total missing reason %q", reason)
+		}
+		if got != want {
+			t.Fatalf("nylon_message_buffer_drops_total{reason=%q} = %v, want %v", reason, got, want)
+		}
+	}
+	// process memory gauges are unlabeled, finite and non-negative
+	for _, name := range []string{"nylon_process_heap_inuse_bytes", "nylon_process_rss_bytes"} {
+		got := byLabel[name]
+		if len(got) != 1 {
+			t.Fatalf("process gauge %s produced %d samples, want 1", name, len(got))
+		}
+		if got[0].Type != "gauge" || len(got[0].Labels) != 0 {
+			t.Fatalf("process gauge %s has type %q and labels %+v, want an unlabeled gauge", name, got[0].Type, got[0].Labels)
+		}
+		if got[0].Value < 0 {
+			t.Fatalf("process gauge %s = %v, want a non-negative value", name, got[0].Value)
+		}
+	}
 	if v := byLabel["nylon_perf_sends_per_second"][0].Value; math.Abs(v-4.2) > 1e-9 {
 		t.Fatalf("seeded nylon_perf_sends_per_second = %v, want 4.2 (42 over the %d s window)", v, rateWindowSeconds)
 	}
@@ -107,6 +147,9 @@ func TestSnapshotMatchesPrometheusNames(t *testing.T) {
 		"nylon_tun_read_frames_total",
 		"nylon_tun_write_frames_total",
 		"nylon_tun_write_syscalls_total",
+		"nylon_message_buffer_drops_total",
+		"nylon_process_heap_inuse_bytes",
+		"nylon_process_rss_bytes",
 	}
 	for _, name := range want {
 		found := false

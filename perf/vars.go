@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"expvar"
 	"net/http"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 
@@ -17,6 +18,9 @@ const (
 	// rateWindowSeconds is rateFrame's total duration. The library returns the
 	// sum of that window, so dividing by it yields a per-second rate.
 	rateWindowSeconds = 10
+
+	MessageBufferDropReasonInbound = "inbound"
+	MessageBufferDropReasonTun     = "tun"
 )
 
 var (
@@ -42,6 +46,13 @@ var (
 	TunReadFramesTotal      atomic.Uint64 // frames read from the Linux TUN read path
 	TunWriteFramesTotal     atomic.Uint64 // frames handed to the Linux TUN write path
 	TunWriteSyscallsTotal   atomic.Uint64 // write() syscalls issued to deliver them
+)
+
+// Monotonic totals of data-plane packets dropped because the in-flight message
+// buffer budget was exhausted, split by where the packet was queued.
+var (
+	MessageBufferDropsInbound atomic.Uint64
+	MessageBufferDropsTun     atomic.Uint64
 )
 
 // TunWriteQueueCapacityFrames is the per-writer bounce queue budget, published
@@ -131,7 +142,7 @@ var perfTotals = []struct {
 
 // Snapshot converts the live counters via String() into Prometheus samples.
 func Snapshot() []Sample {
-	samples := make([]Sample, 0, len(perfHistograms)*3+len(perfCounters)+len(perfTotals)+2)
+	samples := make([]Sample, 0, len(perfHistograms)*3+len(perfCounters)+len(perfTotals)+6)
 	for _, h := range perfHistograms {
 		var q quantiles
 		if err := json.Unmarshal([]byte(h.m.String()), &q); err != nil {
@@ -186,6 +197,37 @@ func Snapshot() []Sample {
 			Help:  "Frames a single TUN writer queue buffers before bounce packets are dropped.",
 			Type:  "gauge",
 			Value: float64(TunWriteQueueCapacityFrames.Load()),
+		},
+	)
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	rss, _ := readRSS()
+	samples = append(samples,
+		Sample{
+			Name:   "nylon_message_buffer_drops_total",
+			Help:   "Message buffers dropped because the in-flight budget was exhausted, by reason.",
+			Type:   "counter",
+			Labels: map[string]string{"reason": MessageBufferDropReasonInbound},
+			Value:  float64(MessageBufferDropsInbound.Load()),
+		},
+		Sample{
+			Name:   "nylon_message_buffer_drops_total",
+			Help:   "Message buffers dropped because the in-flight budget was exhausted, by reason.",
+			Type:   "counter",
+			Labels: map[string]string{"reason": MessageBufferDropReasonTun},
+			Value:  float64(MessageBufferDropsTun.Load()),
+		},
+		Sample{
+			Name:  "nylon_process_heap_inuse_bytes",
+			Help:  "Go heap bytes in use (runtime.MemStats.HeapAlloc).",
+			Type:  "gauge",
+			Value: float64(mem.HeapAlloc),
+		},
+		Sample{
+			Name:  "nylon_process_rss_bytes",
+			Help:  "Resident set size in bytes (Linux /proc/self/statm; 0 when unavailable).",
+			Type:  "gauge",
+			Value: float64(rss),
 		},
 	)
 	return samples
