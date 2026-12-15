@@ -3,6 +3,7 @@ package device
 import (
 	"bytes"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -202,6 +203,7 @@ func TestPrepareGROBatchFallsBackWhenBudgetExhausted(t *testing.T) {
 // transmission. The sender must still return every message buffer token and
 // recycle the elements and container instead of leaking them.
 func TestSequentialSenderRecyclesOnPartitionError(t *testing.T) {
+	goroutineLeakCheck(t)
 	dev := newBudgetTestDevice(64)
 	pools := []*WaitPool{
 		dev.pool.messageBuffers,
@@ -218,6 +220,18 @@ func TestSequentialSenderRecyclesOnPartitionError(t *testing.T) {
 	peer.isRunning.Store(true)
 	peer.stopping.Add(1)
 	done := make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		peer.isRunning.Store(false)
+		close(peer.queue.outbound.c)
+	})
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("sequential sender goroutine did not exit during cleanup")
+		}
+	})
 	go func() {
 		peer.RoutineSequentialSender(dev.BatchSize())
 		close(done)

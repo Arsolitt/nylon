@@ -3,6 +3,7 @@ package device
 import (
 	"encoding/binary"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,6 +48,7 @@ func testIPv6Packet() []byte {
 }
 
 func TestReadFromTUNActivityCountsReadBatch(t *testing.T) {
+	goroutineLeakCheck(t)
 	frames := [][]byte{testIPv4Packet(), testIPv4Packet(), testIPv4Packet()}
 	tunDev := &activityTestTUN{
 		fakeTUNDeviceSized: fakeTUNDeviceSized{size: len(frames)},
@@ -65,6 +67,18 @@ func TestReadFromTUNActivityCountsReadBatch(t *testing.T) {
 	dev.state.stopping.Add(1)
 	dev.queue.encryption.wg.Add(1)
 	done := make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		dev.state.state.Store(uint32(deviceStateClosed))
+		close(tunDev.proceed)
+	})
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("TUN reader goroutine did not exit during cleanup")
+		}
+	})
 	go func() {
 		dev.RoutineReadFromTUN(0)
 		close(done)
@@ -79,8 +93,7 @@ func TestReadFromTUNActivityCountsReadBatch(t *testing.T) {
 		t.Fatalf("Activity advanced by %d after a %d-frame TUN read, want %d", got, len(frames), want)
 	}
 
-	dev.state.state.Store(uint32(deviceStateClosed))
-	close(tunDev.proceed)
+	stop()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -89,6 +102,7 @@ func TestReadFromTUNActivityCountsReadBatch(t *testing.T) {
 }
 
 func TestSequentialReceiverActivityCountsDataOnly(t *testing.T) {
+	goroutineLeakCheck(t)
 	dev := newBudgetTestDevice(64)
 	dev.TCFilters = []TCFilter{TCFDrop}
 	peer := &Peer{device: dev}
@@ -123,6 +137,17 @@ func TestSequentialReceiverActivityCountsDataOnly(t *testing.T) {
 	before := dev.Activity()
 	peer.stopping.Add(1)
 	done := make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		close(peer.queue.inbound.c)
+	})
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("sequential receiver goroutine did not exit during cleanup")
+		}
+	})
 	go func() {
 		peer.RoutineSequentialReceiver(8)
 		close(done)

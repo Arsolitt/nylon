@@ -209,10 +209,13 @@ func mfWaitIdleRelease(t *testing.T, h *Harness, peak1, peak2 mfMetrics, interva
 
 	// The daemon's idle-release ticker period is capped at one second, so wait a
 	// full ticker period past the configured interval before trusting RSS to be
-	// settled after the scheduled release.
+	// settled after the scheduled release. The baseline must also show a real
+	// drop from the warm peak; otherwise a flat or broken release would set an
+	// artificially high baseline and loosen the post-burst limit.
 	const (
 		mfReleaseTickerMargin = time.Second
 		mfSettleFraction      = 0.01
+		mfBaselineDropFactor  = 0.90
 	)
 	minWait := interval + mfReleaseTickerMargin
 	start := time.Now()
@@ -220,6 +223,8 @@ func mfWaitIdleRelease(t *testing.T, h *Harness, peak1, peak2 mfMetrics, interva
 	prev1, prev2 := peak1, peak2
 	stable1, stable2 := 0, 0
 	got1, got2 := false, false
+	ceiling1 := peak1.rss * mfBaselineDropFactor
+	ceiling2 := peak2.rss * mfBaselineDropFactor
 	var (
 		baseline1 mfMetrics
 		baseline2 mfMetrics
@@ -242,12 +247,12 @@ func mfWaitIdleRelease(t *testing.T, h *Harness, peak1, peak2 mfMetrics, interva
 			elapsed.Round(100*time.Millisecond),
 			last1.rss, last1.heapInUse, last2.rss, last2.heapInUse))
 		if elapsed >= minWait {
-			if settled(prev1.rss, last1.rss) {
+			if last1.rss <= ceiling1 && settled(prev1.rss, last1.rss) {
 				stable1++
 			} else {
 				stable1 = 0
 			}
-			if settled(prev2.rss, last2.rss) {
+			if last2.rss <= ceiling2 && settled(prev2.rss, last2.rss) {
 				stable2++
 			} else {
 				stable2 = 0
@@ -268,9 +273,9 @@ func mfWaitIdleRelease(t *testing.T, h *Harness, peak1, peak2 mfMetrics, interva
 		if time.Now().After(deadline) {
 			h.PrintLogs("node1")
 			h.PrintLogs("node2")
-			t.Fatalf("warm-up RSS did not settle after idle wait %s (idle_release=%s + ticker margin %s; peaks node1=%.0f node2=%.0f; last node1 rss=%.0f heap=%.0f node2 rss=%.0f heap=%.0f)\ntrajectory:\n%s",
-				elapsed.Round(100*time.Millisecond), interval, mfReleaseTickerMargin,
-				peak1.rss, peak2.rss, last1.rss, last1.heapInUse, last2.rss, last2.heapInUse,
+			t.Fatalf("warm-up RSS did not settle at or below %.0f%% of peak after idle wait %s (idle_release=%s + ticker margin %s; peaks node1=%.0f node2=%.0f; ceilings node1=%.0f node2=%.0f; last node1 rss=%.0f heap=%.0f node2 rss=%.0f heap=%.0f)\ntrajectory:\n%s",
+				mfBaselineDropFactor*100, elapsed.Round(100*time.Millisecond), interval, mfReleaseTickerMargin,
+				peak1.rss, peak2.rss, ceiling1, ceiling2, last1.rss, last1.heapInUse, last2.rss, last2.heapInUse,
 				strings.Join(trail, "\n"))
 		}
 		time.Sleep(250 * time.Millisecond)
