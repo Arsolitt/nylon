@@ -220,6 +220,7 @@ listen_port=%d
 	}, n.ProbeDelay)
 
 	n.startTunStatsPolling()
+	n.startMemoryIdleRelease()
 
 	return nil
 }
