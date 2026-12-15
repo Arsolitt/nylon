@@ -173,11 +173,13 @@ func (n *Nylon) handleMetrics(logger *slog.Logger, w http.ResponseWriter, r *htt
 		return
 	}
 	var sendErrors device.SendErrors
+	bufferStats := device.MessageBufferStats{}
 	if n.Device != nil {
 		sendErrors = n.Device.SendErrors()
+		bufferStats = n.Device.MessageBufferStats()
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	writePrometheusMetrics(w, status, sendErrors)
+	writePrometheusMetrics(w, status, sendErrors, bufferStats)
 	perfMetrics := promtext.New(w)
 	for _, sample := range perf.Snapshot() {
 		perfMetrics.Metric(sample.Name, sample.Help, sample.Type, sample.Labels, sample.Value)
@@ -228,7 +230,7 @@ func (n *Nylon) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(groups)
 }
 
-func writePrometheusMetrics(w io.Writer, status *protocol.StatusResponse, sendErrors device.SendErrors) {
+func writePrometheusMetrics(w io.Writer, status *protocol.StatusResponse, sendErrors device.SendErrors, bufferStats device.MessageBufferStats) {
 	metrics := promtext.New(w)
 	node := status.GetNode()
 	stats := node.GetStats()
@@ -243,6 +245,7 @@ func writePrometheusMetrics(w io.Writer, status *protocol.StatusResponse, sendEr
 	metrics.Metric("nylon_device_send_errors_total", "Packet batches the device failed to send, by reason.", "counter", map[string]string{"reason": device.SendErrorReasonMessageTooLong}, float64(sendErrors.MessageTooLong))
 	metrics.Metric("nylon_device_send_errors_total", "Packet batches the device failed to send, by reason.", "counter", map[string]string{"reason": device.SendErrorReasonUnreachable}, float64(sendErrors.Unreachable))
 	metrics.Metric("nylon_device_send_errors_total", "Packet batches the device failed to send, by reason.", "counter", map[string]string{"reason": device.SendErrorReasonOther}, float64(sendErrors.Other))
+	metrics.Metric("nylon_message_buffers_in_flight", "Message buffers currently in flight against the configured budget.", "gauge", nil, float64(bufferStats.InFlight))
 
 	for _, neigh := range status.Neighbours {
 		labels := map[string]string{"peer": neigh.PeerId}

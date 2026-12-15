@@ -267,7 +267,7 @@ func TestPrometheusMetrics(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	writePrometheusMetrics(&buf, status, device.SendErrors{})
+	writePrometheusMetrics(&buf, status, device.SendErrors{}, device.MessageBufferStats{})
 	output := buf.String()
 	require.Contains(t, output, "# TYPE nylon_wireguard_transmit_bytes_total counter")
 	require.Contains(t, output, "nylon_config_timestamp_seconds 1731117600\n")
@@ -284,7 +284,7 @@ func TestPrometheusDeviceSendErrors(t *testing.T) {
 		Node: &protocol.NodeStatus{Stats: &protocol.NodeStats{}},
 	}
 	var buf bytes.Buffer
-	writePrometheusMetrics(&buf, status, device.SendErrors{})
+	writePrometheusMetrics(&buf, status, device.SendErrors{}, device.MessageBufferStats{})
 	require.Equal(t, []string{
 		`nylon_device_send_errors_total{reason="message_too_long"} 0`,
 		`nylon_device_send_errors_total{reason="unreachable"} 0`,
@@ -292,12 +292,30 @@ func TestPrometheusDeviceSendErrors(t *testing.T) {
 	}, metricSamples(buf.String(), "nylon_device_send_errors_total"))
 
 	buf.Reset()
-	writePrometheusMetrics(&buf, status, device.SendErrors{MessageTooLong: 1, Unreachable: 2, Other: 3})
+	writePrometheusMetrics(&buf, status, device.SendErrors{MessageTooLong: 1, Unreachable: 2, Other: 3}, device.MessageBufferStats{})
 	require.Equal(t, []string{
 		`nylon_device_send_errors_total{reason="message_too_long"} 1`,
 		`nylon_device_send_errors_total{reason="unreachable"} 2`,
 		`nylon_device_send_errors_total{reason="other"} 3`,
 	}, metricSamples(buf.String(), "nylon_device_send_errors_total"))
+}
+
+// TestPrometheusMessageBuffersInFlight: the in-flight gauge is always present,
+// zero without a device and the device's current value otherwise.
+func TestPrometheusMessageBuffersInFlight(t *testing.T) {
+	status := &protocol.StatusResponse{
+		Node: &protocol.NodeStatus{Stats: &protocol.NodeStats{}},
+	}
+	var buf bytes.Buffer
+	writePrometheusMetrics(&buf, status, device.SendErrors{}, device.MessageBufferStats{})
+	require.Equal(t, []string{`nylon_message_buffers_in_flight 0`},
+		metricSamples(buf.String(), "nylon_message_buffers_in_flight"))
+	require.Contains(t, buf.String(), "# TYPE nylon_message_buffers_in_flight gauge")
+
+	buf.Reset()
+	writePrometheusMetrics(&buf, status, device.SendErrors{}, device.MessageBufferStats{InFlight: 7, Budget: 1024})
+	require.Equal(t, []string{`nylon_message_buffers_in_flight 7`},
+		metricSamples(buf.String(), "nylon_message_buffers_in_flight"))
 }
 
 // metricSamples returns the rendered sample lines of one metric, without its
@@ -327,7 +345,7 @@ func TestPrometheusEndpointLocalPort(t *testing.T) {
 		}},
 	}
 	var buf bytes.Buffer
-	writePrometheusMetrics(&buf, status, device.SendErrors{})
+	writePrometheusMetrics(&buf, status, device.SendErrors{}, device.MessageBufferStats{})
 	output := buf.String()
 	require.Equal(t, []string{
 		`nylon_endpoint_active{endpoint="203.0.113.7:45300",local_port="24400",peer="bob"} 1`,
@@ -375,7 +393,7 @@ func TestPrometheusRouteSwitchDeltaMetrics(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	writePrometheusMetrics(&buf, status, device.SendErrors{})
+	writePrometheusMetrics(&buf, status, device.SendErrors{}, device.MessageBufferStats{})
 	output := buf.String()
 	for _, line := range strings.Split(output, "\n") {
 		if strings.Contains(line, "nylon_route_switch") {

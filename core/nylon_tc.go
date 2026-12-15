@@ -173,6 +173,9 @@ func (n *Nylon) SendNylon(pkt *protocol.Ny, endpoint conn.Endpoint, peer *device
 
 func (n *Nylon) SendNylonBundle(pkt *protocol.TransportBundle, endpoint conn.Endpoint, peer *device.Peer) error {
 	tce := n.Device.NewTCElement()
+	if tce == nil {
+		return fmt.Errorf("message buffer budget exhausted")
+	}
 	padding := n.Device.TransportPadding()
 	tce.Padding = padding
 	offset := int(padding) + device.MessageTransportOffsetContent + device.PolyHeaderSize

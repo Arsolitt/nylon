@@ -42,7 +42,7 @@ func NewWireGuardDevice(n *Nylon) (dev *device.Device, tunDevice tun.Device, rea
 	wgLog := n.Log.With("module", log.ScopePolyamide)
 
 	// setup WireGuard
-	dev = device.NewDevice(tdev, conn.NewMultiBind(n.Port.Ports()), &device.Logger{
+	dev = device.NewDeviceWithOptions(tdev, conn.NewMultiBind(n.Port.Ports()), &device.Logger{
 		// Verbosef only fires when DBG_log_wireguard is set; emitting at Info
 		// makes the flag the single gate, visible at the default log level.
 		Verbosef: func(format string, args ...any) {
@@ -56,7 +56,7 @@ func NewWireGuardDevice(n *Nylon) (dev *device.Device, tunDevice tun.Device, rea
 			}
 			wgLog.Error(fmt.Sprintf(format, args...))
 		},
-	})
+	}, device.DeviceOptions{MessageBufferBudget: resolveMessageBufferBudget(&n.LocalCfg)})
 
 	// start uapi for wg command
 	n.wgUapi, err = InitUAPI(n.Log, itfName)
