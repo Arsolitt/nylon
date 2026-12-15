@@ -175,6 +175,34 @@ func TestTickProbesDueHotLinks(t *testing.T) {
 	}
 }
 
+func TestSyncQuarantinesSilentAppliedLinkBeforeDroppingIt(t *testing.T) {
+	tun := tickTunables()
+	f := tickNew(t, tun)
+
+	silent := f.link("203.0.113.15:1000", 10*time.Millisecond)
+	f.neigh.Eps = []state.Endpoint{silent}
+	f.sync()
+	if got := f.endpoints(); !slices.Equal(got, []string{tickAddr("203.0.113.15:1000")}) {
+		t.Fatalf("endpoints = %v, want the applied link", got)
+	}
+
+	// The periodic application reconcile can run before the next probe tick
+	// after the link crosses LinkDeadThreshold; it must quarantine the link
+	// before dropping it from the applied hot set.
+	f.advance(tun.LinkDeadThreshold + time.Second)
+	f.sync()
+	if !silent.IsQuarantined() {
+		t.Fatal("the silent applied link was dropped without being quarantined")
+	}
+	if silent.RetryAt().IsZero() {
+		t.Fatal("the quarantined link has no retry time")
+	}
+	f.tick()
+	if !silent.IsQuarantined() {
+		t.Fatal("the probe tick unquarantined a link without hearing from it")
+	}
+}
+
 func TestTickProbesDueRetriesOnly(t *testing.T) {
 	tun := tickTunables()
 	f := tickNew(t, tun)

@@ -380,6 +380,11 @@ func (n *Nylon) syncPeerEndpoints(peer state.NodeId, now time.Time) {
 		return
 	}
 
+	// Quarantine before ApplyHotLinks can drop a silent link from Plan.applied.
+	// Periodic reconcile runs independently of probeTick; without this, it can
+	// narrow applied first and the link would never enter quarantine.
+	n.LinkPlanner.QuarantineSilent(neigh, &n.RouterTunables, now)
+
 	// Always let the planner evaluate the hot set, even when it stays empty:
 	// it is what keeps Plan.applied in step with the device, so a link that
 	// recovers after every hot link died still gets applied.
