@@ -27,7 +27,7 @@ mtu: 1420 # TUN interface MTU, validated as 576..(device message buffer - 19 - s
 tun_queues: 4 # TUN queues drained in parallel (default: min(CPU count, 4)); Linux only
 tun_txqueuelen: 10000 # kernel tx queue length per TUN queue (default: 10000; 0 = kernel default 500)
 tun_backpressure: false # request IFF_BACKPRESSURE (default: false; requires kernel >= 6.15)
-message_buffer_budget: 1024 # max data-plane message buffers in flight (default: 1024 = 64 MiB at 65,535 B per buffer; minimum 1)
+message_buffer_budget: 1024 # max total message buffers in flight across data-plane queues, GRO copies, and control-plane sends (default: 1024 = 32 control reserve + 992 data-plane cap, 64 MiB at 65,535 B per buffer; minimum 1)
 memory_idle_release: 5m # release idle heap to the OS after this period without data traffic (default: 5m; must be positive)
 dynamic_prefixes_dir: "" # directory watched for dynamic prefix JSON files, e.g. /etc/nylon/prefixes.d (empty = disabled)
 
@@ -55,7 +55,7 @@ When you set `dynamic_prefixes_dir`, the nylon daemon watches that directory and
 
 ### Memory
 
-`message_buffer_budget` caps the number of data-plane message buffers (65,535 B each) in flight at once. The default `1024` budgets 64 MiB and the minimum is `1`. When the budget is exhausted, new packets are dropped rather than blocking the datapath: inbound socket packets are counted with reason `inbound` and TUN reads with reason `tun` in `nylon_message_buffer_drops_total`. Routing control-plane sends draw from a small reserve — a quarter of the budget, capped at 32 buffers — so they are not starved when data traffic fills the budget. A GRO batch that cannot get a buffer falls back to a non-GRO write instead of dropping already-decrypted packets. Pinned socket receive buffers and TUN reader scratch buffers are outside the budget.
+`message_buffer_budget` caps the total number of budgeted message buffers (65,535 B each) in flight at once: data-plane queues, GRO copies and control-plane sends all count against it. The default `1024` budgets 64 MiB and the minimum is `1`. A control-plane reserve of a quarter of the budget, capped at 32 buffers, is kept for routing control-plane sends, which may draw up to the full budget; the data-plane cap is the remainder — 992 buffers at the default 1024 — so control traffic is not starved when data traffic fills it. When the data-plane cap is exhausted, data-plane readers drop new packets rather than blocking the datapath: inbound socket packets are counted with `reason="inbound"` and TUN reads with `reason="tun"` in `nylon_message_buffer_drops_total`. A GRO batch that cannot get a buffer falls back to a non-GRO write instead of dropping already-decrypted packets. Pinned socket receive buffers and TUN reader scratch buffers are outside the budget.
 
 `memory_idle_release` is the interval without data-plane traffic after which nylon calls `debug.FreeOSMemory()` once to return unused heap to the OS; the default is `5m` and the value must be positive. Data-plane traffic re-arms the interval; routing control probes and keepalives do not count as data traffic.
 

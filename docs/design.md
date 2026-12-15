@@ -876,17 +876,19 @@ counted against the budget.
 
 ### 11.1 In-flight buffer budget
 
-`message_buffer_budget` caps the number of message buffers in flight across the data path. The
-default is 1024 buffers, 64 MiB at 65,535 B per buffer; the minimum is 1. Data-plane readers reserve
-a buffer before taking one and drop the packet when the budget is exhausted instead of blocking.
-Drops are counted by reason: `inbound` for a packet received from a socket, `tun` for a frame read
-from the TUN device. Routing control-plane sends (probes and route updates) draw from a reserve
-instead: a quarter of the budget, capped at 32 buffers, is kept outside the data-plane limit so
-control traffic is not starved when data traffic fills the budget.
+`message_buffer_budget` caps the total number of budgeted message buffers in flight: data-plane
+queues, GRO copies and control-plane sends all count against it. The default is 1024 buffers,
+64 MiB at 65,535 B per buffer; the minimum is 1. A control-plane reserve of a quarter of the
+budget, capped at 32 buffers, is kept for routing control-plane sends (probes and route updates),
+which may draw up to the full budget; the data-plane cap is the remainder — 992 buffers at the
+default 1024 — so control traffic is not starved when data traffic fills it. Data-plane readers
+reserve a buffer before taking one and drop the packet when the data-plane cap is exhausted
+instead of blocking. Drops are counted by reason: `reason="inbound"` for a packet received from a
+socket, `reason="tun"` for a frame read from the TUN device.
 
-The TUN writer's GRO batch also takes buffers from the budget; when the budget is exhausted it falls
-back to the non-GRO write rather than dropping already-decrypted packets. Reader scratch buffers are
-pinned at start and allocated outside the budget, as described in §10.5.
+The TUN writer's GRO batch also takes buffers from the data-plane budget; when the data-plane cap
+is exhausted it falls back to the non-GRO write rather than dropping already-decrypted packets.
+Reader scratch buffers are pinned at start and allocated outside the budget, as described in §10.5.
 
 ### 11.2 Memory limit from cgroup v2
 
