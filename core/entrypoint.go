@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"runtime/trace"
 
 	"github.com/encodeous/nylon/internal/buildinfo"
@@ -175,6 +176,12 @@ func Bootstrap(centralPath, nodePath, logPath string, level slog.Level, opts sta
 		"log_level", level.String(),
 	)
 	logger.Debug("effective tunables", "tunables", tunables)
+
+	if limit, ok := applyMemoryLimit(cgroupMemoryMaxPath, os.LookupEnv, func(limit int64) {
+		debug.SetMemoryLimit(limit)
+	}); ok {
+		logger.Info("applied cgroup memory limit", "limit_bytes", limit)
+	}
 
 	n, err := NewNylon(*centralCfg, *nodeCfg, logger, centralPath, nil, opts, &tunables)
 	if err != nil {
