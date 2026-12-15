@@ -118,6 +118,9 @@ func TestSnapshotNamesAndLabels(t *testing.T) {
 			t.Fatalf("process gauge %s = %v, want a non-negative value", name, got[0].Value)
 		}
 	}
+	if got := byLabel["nylon_process_heap_inuse_bytes"][0].Value; got <= 0 {
+		t.Fatalf("nylon_process_heap_inuse_bytes = %v, want a positive Go heap size", got)
+	}
 	if v := byLabel["nylon_perf_sends_per_second"][0].Value; math.Abs(v-4.2) > 1e-9 {
 		t.Fatalf("seeded nylon_perf_sends_per_second = %v, want 4.2 (42 over the %d s window)", v, rateWindowSeconds)
 	}
