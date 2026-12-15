@@ -651,7 +651,9 @@ func benchmarkReaderThroughput(b *testing.B, queues int) {
 	pkt := mtuSizedPacket(benchDst, benchSrc, DefaultMTU)
 	sink := &sinkBind{batchSize: conn.IdealBatchSize}
 	tin := newHOLTun(queues)
-	dev := NewDevice(tin, sink, NewLogger(LogLevelError, "bench: "))
+	// Keep the in-flight budget well above what the benchmark can queue so the
+	// measurement reflects the data path rather than budget drops at line rate.
+	dev := NewDeviceWithOptions(tin, sink, NewLogger(LogLevelError, "bench: "), DeviceOptions{MessageBufferBudget: 1 << 20})
 	b.Cleanup(dev.Close)
 
 	if err := dev.IpcSet(uapiCfg(
