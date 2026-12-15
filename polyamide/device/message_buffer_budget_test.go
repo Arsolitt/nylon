@@ -2,7 +2,9 @@ package device
 
 import (
 	"bytes"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/encodeous/nylon/perf"
 	"github.com/encodeous/nylon/polyamide/conn"
@@ -193,6 +195,72 @@ func TestPrepareGROBatchFallsBackWhenBudgetExhausted(t *testing.T) {
 	if got := dev.MessageBufferStats().InFlight; got != 0 {
 		t.Fatalf("in-flight tokens are %d after releasing GRO copies, want 0", got)
 	}
+}
+
+// TestSequentialSenderRecyclesOnPartitionError sends a container of outbound
+// elements whose peer has no endpoints, so partitioning fails before
+// transmission. The sender must still return every message buffer token and
+// recycle the elements and container instead of leaking them.
+func TestSequentialSenderRecyclesOnPartitionError(t *testing.T) {
+	dev := newBudgetTestDevice(64)
+	pools := []*WaitPool{
+		dev.pool.messageBuffers,
+		dev.pool.outboundElements,
+		dev.pool.outboundElementsContainer,
+	}
+	for _, p := range pools {
+		p.max = 1 << 20
+	}
+	baseline := poolCounts(pools)
+
+	peer := &Peer{device: dev}
+	peer.queue.outbound = &autodrainingOutboundQueue{c: make(chan *QueueOutboundElementsContainer, 1)}
+	peer.isRunning.Store(true)
+	peer.stopping.Add(1)
+	done := make(chan struct{})
+	go func() {
+		peer.RoutineSequentialSender(dev.BatchSize())
+		close(done)
+	}()
+
+	container := dev.GetOutboundElementsContainer()
+	for range 2 {
+		elem := dev.NewOutboundElement()
+		if elem == nil {
+			t.Fatal("NewOutboundElement returned nil")
+		}
+		elem.packet = elem.buffer[MessageTransportHeaderSize : MessageTransportHeaderSize+16]
+		container.elems = append(container.elems, elem)
+	}
+	if got := dev.MessageBufferStats().InFlight; got != 2 {
+		t.Fatalf("in-flight tokens are %d before sending, want 2", got)
+	}
+	peer.queue.outbound.c <- container
+
+	waitFor := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s (in-flight %d, pools %v, baseline %v)",
+					desc, dev.MessageBufferStats().InFlight, poolCounts(pools), baseline)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitFor("partition error", func() bool { return dev.sendErrors.other.Load() > 0 })
+	waitFor("elements and buffers recycled", func() bool {
+		return dev.MessageBufferStats().InFlight == 0 &&
+			slices.Equal(poolCounts(pools), baseline)
+	})
+
+	peer.queue.outbound.c <- nil
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RoutineSequentialSender did not exit")
+	}
+	peer.isRunning.Store(false)
 }
 
 func TestNewElementBudget(t *testing.T) {

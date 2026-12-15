@@ -213,6 +213,7 @@ func (device *Device) prepareGROBatch(batch []tunWriteFrame, dst []tunWriteFrame
 				pooled[i] = nil
 			}
 			pooled = pooled[:0]
+			clear(dst)
 			dst = dst[:0]
 			return append(dst, batch...), pooled
 		}

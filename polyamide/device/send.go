@@ -924,6 +924,11 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 		if err != nil {
 			device.countSendError(err)
 			device.Log.Errorf("%v - Failed to send data packets: %v", peer, err)
+			for _, elem := range elemsContainer.elems {
+				device.PutMessageBuffer(elem.buffer)
+				device.PutOutboundElement(elem)
+			}
+			device.PutOutboundElementsContainer(elemsContainer)
 			continue
 		}
 		err = peer.SendBuffers(parBufs, parEps)
