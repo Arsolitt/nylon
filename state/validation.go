@@ -73,6 +73,12 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 	if node.TunTxQueueLen != nil && (*node.TunTxQueueLen < 0 || *node.TunTxQueueLen > 1<<20) {
 		return fmt.Errorf("tun_txqueuelen must be between 0 and %d, got %d", 1<<20, *node.TunTxQueueLen)
 	}
+	if node.MessageBufferBudget != nil && *node.MessageBufferBudget < 1 {
+		return fmt.Errorf("message_buffer_budget must be at least 1, got %d", *node.MessageBufferBudget)
+	}
+	if node.MemoryIdleRelease != nil && *node.MemoryIdleRelease <= 0 {
+		return fmt.Errorf("memory_idle_release must be greater than 0, got %s", *node.MemoryIdleRelease)
+	}
 	// SendNylonBundle sizes the transport packet as MTU plus the transport
 	// padding (S4) and MessageTransportOffsetContent + PolyHeaderSize, and
 	// stores the total in a uint16 length field. An unset MTU falls back to

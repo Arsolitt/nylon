@@ -240,6 +240,31 @@ func TestTunablesOverridesAbsentNil(t *testing.T) {
 	assert.Equal(t, DefaultRouterTunables(), def)
 }
 
+func TestMemoryKnobsYAML(t *testing.T) {
+	var cfg LocalCfg
+	src := `
+message_buffer_budget: 2048
+memory_idle_release: 2m30s
+`
+	assert.NoError(t, yaml.Unmarshal([]byte(src), &cfg))
+	if assert.NotNil(t, cfg.MessageBufferBudget) {
+		assert.Equal(t, 2048, *cfg.MessageBufferBudget)
+	}
+	if assert.NotNil(t, cfg.MemoryIdleRelease) {
+		assert.Equal(t, 2*time.Minute+30*time.Second, *cfg.MemoryIdleRelease)
+	}
+
+	var absent LocalCfg
+	assert.NoError(t, yaml.Unmarshal([]byte("id: node\nport: 1\n"), &absent))
+	assert.Nil(t, absent.MessageBufferBudget)
+	assert.Nil(t, absent.MemoryIdleRelease)
+
+	out, err := yaml.Marshal(LocalCfg{})
+	assert.NoError(t, err)
+	assert.NotContains(t, string(out), "message_buffer_budget")
+	assert.NotContains(t, string(out), "memory_idle_release")
+}
+
 func TestTunablesOverridesRejected(t *testing.T) {
 	cases := []string{
 		"router_tunables:\n  probe_delay: 0s\n",

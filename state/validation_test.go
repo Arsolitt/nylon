@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/encodeous/nylon/polyamide/device"
 	"github.com/stretchr/testify/assert"
@@ -314,6 +315,43 @@ func TestNodeConfigValidator_TunKnobs(t *testing.T) {
 				Key:           [32]byte{1},
 				TunQueues:     tt.tunQueues,
 				TunTxQueueLen: tt.txQueueLn,
+			})
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestNodeConfigValidator_MemoryKnobs(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	durPtr := func(v time.Duration) *time.Duration { return &v }
+	tests := []struct {
+		name        string
+		budget      *int
+		idleRelease *time.Duration
+		wantErr     string
+	}{
+		{name: "unset"},
+		{name: "valid budget", budget: intPtr(1024)},
+		{name: "budget minimum", budget: intPtr(1)},
+		{name: "budget zero", budget: intPtr(0), wantErr: "message_buffer_budget must be at least 1, got 0"},
+		{name: "budget negative", budget: intPtr(-5), wantErr: "message_buffer_budget must be at least 1, got -5"},
+		{name: "valid idle release", idleRelease: durPtr(time.Minute)},
+		{name: "idle release zero", idleRelease: durPtr(0), wantErr: "memory_idle_release must be greater than 0, got 0s"},
+		{name: "idle release negative", idleRelease: durPtr(-time.Second), wantErr: "memory_idle_release must be greater than 0, got -1s"},
+		{name: "both valid", budget: intPtr(4096), idleRelease: durPtr(10 * time.Minute)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := NodeConfigValidator(nil, &LocalCfg{
+				Id:                  "valid-node",
+				Port:                PortSpec{5},
+				Key:                 [32]byte{1},
+				MessageBufferBudget: tt.budget,
+				MemoryIdleRelease:   tt.idleRelease,
 			})
 			if tt.wantErr == "" {
 				assert.NoError(t, err)

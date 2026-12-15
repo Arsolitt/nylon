@@ -382,29 +382,31 @@ type TunablesOverrides struct {
 // LocalCfg represents local node-level configuration
 type LocalCfg struct {
 	// Node Private Key
-	Key                NyPrivateKey
-	Id                 NodeId                // unique id for this node
-	Port               PortSpec              // UDP ports the data plane listens on; the first is the primary
-	Dist               *LocalDistributionCfg `yaml:",omitempty"`                     // distribution configuration
-	UseSystemRouting   bool                  `yaml:"use_system_routing,omitempty"`   // all packets from peers will come out of the TUN interface
-	NoTun              bool                  `yaml:"no_tun,omitempty"`               // relay-only mode; requires no advertised addresses or prefixes
-	NoNetConfigure     bool                  `yaml:"no_net_configure,omitempty"`     // do not configure system networking at all
-	DnsResolvers       []string              `yaml:"dns_resolvers,omitempty"`        // DNS resolvers used for endpoints and config repositories
-	InterfaceName      string                `yaml:"interface_name,omitempty"`       // the name of the nylon interface
-	LogPath            string                `yaml:"log_path,omitempty"`             // if not empty, nylon will write to this file
-	ObservabilityAddr  string                `yaml:"observability_addr,omitempty"`   // HTTP address for metrics, health, readiness, and service discovery
-	UnexcludeIPs       []netip.Prefix        `yaml:"unexclude_ips,omitempty"`        // split tunnel, subtracts from centrally excluded ip ranges
-	ExcludeIPs         []netip.Prefix        `yaml:"exclude_ips,omitempty"`          // split tunnel, adds to the centrally excluded ip ranges
-	PreUp              []string              `yaml:"pre_up,omitempty"`               // a list of commands executed in order before the nylon interface is brought up
-	PreDown            []string              `yaml:"pre_down,omitempty"`             // a list of commands executed in order before the nylon interface is brought down
-	PostUp             []string              `yaml:"post_up,omitempty"`              // a list of commands executed in order after the nylon interface is brought up
-	PostDown           []string              `yaml:"post_down,omitempty"`            // a list of commands executed in order after the nylon interface is brought down
-	MTU                *uint16               `yaml:"mtu,omitempty"`                  // TUN MTU; nil = device default (1420)
-	TunQueues          *int                  `yaml:"tun_queues,omitempty"`           // TUN queue count; nil = min(NumCPU, 4); Linux only
-	TunTxQueueLen      *int                  `yaml:"tun_txqueuelen,omitempty"`       // TUN tx queue length; nil = 10000; 0 = keep the kernel default
-	TunBackpressure    *bool                 `yaml:"tun_backpressure,omitempty"`     // request IFF_BACKPRESSURE; nil = false (kernel support required)
-	DynamicPrefixesDir string                `yaml:"dynamic_prefixes_dir,omitempty"` // directory of dynamic prefix JSON files (design §4); empty = disabled
-	Tunables           *TunablesOverrides    `yaml:"router_tunables,omitempty"`      // router tunables overrides; nil = defaults
+	Key                 NyPrivateKey
+	Id                  NodeId                // unique id for this node
+	Port                PortSpec              // UDP ports the data plane listens on; the first is the primary
+	Dist                *LocalDistributionCfg `yaml:",omitempty"`                      // distribution configuration
+	UseSystemRouting    bool                  `yaml:"use_system_routing,omitempty"`    // all packets from peers will come out of the TUN interface
+	NoTun               bool                  `yaml:"no_tun,omitempty"`                // relay-only mode; requires no advertised addresses or prefixes
+	NoNetConfigure      bool                  `yaml:"no_net_configure,omitempty"`      // do not configure system networking at all
+	DnsResolvers        []string              `yaml:"dns_resolvers,omitempty"`         // DNS resolvers used for endpoints and config repositories
+	InterfaceName       string                `yaml:"interface_name,omitempty"`        // the name of the nylon interface
+	LogPath             string                `yaml:"log_path,omitempty"`              // if not empty, nylon will write to this file
+	ObservabilityAddr   string                `yaml:"observability_addr,omitempty"`    // HTTP address for metrics, health, readiness, and service discovery
+	UnexcludeIPs        []netip.Prefix        `yaml:"unexclude_ips,omitempty"`         // split tunnel, subtracts from centrally excluded ip ranges
+	ExcludeIPs          []netip.Prefix        `yaml:"exclude_ips,omitempty"`           // split tunnel, adds to the centrally excluded ip ranges
+	PreUp               []string              `yaml:"pre_up,omitempty"`                // a list of commands executed in order before the nylon interface is brought up
+	PreDown             []string              `yaml:"pre_down,omitempty"`              // a list of commands executed in order before the nylon interface is brought down
+	PostUp              []string              `yaml:"post_up,omitempty"`               // a list of commands executed in order after the nylon interface is brought up
+	PostDown            []string              `yaml:"post_down,omitempty"`             // a list of commands executed in order after the nylon interface is brought down
+	MTU                 *uint16               `yaml:"mtu,omitempty"`                   // TUN MTU; nil = device default (1420)
+	TunQueues           *int                  `yaml:"tun_queues,omitempty"`            // TUN queue count; nil = min(NumCPU, 4); Linux only
+	TunTxQueueLen       *int                  `yaml:"tun_txqueuelen,omitempty"`        // TUN tx queue length; nil = 10000; 0 = keep the kernel default
+	TunBackpressure     *bool                 `yaml:"tun_backpressure,omitempty"`      // request IFF_BACKPRESSURE; nil = false (kernel support required)
+	MessageBufferBudget *int                  `yaml:"message_buffer_budget,omitempty"` // max in-flight message buffers; nil = device default (1024)
+	MemoryIdleRelease   *time.Duration        `yaml:"memory_idle_release,omitempty"`   // idle duration before releasing heap to the OS; nil = core default (5m)
+	DynamicPrefixesDir  string                `yaml:"dynamic_prefixes_dir,omitempty"`  // directory of dynamic prefix JSON files (design §4); empty = disabled
+	Tunables            *TunablesOverrides    `yaml:"router_tunables,omitempty"`       // router tunables overrides; nil = defaults
 }
 
 func (c *CentralCfg) Clone() (*CentralCfg, error) {
