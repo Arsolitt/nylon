@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,27 @@ func mbbWaitFor(t *testing.T, vh *VirtualHarness, errs chan error, timeout time.
 	}
 }
 
+func mbbSend(t *testing.T, vh *VirtualHarness, errs chan error, node state.NodeId, src, dst string, payload []byte, what string) {
+	t.Helper()
+	select {
+	case err := <-errs:
+		t.Fatalf("harness error while waiting for %s: %v", what, err)
+	case <-vh.Context.Done():
+		t.Fatalf("harness context ended while waiting for %s: %v", what, context.Cause(vh.Context))
+	default:
+	}
+	if err := mbrSend(vh, nil, node, src, dst, payload, 64); err != nil {
+		select {
+		case err := <-errs:
+			t.Fatalf("harness error while waiting for %s: %v", what, err)
+		case <-vh.Context.Done():
+			t.Fatalf("harness context ended while waiting for %s: %v", what, context.Cause(vh.Context))
+		default:
+			t.Fatalf("failed to send while waiting for %s: %v", what, err)
+		}
+	}
+}
+
 func mbbSendUntilDelivered(t *testing.T, vh *VirtualHarness, errs chan error, node state.NodeId, src, dst string, payload []byte, delivered *atomic.Uint64, what string) {
 	t.Helper()
 	const (
@@ -58,14 +80,7 @@ func mbbSendUntilDelivered(t *testing.T, vh *VirtualHarness, errs chan error, no
 	)
 	target := delivered.Load() + 1
 	for range maxAttempts {
-		select {
-		case err := <-errs:
-			t.Fatalf("harness error while waiting for %s: %v", what, err)
-		case <-vh.Context.Done():
-			t.Fatalf("harness context ended while waiting for %s: %v", what, context.Cause(vh.Context))
-		default:
-		}
-		vh.Net.Send(node, src, dst, payload, 64)
+		mbbSend(t, vh, errs, node, src, dst, payload, what)
 		pollUntil := time.Now().Add(attemptWait)
 		for time.Now().Before(pollUntil) {
 			if delivered.Load() >= target {
@@ -254,14 +269,7 @@ func TestMemoryBufferBudget(t *testing.T) {
 	burstPayload := make([]byte, mbbMTUPayload)
 	burstPayload[0] = mbbBurstMarker
 	for i := range mbbBurstCount {
-		select {
-		case err := <-errs:
-			t.Fatalf("harness error before burst packet %d: %v", i, err)
-		case <-vh.Context.Done():
-			t.Fatalf("harness context ended before burst packet %d: %v", i, context.Cause(vh.Context))
-		default:
-		}
-		vn.Send("a", "10.0.0.1", "10.0.0.2", burstPayload, 64)
+		mbbSend(t, vh, errs, "a", "10.0.0.1", "10.0.0.2", burstPayload, fmt.Sprintf("burst packet %d", i))
 	}
 	mbbWaitFor(t, vh, errs, 5*time.Second, "burst delivery", func() bool {
 		return burstDelivered.Load() > 0
@@ -289,18 +297,12 @@ func TestMemoryBufferBudget(t *testing.T) {
 	tunBefore := perf.MessageBufferDropsTun.Load()
 	inboundBeforeTun := perf.MessageBufferDropsInbound.Load()
 	heldA := mbbHoldAllBudget(t, aDev, mbbTestBudget)
+	defer heldA.release()
 	if got := mbbCheckBudgetStats(t, "a", aDev, mbbTestBudget).InFlight; got != mbbTestBudget {
 		t.Fatalf("a: InFlight = %d after holding all buffers, want %d", got, mbbTestBudget)
 	}
 	for i := range mbbDropPackets {
-		select {
-		case err := <-errs:
-			t.Fatalf("harness error before tun-drop packet %d: %v", i, err)
-		case <-vh.Context.Done():
-			t.Fatalf("harness context ended before tun-drop packet %d: %v", i, context.Cause(vh.Context))
-		default:
-		}
-		vn.Send("a", "10.0.0.1", "10.0.0.2", []byte{mbbWarmMarker}, 64)
+		mbbSend(t, vh, errs, "a", "10.0.0.1", "10.0.0.2", []byte{mbbWarmMarker}, fmt.Sprintf("tun-drop packet %d", i))
 	}
 	mbbWaitFor(t, vh, errs, 5*time.Second, "TUN budget drops", func() bool {
 		return perf.MessageBufferDropsTun.Load() >= tunBefore+uint64(mbbDropPackets)
@@ -325,18 +327,12 @@ func TestMemoryBufferBudget(t *testing.T) {
 	})
 	inboundBefore := perf.MessageBufferDropsInbound.Load()
 	heldB := mbbHoldAllBudget(t, bDev, mbbTestBudget)
+	defer heldB.release()
 	if got := mbbCheckBudgetStats(t, "b", bDev, mbbTestBudget).InFlight; got != mbbTestBudget {
 		t.Fatalf("b: InFlight = %d after holding all buffers, want %d", got, mbbTestBudget)
 	}
 	for i := range mbbDropPackets {
-		select {
-		case err := <-errs:
-			t.Fatalf("harness error before inbound-drop packet %d: %v", i, err)
-		case <-vh.Context.Done():
-			t.Fatalf("harness context ended before inbound-drop packet %d: %v", i, context.Cause(vh.Context))
-		default:
-		}
-		vn.Send("a", "10.0.0.1", "10.0.0.2", []byte{mbbWarmMarker}, 64)
+		mbbSend(t, vh, errs, "a", "10.0.0.1", "10.0.0.2", []byte{mbbWarmMarker}, fmt.Sprintf("inbound-drop packet %d", i))
 	}
 	mbbWaitFor(t, vh, errs, 5*time.Second, "inbound budget drops", func() bool {
 		return perf.MessageBufferDropsInbound.Load() >= inboundBefore+uint64(mbbDropPackets)

@@ -3,6 +3,8 @@
 package integration
 
 import (
+	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"os"
 	"strconv"
@@ -15,6 +17,36 @@ import (
 	"github.com/encodeous/nylon/state"
 	"go.uber.org/goleak"
 )
+
+const mbrSendTimeout = 5 * time.Second
+
+// mbrSend mirrors InMemoryNetwork.Send while remaining cancelable, so a
+// stalled TUN cannot block a test goroutine past cleanup.
+func mbrSend(vh *VirtualHarness, stop <-chan struct{}, node state.NodeId, src, dst string, pkt []byte, ttl byte) error {
+	const ipv4Size = 20
+	vn := vh.Net
+	numId := vn.cfg.IndexOf(node)
+	ipPkt := make([]byte, ipv4Size+len(pkt))
+	copy(ipPkt[ipv4Size:], pkt)
+	ip := ipPkt[:ipv4Size]
+	ip[0] = 4 << 4
+	binary.BigEndian.PutUint16(ip[2:4], uint16(len(ipPkt)))
+	ip[8] = ttl
+	copy(ip[12:16], netip.MustParseAddr(src).AsSlice())
+	copy(ip[16:20], netip.MustParseAddr(dst).AsSlice())
+	timer := time.NewTimer(mbrSendTimeout)
+	defer timer.Stop()
+	select {
+	case vn.virtTun[numId].Outbound <- ipPkt:
+		return nil
+	case <-stop:
+		return fmt.Errorf("send to %s TUN outbound stopped", node)
+	case <-vh.Context.Done():
+		return vh.Context.Err()
+	case <-timer.C:
+		return fmt.Errorf("timed out after %s sending to %s TUN outbound", mbrSendTimeout, node)
+	}
+}
 
 func mbrReadRSS() (int64, bool) {
 	data, err := os.ReadFile("/proc/self/statm")
@@ -98,6 +130,13 @@ func TestMemoryIdleRelease(t *testing.T) {
 
 	stopMarker := make(chan struct{})
 	var markerWG sync.WaitGroup
+	var stopMarkerOnce sync.Once
+	stopMarkerSender := func() {
+		stopMarkerOnce.Do(func() {
+			close(stopMarker)
+			markerWG.Wait()
+		})
+	}
 	markerWG.Add(1)
 	go func() {
 		defer markerWG.Done()
@@ -107,7 +146,9 @@ func TestMemoryIdleRelease(t *testing.T) {
 				return
 			default:
 			}
-			vn.Send("a", "10.0.0.1", "10.0.0.2", []byte{markerByte}, 64)
+			if err := mbrSend(vh, stopMarker, "a", "10.0.0.1", "10.0.0.2", []byte{markerByte}, 64); err != nil {
+				return
+			}
 			select {
 			case <-stopMarker:
 				return
@@ -115,17 +156,15 @@ func TestMemoryIdleRelease(t *testing.T) {
 			}
 		}
 	}()
+	defer stopMarkerSender()
 	select {
 	case <-marker:
 	case err := <-errs:
 		t.Fatal(err)
 	case <-time.After(10 * time.Second):
-		close(stopMarker)
-		markerWG.Wait()
 		t.Fatal("timed out waiting for marker packet after convergence")
 	}
-	close(stopMarker)
-	markerWG.Wait()
+	stopMarkerSender()
 	mbrWaitError(t, errs)
 
 	baseline, ok := mbrReadRSS()
@@ -139,6 +178,14 @@ func TestMemoryIdleRelease(t *testing.T) {
 	payload[0] = burstByte
 	stopBurst := make(chan struct{})
 	var sendWG sync.WaitGroup
+	var stopBurstOnce sync.Once
+	stopBurstSenders := func() {
+		stopBurstOnce.Do(func() {
+			burstActive.Store(false)
+			close(stopBurst)
+			sendWG.Wait()
+		})
+	}
 	for range burstWorkers {
 		sendWG.Add(1)
 		go func() {
@@ -149,7 +196,9 @@ func TestMemoryIdleRelease(t *testing.T) {
 					return
 				default:
 				}
-				vn.Send("a", "10.0.0.1", "10.0.0.2", payload, 64)
+				if err := mbrSend(vh, stopBurst, "a", "10.0.0.1", "10.0.0.2", payload, 64); err != nil {
+					return
+				}
 				select {
 				case <-stopBurst:
 					return
@@ -158,6 +207,7 @@ func TestMemoryIdleRelease(t *testing.T) {
 			}
 		}()
 	}
+	defer stopBurstSenders()
 
 	burstActive.Store(true)
 	peak := baseline
@@ -167,9 +217,7 @@ func TestMemoryIdleRelease(t *testing.T) {
 		mbrWaitError(t, errs)
 		rss, ok := mbrReadRSS()
 		if !ok {
-			burstActive.Store(false)
-			close(stopBurst)
-			sendWG.Wait()
+			stopBurstSenders()
 			t.Skip("mbr: /proc/self/statm unavailable; cannot measure RSS")
 		}
 		if rss > peak {
@@ -181,9 +229,7 @@ func TestMemoryIdleRelease(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	burstActive.Store(false)
-	close(stopBurst)
-	sendWG.Wait()
+	stopBurstSenders()
 	mbrWaitError(t, errs)
 	idleStart := time.Now()
 

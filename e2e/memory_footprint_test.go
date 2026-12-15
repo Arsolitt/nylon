@@ -88,7 +88,7 @@ func TestMemoryFootprint(t *testing.T) {
 	}
 	warmPeak1 := mfScrapeMetrics(t, h, "node1")
 	warmPeak2 := mfScrapeMetrics(t, h, "node2")
-	baseline1, baseline2 := mfWaitIdleRelease(t, h, warmPeak1, warmPeak2, mfPollTimeout)
+	baseline1, baseline2 := mfWaitIdleRelease(t, h, warmPeak1, warmPeak2, mfReleaseInterval, mfPollTimeout)
 	t.Logf("baseline: node1 rss=%.0f heap=%.0f in_flight=%.0f node2 rss=%.0f heap=%.0f in_flight=%.0f",
 		baseline1.rss, baseline1.heapInUse, baseline1.buffersInFlight,
 		baseline2.rss, baseline2.heapInUse, baseline2.buffersInFlight)
@@ -111,6 +111,7 @@ func TestMemoryFootprint(t *testing.T) {
 
 	limit1 := baseline1.rss * mfRSSFactor
 	limit2 := baseline2.rss * mfRSSFactor
+	peak1, peak2 := postBurst1, postBurst2
 	deadline := time.Now().Add(mfPollTimeout)
 	var (
 		last1 mfMetrics
@@ -120,12 +121,30 @@ func TestMemoryFootprint(t *testing.T) {
 	for {
 		last1 = mfScrapeMetrics(t, h, "node1")
 		last2 = mfScrapeMetrics(t, h, "node2")
+		if last1.rss > peak1.rss {
+			peak1 = last1
+		}
+		if last2.rss > peak2.rss {
+			peak2 = last2
+		}
 		trail = append(trail, fmt.Sprintf("t=%s node1 rss=%.0f heap=%.0f; node2 rss=%.0f heap=%.0f",
 			time.Since(burstEnd).Round(100*time.Millisecond),
 			last1.rss, last1.heapInUse, last2.rss, last2.heapInUse))
 		if last1.rss <= limit1 && last2.rss <= limit2 {
-			t.Logf("final: node1 rss=%.0f (baseline %.0f, limit %.0f) node2 rss=%.0f (baseline %.0f, limit %.0f) idle_release=%s elapsed=%s",
-				last1.rss, baseline1.rss, limit1, last2.rss, baseline2.rss, limit2,
+			if peak1.rss <= limit1 || peak2.rss <= limit2 {
+				h.PrintLogs("node1")
+				h.PrintLogs("node2")
+				t.Fatalf("burst did not raise RSS above the %.0f%% baseline limit on both nodes; cannot validate idle release (idle_release=%s): "+
+					"node1 baseline=%.0f peak=%.0f final=%.0f limit=%.0f heap=%.0f; "+
+					"node2 baseline=%.0f peak=%.0f final=%.0f limit=%.0f heap=%.0f\ntrajectory:\n%s",
+					(mfRSSFactor-1)*100, mfReleaseInterval,
+					baseline1.rss, peak1.rss, last1.rss, limit1, last1.heapInUse,
+					baseline2.rss, peak2.rss, last2.rss, limit2, last2.heapInUse,
+					strings.Join(trail, "\n"))
+			}
+			t.Logf("final: node1 rss=%.0f (baseline %.0f, peak %.0f, limit %.0f) node2 rss=%.0f (baseline %.0f, peak %.0f, limit %.0f) idle_release=%s elapsed=%s",
+				last1.rss, baseline1.rss, peak1.rss, limit1,
+				last2.rss, baseline2.rss, peak2.rss, limit2,
 				mfReleaseInterval, time.Since(burstEnd).Round(100*time.Millisecond))
 			return
 		}
@@ -133,11 +152,11 @@ func TestMemoryFootprint(t *testing.T) {
 			h.PrintLogs("node1")
 			h.PrintLogs("node2")
 			t.Fatalf("RSS did not return within %.0f%% of baseline after %s idle (idle_release=%s): "+
-				"node1 baseline=%.0f final=%.0f limit=%.0f heap=%.0f; "+
-				"node2 baseline=%.0f final=%.0f limit=%.0f heap=%.0f\ntrajectory:\n%s",
+				"node1 baseline=%.0f peak=%.0f final=%.0f limit=%.0f heap=%.0f; "+
+				"node2 baseline=%.0f peak=%.0f final=%.0f limit=%.0f heap=%.0f\ntrajectory:\n%s",
 				(mfRSSFactor-1)*100, mfPollTimeout, mfReleaseInterval,
-				baseline1.rss, last1.rss, limit1, last1.heapInUse,
-				baseline2.rss, last2.rss, limit2, last2.heapInUse,
+				baseline1.rss, peak1.rss, last1.rss, limit1, last1.heapInUse,
+				baseline2.rss, peak2.rss, last2.rss, limit2, last2.heapInUse,
 				strings.Join(trail, "\n"))
 		}
 		time.Sleep(250 * time.Millisecond)
@@ -185,41 +204,74 @@ func mfScrapeMetrics(t *testing.T, h *Harness, node string) mfMetrics {
 	}
 }
 
-func mfWaitIdleRelease(t *testing.T, h *Harness, peak1, peak2 mfMetrics, timeout time.Duration) (mfMetrics, mfMetrics) {
+func mfWaitIdleRelease(t *testing.T, h *Harness, peak1, peak2 mfMetrics, interval, timeout time.Duration) (mfMetrics, mfMetrics) {
 	t.Helper()
 
-	const mfReleaseFraction = 0.75
-	limit1 := peak1.rss * mfReleaseFraction
-	limit2 := peak2.rss * mfReleaseFraction
-	deadline := time.Now().Add(timeout)
+	// The daemon's idle-release ticker period is capped at one second, so wait a
+	// full ticker period past the configured interval before trusting RSS to be
+	// settled after the scheduled release.
+	const (
+		mfReleaseTickerMargin = time.Second
+		mfSettleFraction      = 0.01
+	)
+	minWait := interval + mfReleaseTickerMargin
+	start := time.Now()
+	deadline := start.Add(timeout)
+	prev1, prev2 := peak1, peak2
+	stable1, stable2 := 0, 0
+	got1, got2 := false, false
 	var (
 		baseline1 mfMetrics
 		baseline2 mfMetrics
-		got1      bool
-		got2      bool
+		last1     mfMetrics
+		last2     mfMetrics
 		trail     []string
 	)
-	for {
-		now1 := mfScrapeMetrics(t, h, "node1")
-		now2 := mfScrapeMetrics(t, h, "node2")
-		trail = append(trail, fmt.Sprintf("node1 rss=%.0f heap=%.0f; node2 rss=%.0f heap=%.0f",
-			now1.rss, now1.heapInUse, now2.rss, now2.heapInUse))
-		if !got1 && now1.rss <= limit1 {
-			baseline1 = now1
-			got1 = true
+	settled := func(prev, cur float64) bool {
+		diff := cur - prev
+		if diff < 0 {
+			diff = -diff
 		}
-		if !got2 && now2.rss <= limit2 {
-			baseline2 = now2
-			got2 = true
+		return diff <= prev*mfSettleFraction
+	}
+	for {
+		last1 = mfScrapeMetrics(t, h, "node1")
+		last2 = mfScrapeMetrics(t, h, "node2")
+		elapsed := time.Since(start)
+		trail = append(trail, fmt.Sprintf("t=%s node1 rss=%.0f heap=%.0f; node2 rss=%.0f heap=%.0f",
+			elapsed.Round(100*time.Millisecond),
+			last1.rss, last1.heapInUse, last2.rss, last2.heapInUse))
+		if elapsed >= minWait {
+			if settled(prev1.rss, last1.rss) {
+				stable1++
+			} else {
+				stable1 = 0
+			}
+			if settled(prev2.rss, last2.rss) {
+				stable2++
+			} else {
+				stable2 = 0
+			}
+			if !got1 && stable1 >= 2 {
+				baseline1 = last1
+				got1 = true
+			}
+			if !got2 && stable2 >= 2 {
+				baseline2 = last2
+				got2 = true
+			}
 		}
 		if got1 && got2 {
 			return baseline1, baseline2
 		}
+		prev1, prev2 = last1, last2
 		if time.Now().After(deadline) {
 			h.PrintLogs("node1")
 			h.PrintLogs("node2")
-			t.Fatalf("warm-up idle release did not reduce RSS within %s (peaks node1=%.0f node2=%.0f, drop limits %.0f/%.0f)\ntrajectory:\n%s",
-				timeout, peak1.rss, peak2.rss, limit1, limit2, strings.Join(trail, "\n"))
+			t.Fatalf("warm-up RSS did not settle after idle wait %s (idle_release=%s + ticker margin %s; peaks node1=%.0f node2=%.0f; last node1 rss=%.0f heap=%.0f node2 rss=%.0f heap=%.0f)\ntrajectory:\n%s",
+				elapsed.Round(100*time.Millisecond), interval, mfReleaseTickerMargin,
+				peak1.rss, peak2.rss, last1.rss, last1.heapInUse, last2.rss, last2.heapInUse,
+				strings.Join(trail, "\n"))
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
