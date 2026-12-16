@@ -247,7 +247,7 @@ func HandleSeqnoRequest(s *state.RouterState, r Router, fromNeigh state.NodeId, 
 						if n == nil || n.BestEndpoint() == nil {
 							return false
 						}
-						if src.Prefix == route.Prefix && neigh != fromNeigh && route.Metric != state.INF && checkFeasibility(s, route.PubRoute) {
+						if route.Source == src && neigh != fromNeigh && route.Metric != state.INF && checkFeasibility(s, route.PubRoute) {
 							nh = &neigh
 							return true // found a feasible route
 						}
@@ -261,7 +261,7 @@ func HandleSeqnoRequest(s *state.RouterState, r Router, fromNeigh state.NodeId, 
 						if n == nil || n.BestEndpoint() == nil {
 							return false
 						}
-						if src.Prefix == route.Prefix && neigh != fromNeigh && route.Metric != state.INF {
+						if route.Source == src && neigh != fromNeigh && route.Metric != state.INF {
 							nh = &neigh
 							return true // found a route
 						}
