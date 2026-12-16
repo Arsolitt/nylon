@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/encodeous/nylon/polyamide/conn"
@@ -57,6 +58,7 @@ type NylonEndpoint struct {
 	WgEndpoint    conn.Endpoint
 	Address       string
 	LocalPort     uint16 // own listen port this link sends from; 0 is the primary port
+	owner         atomic.Pointer[Neighbour]
 }
 
 func (ep *NylonEndpoint) AsNylonEndpoint() *NylonEndpoint {
@@ -83,17 +85,104 @@ func (ep *NylonEndpoint) GetWgEndpoint(device *device.Device, resolver *Endpoint
 	return ep.WgEndpoint, nil
 }
 
+func (n *Neighbour) InvalidateEndpointCache() {
+	if n == nil {
+		return
+	}
+	n.cacheEpoch.Add(1)
+}
+
+func (n *Neighbour) epsShape() (int, *NylonEndpoint, *NylonEndpoint) {
+	length := len(n.Eps)
+	if length == 0 {
+		return 0, nil, nil
+	}
+	return length, n.Eps[0].AsNylonEndpoint(), n.Eps[length-1].AsNylonEndpoint()
+}
+
+func (n *Neighbour) shapeMatchesLocked() bool {
+	length, first, last := n.epsShape()
+	return length == n.cacheShapeLen && first == n.cacheShapeFirst && last == n.cacheShapeLast
+}
+
+func (n *Neighbour) clearEndpointCacheLocked() {
+	n.cacheValid = false
+	n.cacheBest = nil
+	n.cacheShapeLen = 0
+	n.cacheShapeFirst = nil
+	n.cacheShapeLast = nil
+}
+
+func (u *NylonEndpoint) invalidateOwnerCache() {
+	if n := u.owner.Load(); n != nil {
+		n.InvalidateEndpointCache()
+	}
+}
+
 func (n *Neighbour) BestEndpoint() Endpoint {
+	if n == nil {
+		return nil
+	}
+
+	n.cacheMu.Lock()
+	defer n.cacheMu.Unlock()
+
+	epoch := n.cacheEpoch.Load()
+	if n.cacheValid && n.cacheEpochSnap == epoch && n.shapeMatchesLocked() {
+		if n.cacheBest == nil {
+			if n.cacheEpoch.Load() == epoch {
+				return nil
+			}
+		} else if n.cacheBest.owner.Load() == n && n.cacheBest.IsActive() && n.cacheEpoch.Load() == epoch {
+			return n.cacheBest
+		}
+	}
+
+	startEpoch := n.cacheEpoch.Load()
+	shapeLen, shapeFirst, shapeLast := n.epsShape()
+	cacheable := true
 	var best Endpoint
+	var bestNep *NylonEndpoint
+	var bestMetric uint32
 
 	for _, link := range n.Eps {
+		nep := link.AsNylonEndpoint()
+		if nep != nil {
+			if nep.owner.Load() == nil {
+				nep.owner.CompareAndSwap(nil, n)
+			}
+			if nep.owner.Load() != n {
+				cacheable = false
+			}
+		} else {
+			cacheable = false
+		}
 		if !link.IsActive() {
 			continue
 		}
-		if best == nil || link.Metric() < best.Metric() {
+		metric := link.Metric()
+		if best == nil || metric < bestMetric {
 			best = link
+			bestNep = nep
+			bestMetric = metric
 		}
 	}
+
+	endLen, endFirst, endLast := n.epsShape()
+	if !cacheable {
+		n.clearEndpointCacheLocked()
+		return best
+	}
+	if n.cacheEpoch.Load() != startEpoch || endLen != shapeLen || endFirst != shapeFirst || endLast != shapeLast {
+		n.clearEndpointCacheLocked()
+		return best
+	}
+	n.cacheValid = true
+	n.cacheEpochSnap = startEpoch
+	n.cacheBest = bestNep
+	n.cacheShapeLen = shapeLen
+	n.cacheShapeFirst = shapeFirst
+	n.cacheShapeLast = shapeLast
 	return best
 }
 
@@ -138,6 +227,7 @@ func (u *NylonEndpoint) Renew() {
 	}
 	u.lastHeardBack = time.Now()
 	u.clearQuarantineUnlocked()
+	u.invalidateOwnerCache()
 }
 
 // clearQuarantineUnlocked drops the quarantine backoff bookkeeping.
@@ -162,6 +252,7 @@ func (u *NylonEndpoint) UnquarantineIfMoved(ap netip.AddrPort) bool {
 	}
 	u.clearQuarantineUnlocked()
 	u.lastHeardBack = time.Time{}
+	u.invalidateOwnerCache()
 	return true
 }
 
@@ -196,6 +287,7 @@ func (u *NylonEndpoint) RecordProbe(success bool) {
 		u.probeLoss = u.lossAlpha + (1-u.lossAlpha)*u.probeLoss
 		u.probeTimeouts++
 	}
+	u.invalidateOwnerCache()
 }
 
 func (u *NylonEndpoint) IsAlive() bool {
@@ -279,6 +371,7 @@ func (u *NylonEndpoint) UpdatePing(ping time.Duration) {
 		u.history = u.history[1:]
 	}
 	u.dirty = true
+	u.invalidateOwnerCache()
 }
 
 func (u *NylonEndpoint) Metric() uint32 {

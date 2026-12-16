@@ -74,6 +74,7 @@ func (p *LinkPlanner) QuarantineSilent(neigh *Neighbour, t *RouterTunables, now 
 			nep.quarantinedAt = now
 			nep.nextRetry = now.Add(p.gap(t, 0))
 			nep.retries = 0
+			nep.invalidateOwnerCache()
 			changed = true
 		}
 		nep.Unlock()

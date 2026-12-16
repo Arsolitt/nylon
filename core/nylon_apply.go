@@ -188,5 +188,6 @@ func reconcileConfiguredEndpoints(neigh *state.Neighbour, desired []string, port
 		}
 	}
 	neigh.Eps = eps
+	neigh.InvalidateEndpointCache()
 	return nil
 }

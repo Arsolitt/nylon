@@ -397,19 +397,32 @@ func HandleNeighbourUpdate(s *state.RouterState, r Router, neighId state.NodeId,
 	}
 }
 
-// neighLinkCost returns the cost of the link to neigh: the best endpoint's
-// metric plus the loop-prevention hop cost, or state.INF when the neighbour
-// has no active endpoint or a stale WireGuard handshake (own prefixes and
-// transit both die at the keypair wall).
-func neighLinkCost(s *state.RouterState, neigh *state.Neighbour) uint32 {
-	if neigh.HsStale {
-		return state.INF
+// neighLinkInfo holds the per-neighbour link state computed once at the
+// start of a route computation: endpoint presence and metric, link cost
+// (including the hop cost and handshake-stale demotion), and connectivity as
+// counted by the retraction-hold check.
+type neighLinkInfo struct {
+	neigh      *state.Neighbour
+	hasBest    bool
+	bestMetric uint32
+	linkCost   uint32
+	connected  bool
+}
+
+func precomputeNeighLink(neigh *state.Neighbour, hopCost uint32) neighLinkInfo {
+	info := neighLinkInfo{neigh: neigh, linkCost: state.INF}
+	if neigh == nil {
+		return info
 	}
-	bestEp := neigh.BestEndpoint()
-	if bestEp == nil {
-		return state.INF
+	if best := neigh.BestEndpoint(); best != nil {
+		info.hasBest = true
+		info.bestMetric = best.Metric()
+		info.connected = info.bestMetric != state.INF
 	}
-	return AddMetric(bestEp.Metric(), s.HopCost)
+	if !neigh.HsStale && info.hasBest {
+		info.linkCost = AddMetric(info.bestMetric, hopCost)
+	}
+	return info
 }
 
 // routeSwitchHeld reports whether the committed route for prefix must be kept
@@ -424,12 +437,14 @@ func routeSwitchHeld(s *state.RouterState, prefix netip.Prefix, cur state.SelRou
 	return ok && now.Sub(since) < s.RouteSwitchHold
 }
 
-func isHeldRoute(s *state.RouterState, route state.SelRoute, connectedNeighs int) bool {
+func isHeldRouteWithInfo(s *state.RouterState, route state.SelRoute, info *neighLinkInfo, connectedNeighs int) bool {
 	if route.Nh == s.Id {
 		return false // we do not hold routes to ourselves
 	}
-	neigh := s.GetNeighbour(route.Nh)
-	hasLink := neigh != nil && neigh.BestEndpoint() != nil
+	return isHeldRouteAfterLinkCheck(route, info != nil && info.hasBest, connectedNeighs)
+}
+
+func isHeldRouteAfterLinkCheck(route state.SelRoute, hasLink bool, connectedNeighs int) bool {
 	return (route.Metric == state.INF || !hasLink) &&
 		len(route.RetractedBy) < connectedNeighs &&
 		route.ExpireAt.After(time.Now())
@@ -449,6 +464,20 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 	}
 	if s.RouteSwitchStats == nil {
 		s.RouteSwitchStats = make(map[netip.Prefix]state.RouteSwitchStats)
+	}
+
+	neighInfos := make([]neighLinkInfo, len(s.Neighbours))
+	neighById := make(map[state.NodeId]*neighLinkInfo, len(s.Neighbours))
+	connectedNeighs := 0
+	for i, neigh := range s.Neighbours {
+		info := precomputeNeighLink(neigh, s.HopCost)
+		neighInfos[i] = info
+		if _, exists := neighById[neigh.Id]; !exists {
+			neighById[neigh.Id] = &neighInfos[i]
+		}
+		if info.connected {
+			connectedNeighs++
+		}
 	}
 
 	// 3.5.4.  Hold Time
@@ -487,15 +516,8 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 
 	// In order to avoid routing loops, we pick the second option. Here, we will re-introduce held routes
 
-	connectedNeighs := 0
-	for _, neigh := range s.Neighbours {
-		if ep := neigh.BestEndpoint(); ep != nil && ep.Metric() != state.INF {
-			connectedNeighs++
-		}
-	}
-
 	for prefix, route := range s.Routes {
-		if isHeldRoute(s, route, connectedNeighs) {
+		if isHeldRouteWithInfo(s, route, neighById[route.Nh], connectedNeighs) {
 			route.Metric = state.INF
 			newTable[prefix] = route
 		}
@@ -519,12 +541,12 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 		if route.Metric == state.INF || route.Nh == s.Id {
 			continue
 		}
-		neigh := s.GetNeighbour(route.Nh)
-		if neigh == nil {
+		info := neighById[route.Nh]
+		if info == nil {
 			continue
 		}
-		cost := neighLinkCost(s, neigh)
-		adv, ok := neigh.Routes[prefix]
+		cost := info.linkCost
+		adv, ok := info.neigh.Routes[prefix]
 		if ok && adv.Metric != state.INF {
 			total := AddMetric(cost, adv.Metric)
 			if total == state.INF || !checkFeasibility(s, adv.PubRoute) {
@@ -612,15 +634,17 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 	challengers := make(map[netip.Prefix]state.SelRoute)
 
 	// enumerate through neighbours
-	for _, neigh := range s.Neighbours {
-		if neigh.BestEndpoint() == nil && s.WarnNoEndpoint(neigh.Id) {
+	for i := range s.Neighbours {
+		info := &neighInfos[i]
+		neigh := info.neigh
+		if !info.hasBest && s.WarnNoEndpoint(neigh.Id) {
 			r.RouterEvent(log.EventNoEndpointToNeigh, "no endpoint to neighbour", "neigh", neigh.Id)
 		}
 
 		// We refer to our current node as A, our neighbour as B, and S as our source.
 
 		// Cost(A, B)
-		CAB := neighLinkCost(s, neigh)
+		CAB := info.linkCost
 
 		// enumerate through neighbour advertisements
 		for prefix, adv := range neigh.Routes {
@@ -697,7 +721,7 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 		cur, ok := newTable[prefix]
 		prevRoute, hadPrev := s.Routes[prefix]
 		committed := hadPrev && sameRoute(cur, prevRoute) && prevRoute.Metric != state.INF
-		if !ok || cur.Metric == state.INF || s.GetNeighbour(cur.Nh) == nil || !committed {
+		if !ok || cur.Metric == state.INF || neighById[cur.Nh] == nil || !committed {
 			newTable[prefix] = best
 			delete(s.RouteChallenger, prefix)
 			continue
@@ -789,7 +813,7 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 		s.RouteSelectedAt = make(map[netip.Prefix]time.Time)
 	}
 	for prefix, route := range newTable {
-		if s.GetNeighbour(route.Nh) == nil {
+		if neighById[route.Nh] == nil {
 			delete(s.RouteSelectedAt, prefix)
 			delete(s.RouteLostAt, prefix)
 			continue
@@ -807,7 +831,7 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 			reportRouteSwitch(r, s, prefix, nil, route, false, state.SwitchReasonFirstRoute)
 		case prev.Nh != route.Nh:
 			s.RouteSwitchCounts[prefix]++
-			reason, held := classifyRouteSwitch(s, prev, graceExpired[prefix] || gatePassed[prefix])
+			reason, held := classifyRouteSwitchWithInfo(prev, neighById[prev.Nh], graceExpired[prefix] || gatePassed[prefix])
 			reportRouteSwitch(r, s, prefix, &prev, route, held, reason)
 		}
 	}
@@ -850,7 +874,8 @@ func SolveStarvation(router *state.RouterState, r Router) {
 	for _, neigh := range router.Neighbours {
 		// A neighbour with no endpoint, a stale handshake, or an infinite
 		// endpoint metric cannot carry a feasible route or a seqno request.
-		if neigh.BestEndpoint() == nil || neighLinkCost(router, neigh) == state.INF {
+		info := precomputeNeighLink(neigh, router.HopCost)
+		if info.linkCost == state.INF {
 			continue
 		}
 		for _, route := range neigh.Routes {
@@ -921,34 +946,29 @@ func sameRoute(a state.SelRoute, b state.SelRoute) bool {
 	return a.Nh == b.Nh && a.Source == b.Source
 }
 
-// routeIncumbentLost reports whether the route committed for prev can no
-// longer be used: it was retracted to an infinite metric, its next hop is
-// gone or has no usable link, or it no longer advertises a finite metric for
-// the prefix.
-func routeIncumbentLost(s *state.RouterState, prev state.SelRoute) bool {
+func routeIncumbentLostWithInfo(prev state.SelRoute, info *neighLinkInfo) bool {
 	if prev.Metric == state.INF {
 		return true
 	}
-	neigh := s.GetNeighbour(prev.Nh)
-	if neigh == nil || neighLinkCost(s, neigh) == state.INF {
+	if info == nil || info.linkCost == state.INF {
 		return true
 	}
-	adv, ok := neigh.Routes[prev.Prefix]
+	adv, ok := info.neigh.Routes[prev.Prefix]
 	return !ok || adv.Metric == state.INF
 }
 
-// classifyRouteSwitch names why the committed next hop of prev's prefix
-// changed to another neighbour, and whether a stickiness gate admitted the
-// change. gated marks a prefix whose loss grace elapsed or whose challenger
-// cleared the sustained-gain and commit-age gate in this recompute. A lost
-// incumbent explains the change on its own, so it is checked first; the
-// grace only elapses for a lost incumbent, so a gated change that is not a
-// loss went through the gate. What remains is a finite incumbent displaced
-// without meeting the deadband: its route identity changed and it lost the
-// route through the immediate switch in ComputeRoutes.
-func classifyRouteSwitch(s *state.RouterState, prev state.SelRoute, gated bool) (state.SwitchReason, bool) {
+// classifyRouteSwitchWithInfo names why the committed next hop of prev's
+// prefix changed to another neighbour, and whether a stickiness gate admitted
+// the change. gated marks a prefix whose loss grace elapsed or whose
+// challenger cleared the sustained-gain and commit-age gate in this
+// recompute. A lost incumbent explains the change on its own, so it is
+// checked first; the grace only elapses for a lost incumbent, so a gated
+// change that is not a loss went through the gate. What remains is a finite
+// incumbent displaced without meeting the deadband: its route identity
+// changed and it lost the route through the immediate switch in ComputeRoutes.
+func classifyRouteSwitchWithInfo(prev state.SelRoute, info *neighLinkInfo, gated bool) (state.SwitchReason, bool) {
 	switch {
-	case routeIncumbentLost(s, prev):
+	case routeIncumbentLostWithInfo(prev, info):
 		return state.SwitchReasonReinsertAfterLoss, gated
 	case gated:
 		return state.SwitchReasonBetterMetric, true

@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -211,6 +213,15 @@ type Neighbour struct {
 	// handshake is stale; HsStaleSince is the zero time while not stale.
 	HsStale      bool
 	HsStaleSince time.Time
+
+	cacheMu         sync.Mutex
+	cacheEpoch      atomic.Uint64
+	cacheValid      bool
+	cacheEpochSnap  uint64
+	cacheBest       *NylonEndpoint
+	cacheShapeLen   int
+	cacheShapeFirst *NylonEndpoint
+	cacheShapeLast  *NylonEndpoint
 }
 
 type FD struct {

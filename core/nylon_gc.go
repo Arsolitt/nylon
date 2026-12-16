@@ -37,7 +37,10 @@ func nylonGc(n *Nylon) error {
 				n.Log.Debug("removed dead endpoint", "ep", x.Address, "to", neigh.Id)
 			}
 		}
-		neigh.Eps = neigh.Eps[:count]
+		if count != len(neigh.Eps) {
+			neigh.Eps = neigh.Eps[:count]
+			neigh.InvalidateEndpointCache()
+		}
 	}
 
 	n.checkHandshakeStaleness(time.Now())
