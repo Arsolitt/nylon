@@ -255,23 +255,43 @@ func (n *Nylon) handleNylonPacket(packet []byte, endpoint conn.Endpoint, peer *d
 		return
 	}
 
+	var routeBatch []*protocol.Ny_Update
+	flushRoutes := func() {
+		if len(routeBatch) == 0 {
+			return
+		}
+		updates := routeBatch
+		routeBatch = nil
+		if len(updates) == 1 {
+			update := updates[0]
+			n.Dispatch(func() error {
+				return n.routerHandleRouteUpdate(neigh, update)
+			})
+			return
+		}
+		n.Dispatch(func() error {
+			return n.routerHandleRouteUpdates(neigh, updates)
+		})
+	}
 	for _, pkt := range bundle.Packets {
 		switch pkt.Type.(type) {
 		case *protocol.Ny_SeqnoRequestOp:
+			flushRoutes()
 			n.Dispatch(func() error {
 				return n.routerHandleSeqnoRequest(neigh, pkt.GetSeqnoRequestOp())
 			})
 		case *protocol.Ny_RouteOp:
-			n.Dispatch(func() error {
-				return n.routerHandleRouteUpdate(neigh, pkt.GetRouteOp())
-			})
+			routeBatch = append(routeBatch, pkt.GetRouteOp())
 		case *protocol.Ny_AckRetractOp:
+			flushRoutes()
 			n.Dispatch(func() error {
 				return n.routerHandleAckRetract(neigh, pkt.GetAckRetractOp())
 			})
 		case *protocol.Ny_ProbeOp:
+			flushRoutes()
 			// we don't want to wait for dispatch before responding to this packet
 			handleProbe(n, pkt.GetProbeOp(), endpoint, peer, neigh)
 		}
 	}
+	flushRoutes()
 }

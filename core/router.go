@@ -397,28 +397,53 @@ func (n *Nylon) checkNode(id state.NodeId) bool {
 
 // packet handlers
 func (n *Nylon) routerHandleRouteUpdate(node state.NodeId, update *protocol.Ny_Update) error {
-	prefix := netip.Prefix{}
-	err := prefix.UnmarshalBinary(update.Prefix)
-	if err != nil {
-		n.router.log.Warn("received update with invalid prefix", "prefix", update.Prefix, "err", err)
-		return nil
+	return n.routerHandleRouteUpdates(node, []*protocol.Ny_Update{update})
+}
+
+// routerHandleRouteUpdates applies a contiguous burst of route updates from one
+// neighbour in order. ComputeRoutes runs once at the end of the burst unless a
+// prefix repeats: a repeat flushes first so the intermediate recomputation still
+// sees the first update, matching per-update handling.
+func (n *Nylon) routerHandleRouteUpdates(node state.NodeId, updates []*protocol.Ny_Update) error {
+	var applied map[netip.Prefix]struct{}
+	flush := func() {
+		if len(applied) == 0 {
+			return
+		}
+		ComputeRoutes(n.RouterState, n)
+		applied = nil
 	}
-	if !n.checkNeigh(node) ||
-		!n.checkPrefix(prefix) ||
-		!n.checkNode(state.NodeId(update.RouterId)) {
-		return nil
+	for _, update := range updates {
+		prefix := netip.Prefix{}
+		err := prefix.UnmarshalBinary(update.Prefix)
+		if err != nil {
+			n.router.log.Warn("received update with invalid prefix", "prefix", update.Prefix, "err", err)
+			continue
+		}
+		if !n.checkNeigh(node) ||
+			!n.checkPrefix(prefix) ||
+			!n.checkNode(state.NodeId(update.RouterId)) {
+			continue
+		}
+		if _, ok := applied[prefix]; ok {
+			flush()
+		}
+		if applied == nil {
+			applied = make(map[netip.Prefix]struct{})
+		}
+		HandleNeighbourUpdate(n.RouterState, n, node, state.PubRoute{
+			Source: state.Source{
+				NodeId: state.NodeId(update.RouterId),
+				Prefix: prefix,
+			},
+			FD: state.FD{
+				Seqno:  uint16(update.Seqno),
+				Metric: update.Metric,
+			},
+		})
+		applied[prefix] = struct{}{}
 	}
-	HandleNeighbourUpdate(n.RouterState, n, node, state.PubRoute{
-		Source: state.Source{
-			NodeId: state.NodeId(update.RouterId),
-			Prefix: prefix,
-		},
-		FD: state.FD{
-			Seqno:  uint16(update.Seqno),
-			Metric: update.Metric,
-		},
-	})
-	ComputeRoutes(n.RouterState, n)
+	flush()
 	return nil
 }
 
