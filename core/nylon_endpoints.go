@@ -182,8 +182,11 @@ func handleProbePing(n *Nylon, node state.NodeId, wgEndpoint conn.Endpoint) {
 		}
 		for _, dep := range neigh.Eps {
 			dep := dep.AsNylonEndpoint()
+			if dep.LocalPort != wgEndpoint.LocalPort() {
+				continue
+			}
 			ap, err := n.EndpointResolver.Get(dep.Address)
-			if err == nil && ap == wgEndpoint.DstIPPort() && dep.LocalPort == wgEndpoint.LocalPort() {
+			if err == nil && ap == wgEndpoint.DstIPPort() {
 				// we have a link
 
 				// refresh wireguard ep
@@ -278,27 +281,47 @@ func handleProbePong(n *Nylon, node state.NodeId, token uint64, ep conn.Endpoint
 
 	// check if link exists
 	for _, neigh := range n.RouterState.Neighbours {
+		if neigh.Id != node {
+			continue
+		}
 		for _, dep := range neigh.Eps {
 			dpLink := dep.AsNylonEndpoint()
+			if dpLink.LocalPort != ep.LocalPort() {
+				continue
+			}
 			ap, err := n.EndpointResolver.Get(dpLink.Address)
-			if err == nil && ap == ep.DstIPPort() && dpLink.LocalPort == ep.LocalPort() && neigh.Id == node {
+			if err == nil && ap == ep.DstIPPort() {
 				// we have a link
 				if n.DBG_log_probe {
 					n.Log.Debug("probe back", "peer", node, "ping", latency)
 				}
 				wasInactive := !dpLink.IsActive()
-				dpLink.Renew()
-				dpLink.UpdatePing(latency)
-				if nep := dpLink.AsNylonEndpoint(); nep != nil {
-					nep.RecordProbe(true)
+				oldBest := neigh.BestEndpoint()
+				wasBest := oldBest != nil && oldBest.AsNylonEndpoint() == dpLink
+				var oldBestMetric uint32
+				if oldBest != nil {
+					oldBestMetric = oldBest.Metric()
 				}
 
-				// update wireguard endpoint
+				dpLink.Renew()
+				dpLink.UpdatePing(latency)
+				dpLink.RecordProbe(true)
 				dpLink.WgEndpoint = ep
 
-				ComputeRoutes(n.RouterState, n)
-				if wasInactive {
-					n.syncEndpointsAfterRecovery()
+				newMetric := dpLink.Metric()
+				recompute := wasInactive
+				if !recompute {
+					if wasBest {
+						recompute = newMetric != oldBestMetric
+					} else if oldBest != nil {
+						recompute = newMetric < oldBestMetric
+					}
+				}
+				if recompute {
+					ComputeRoutes(n.RouterState, n)
+					if wasInactive {
+						n.syncEndpointsAfterRecovery()
+					}
 				}
 				return
 			}
