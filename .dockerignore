@@ -39,5 +39,7 @@ vendor
 
 workdir
 bin
+e2e/runs/
+.git/
 /dist/
 Dockerfile

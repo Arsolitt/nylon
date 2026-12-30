@@ -60,10 +60,35 @@ func escapeHelp(s string) string {
 
 // Metric writes one sample; HELP/TYPE lines are emitted once per name.
 func (m *Writer) Metric(name, help, metricType string, labels map[string]string, value float64) {
+	m.header(name, help, metricType)
+	m.sample(name, labels, value)
+}
+
+// Histogram writes cumulative finite buckets plus the implicit +Inf bucket.
+func (m *Writer) Histogram(name, help string, labels map[string]string, edges []float64, buckets []uint64, count uint64, sum float64) {
+	m.header(name, help, "histogram")
+	bucketLabels := make(map[string]string, len(labels)+1)
+	for k, v := range labels {
+		bucketLabels[k] = v
+	}
+	for i, edge := range edges {
+		bucketLabels["le"] = strconv.FormatFloat(edge, 'g', -1, 64)
+		m.sample(name+"_bucket", bucketLabels, float64(buckets[i]))
+	}
+	bucketLabels["le"] = "+Inf"
+	m.sample(name+"_bucket", bucketLabels, float64(count))
+	m.sample(name+"_sum", labels, sum)
+	m.sample(name+"_count", labels, float64(count))
+}
+
+func (m *Writer) header(name, help, metricType string) {
 	if _, ok := m.seen[name]; !ok {
 		_, _ = fmt.Fprintf(m.w, "# HELP %s %s\n# TYPE %s %s\n", name, escapeHelp(help), name, metricType)
 		m.seen[name] = struct{}{}
 	}
+}
+
+func (m *Writer) sample(name string, labels map[string]string, value float64) {
 	_, _ = io.WriteString(m.w, name)
 	if len(labels) != 0 {
 		keys := make([]string, 0, len(labels))

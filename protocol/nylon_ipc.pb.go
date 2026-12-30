@@ -128,6 +128,55 @@ func (EndpointProbeStatus) EnumDescriptor() ([]byte, []int) {
 	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{1}
 }
 
+type PrefixMaintenanceRequest_Action int32
+
+const (
+	PrefixMaintenanceRequest_UNSPECIFIED PrefixMaintenanceRequest_Action = 0
+	PrefixMaintenanceRequest_WITHDRAW    PrefixMaintenanceRequest_Action = 1
+	PrefixMaintenanceRequest_RESUME      PrefixMaintenanceRequest_Action = 2
+)
+
+// Enum value maps for PrefixMaintenanceRequest_Action.
+var (
+	PrefixMaintenanceRequest_Action_name = map[int32]string{
+		0: "UNSPECIFIED",
+		1: "WITHDRAW",
+		2: "RESUME",
+	}
+	PrefixMaintenanceRequest_Action_value = map[string]int32{
+		"UNSPECIFIED": 0,
+		"WITHDRAW":    1,
+		"RESUME":      2,
+	}
+)
+
+func (x PrefixMaintenanceRequest_Action) Enum() *PrefixMaintenanceRequest_Action {
+	p := new(PrefixMaintenanceRequest_Action)
+	*p = x
+	return p
+}
+
+func (x PrefixMaintenanceRequest_Action) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PrefixMaintenanceRequest_Action) Descriptor() protoreflect.EnumDescriptor {
+	return file_protocol_nylon_ipc_proto_enumTypes[2].Descriptor()
+}
+
+func (PrefixMaintenanceRequest_Action) Type() protoreflect.EnumType {
+	return &file_protocol_nylon_ipc_proto_enumTypes[2]
+}
+
+func (x PrefixMaintenanceRequest_Action) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PrefixMaintenanceRequest_Action.Descriptor instead.
+func (PrefixMaintenanceRequest_Action) EnumDescriptor() ([]byte, []int) {
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{2, 0}
+}
+
 type StatusRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -164,6 +213,354 @@ func (*StatusRequest) Descriptor() ([]byte, []int) {
 	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{0}
 }
 
+type PrefixStatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrefixStatusRequest) Reset() {
+	*x = PrefixStatusRequest{}
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrefixStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrefixStatusRequest) ProtoMessage() {}
+
+func (x *PrefixStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrefixStatusRequest.ProtoReflect.Descriptor instead.
+func (*PrefixStatusRequest) Descriptor() ([]byte, []int) {
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{1}
+}
+
+type PrefixMaintenanceRequest struct {
+	state         protoimpl.MessageState          `protogen:"open.v1"`
+	Prefix        string                          `protobuf:"bytes,1,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	Action        PrefixMaintenanceRequest_Action `protobuf:"varint,2,opt,name=action,proto3,enum=proto.PrefixMaintenanceRequest_Action" json:"action,omitempty"`
+	WaitNs        int64                           `protobuf:"varint,3,opt,name=wait_ns,json=waitNs,proto3" json:"wait_ns,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrefixMaintenanceRequest) Reset() {
+	*x = PrefixMaintenanceRequest{}
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrefixMaintenanceRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrefixMaintenanceRequest) ProtoMessage() {}
+
+func (x *PrefixMaintenanceRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrefixMaintenanceRequest.ProtoReflect.Descriptor instead.
+func (*PrefixMaintenanceRequest) Descriptor() ([]byte, []int) {
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *PrefixMaintenanceRequest) GetPrefix() string {
+	if x != nil {
+		return x.Prefix
+	}
+	return ""
+}
+
+func (x *PrefixMaintenanceRequest) GetAction() PrefixMaintenanceRequest_Action {
+	if x != nil {
+		return x.Action
+	}
+	return PrefixMaintenanceRequest_UNSPECIFIED
+}
+
+func (x *PrefixMaintenanceRequest) GetWaitNs() int64 {
+	if x != nil {
+		return x.WaitNs
+	}
+	return 0
+}
+
+type PrefixMaintenanceResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrefixMaintenanceResponse) Reset() {
+	*x = PrefixMaintenanceResponse{}
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrefixMaintenanceResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrefixMaintenanceResponse) ProtoMessage() {}
+
+func (x *PrefixMaintenanceResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrefixMaintenanceResponse.ProtoReflect.Descriptor instead.
+func (*PrefixMaintenanceResponse) Descriptor() ([]byte, []int) {
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{3}
+}
+
+type PrefixHealth struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	Prefix               string                 `protobuf:"bytes,1,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	Type                 string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
+	Profile              string                 `protobuf:"bytes,3,opt,name=profile,proto3" json:"profile,omitempty"`
+	Status               string                 `protobuf:"bytes,4,opt,name=status,proto3" json:"status,omitempty"`
+	Reason               string                 `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
+	Metric               uint32                 `protobuf:"varint,6,opt,name=metric,proto3" json:"metric,omitempty"`
+	AdminWithdrawn       bool                   `protobuf:"varint,7,opt,name=admin_withdrawn,json=adminWithdrawn,proto3" json:"admin_withdrawn,omitempty"`
+	Advertised           bool                   `protobuf:"varint,8,opt,name=advertised,proto3" json:"advertised,omitempty"`
+	AddressReason        string                 `protobuf:"bytes,9,opt,name=address_reason,json=addressReason,proto3" json:"address_reason,omitempty"`
+	ConsecutiveFailures  uint64                 `protobuf:"varint,10,opt,name=consecutive_failures,json=consecutiveFailures,proto3" json:"consecutive_failures,omitempty"`
+	ConsecutiveSuccesses uint64                 `protobuf:"varint,11,opt,name=consecutive_successes,json=consecutiveSuccesses,proto3" json:"consecutive_successes,omitempty"`
+	Checks               uint64                 `protobuf:"varint,12,opt,name=checks,proto3" json:"checks,omitempty"`
+	FailedChecks         uint64                 `protobuf:"varint,13,opt,name=failed_checks,json=failedChecks,proto3" json:"failed_checks,omitempty"`
+	Transitions          uint64                 `protobuf:"varint,14,opt,name=transitions,proto3" json:"transitions,omitempty"`
+	Withdrawals          uint64                 `protobuf:"varint,15,opt,name=withdrawals,proto3" json:"withdrawals,omitempty"`
+	LastSuccessUnix      int64                  `protobuf:"varint,16,opt,name=last_success_unix,json=lastSuccessUnix,proto3" json:"last_success_unix,omitempty"`
+	DurationNs           int64                  `protobuf:"varint,17,opt,name=duration_ns,json=durationNs,proto3" json:"duration_ns,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *PrefixHealth) Reset() {
+	*x = PrefixHealth{}
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrefixHealth) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrefixHealth) ProtoMessage() {}
+
+func (x *PrefixHealth) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrefixHealth.ProtoReflect.Descriptor instead.
+func (*PrefixHealth) Descriptor() ([]byte, []int) {
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *PrefixHealth) GetPrefix() string {
+	if x != nil {
+		return x.Prefix
+	}
+	return ""
+}
+
+func (x *PrefixHealth) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *PrefixHealth) GetProfile() string {
+	if x != nil {
+		return x.Profile
+	}
+	return ""
+}
+
+func (x *PrefixHealth) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *PrefixHealth) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *PrefixHealth) GetMetric() uint32 {
+	if x != nil {
+		return x.Metric
+	}
+	return 0
+}
+
+func (x *PrefixHealth) GetAdminWithdrawn() bool {
+	if x != nil {
+		return x.AdminWithdrawn
+	}
+	return false
+}
+
+func (x *PrefixHealth) GetAdvertised() bool {
+	if x != nil {
+		return x.Advertised
+	}
+	return false
+}
+
+func (x *PrefixHealth) GetAddressReason() string {
+	if x != nil {
+		return x.AddressReason
+	}
+	return ""
+}
+
+func (x *PrefixHealth) GetConsecutiveFailures() uint64 {
+	if x != nil {
+		return x.ConsecutiveFailures
+	}
+	return 0
+}
+
+func (x *PrefixHealth) GetConsecutiveSuccesses() uint64 {
+	if x != nil {
+		return x.ConsecutiveSuccesses
+	}
+	return 0
+}
+
+func (x *PrefixHealth) GetChecks() uint64 {
+	if x != nil {
+		return x.Checks
+	}
+	return 0
+}
+
+func (x *PrefixHealth) GetFailedChecks() uint64 {
+	if x != nil {
+		return x.FailedChecks
+	}
+	return 0
+}
+
+func (x *PrefixHealth) GetTransitions() uint64 {
+	if x != nil {
+		return x.Transitions
+	}
+	return 0
+}
+
+func (x *PrefixHealth) GetWithdrawals() uint64 {
+	if x != nil {
+		return x.Withdrawals
+	}
+	return 0
+}
+
+func (x *PrefixHealth) GetLastSuccessUnix() int64 {
+	if x != nil {
+		return x.LastSuccessUnix
+	}
+	return 0
+}
+
+func (x *PrefixHealth) GetDurationNs() int64 {
+	if x != nil {
+		return x.DurationNs
+	}
+	return 0
+}
+
+type PrefixStatusResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PrefixHealth  []*PrefixHealth        `protobuf:"bytes,1,rep,name=prefix_health,json=prefixHealth,proto3" json:"prefix_health,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrefixStatusResponse) Reset() {
+	*x = PrefixStatusResponse{}
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrefixStatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrefixStatusResponse) ProtoMessage() {}
+
+func (x *PrefixStatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrefixStatusResponse.ProtoReflect.Descriptor instead.
+func (*PrefixStatusResponse) Descriptor() ([]byte, []int) {
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *PrefixStatusResponse) GetPrefixHealth() []*PrefixHealth {
+	if x != nil {
+		return x.PrefixHealth
+	}
+	return nil
+}
+
 type ProbeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	PeerId        string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
@@ -174,7 +571,7 @@ type ProbeRequest struct {
 
 func (x *ProbeRequest) Reset() {
 	*x = ProbeRequest{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[1]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -186,7 +583,7 @@ func (x *ProbeRequest) String() string {
 func (*ProbeRequest) ProtoMessage() {}
 
 func (x *ProbeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[1]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -199,7 +596,7 @@ func (x *ProbeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProbeRequest.ProtoReflect.Descriptor instead.
 func (*ProbeRequest) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{1}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ProbeRequest) GetPeerId() string {
@@ -224,7 +621,7 @@ type ReloadRequest struct {
 
 func (x *ReloadRequest) Reset() {
 	*x = ReloadRequest{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[2]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -236,7 +633,7 @@ func (x *ReloadRequest) String() string {
 func (*ReloadRequest) ProtoMessage() {}
 
 func (x *ReloadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[2]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -249,7 +646,7 @@ func (x *ReloadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReloadRequest.ProtoReflect.Descriptor instead.
 func (*ReloadRequest) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{2}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{7}
 }
 
 type TraceRequest struct {
@@ -260,7 +657,7 @@ type TraceRequest struct {
 
 func (x *TraceRequest) Reset() {
 	*x = TraceRequest{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[3]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -272,7 +669,7 @@ func (x *TraceRequest) String() string {
 func (*TraceRequest) ProtoMessage() {}
 
 func (x *TraceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[3]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -285,7 +682,7 @@ func (x *TraceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceRequest.ProtoReflect.Descriptor instead.
 func (*TraceRequest) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{3}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{8}
 }
 
 type Source struct {
@@ -298,7 +695,7 @@ type Source struct {
 
 func (x *Source) Reset() {
 	*x = Source{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[4]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -310,7 +707,7 @@ func (x *Source) String() string {
 func (*Source) ProtoMessage() {}
 
 func (x *Source) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[4]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -323,7 +720,7 @@ func (x *Source) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Source.ProtoReflect.Descriptor instead.
 func (*Source) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{4}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Source) GetNodeId() string {
@@ -350,7 +747,7 @@ type FD struct {
 
 func (x *FD) Reset() {
 	*x = FD{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[5]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -362,7 +759,7 @@ func (x *FD) String() string {
 func (*FD) ProtoMessage() {}
 
 func (x *FD) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[5]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -375,7 +772,7 @@ func (x *FD) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FD.ProtoReflect.Descriptor instead.
 func (*FD) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{5}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *FD) GetSeqno() uint32 {
@@ -402,7 +799,7 @@ type PubRoute struct {
 
 func (x *PubRoute) Reset() {
 	*x = PubRoute{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[6]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -414,7 +811,7 @@ func (x *PubRoute) String() string {
 func (*PubRoute) ProtoMessage() {}
 
 func (x *PubRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[6]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -427,7 +824,7 @@ func (x *PubRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PubRoute.ProtoReflect.Descriptor instead.
 func (*PubRoute) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{6}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *PubRoute) GetSource() *Source {
@@ -454,7 +851,7 @@ type NeighRoute struct {
 
 func (x *NeighRoute) Reset() {
 	*x = NeighRoute{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[7]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -466,7 +863,7 @@ func (x *NeighRoute) String() string {
 func (*NeighRoute) ProtoMessage() {}
 
 func (x *NeighRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[7]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -479,7 +876,7 @@ func (x *NeighRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NeighRoute.ProtoReflect.Descriptor instead.
 func (*NeighRoute) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{7}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *NeighRoute) GetPubRoute() *PubRoute {
@@ -510,7 +907,7 @@ type SelRoute struct {
 
 func (x *SelRoute) Reset() {
 	*x = SelRoute{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[8]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -522,7 +919,7 @@ func (x *SelRoute) String() string {
 func (*SelRoute) ProtoMessage() {}
 
 func (x *SelRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[8]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -535,7 +932,7 @@ func (x *SelRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelRoute.ProtoReflect.Descriptor instead.
 func (*SelRoute) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{8}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *SelRoute) GetPubRoute() *PubRoute {
@@ -596,7 +993,7 @@ type RouteSwitchStats struct {
 
 func (x *RouteSwitchStats) Reset() {
 	*x = RouteSwitchStats{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[9]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -608,7 +1005,7 @@ func (x *RouteSwitchStats) String() string {
 func (*RouteSwitchStats) ProtoMessage() {}
 
 func (x *RouteSwitchStats) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[9]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -621,7 +1018,7 @@ func (x *RouteSwitchStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteSwitchStats.ProtoReflect.Descriptor instead.
 func (*RouteSwitchStats) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{9}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *RouteSwitchStats) GetDeltaBins() []uint64 {
@@ -665,7 +1062,7 @@ type Advertisement struct {
 
 func (x *Advertisement) Reset() {
 	*x = Advertisement{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[10]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -677,7 +1074,7 @@ func (x *Advertisement) String() string {
 func (*Advertisement) ProtoMessage() {}
 
 func (x *Advertisement) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[10]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -690,7 +1087,7 @@ func (x *Advertisement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Advertisement.ProtoReflect.Descriptor instead.
 func (*Advertisement) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{10}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *Advertisement) GetNodeId() string {
@@ -746,7 +1143,7 @@ type EndpointInfo struct {
 
 func (x *EndpointInfo) Reset() {
 	*x = EndpointInfo{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[11]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -758,7 +1155,7 @@ func (x *EndpointInfo) String() string {
 func (*EndpointInfo) ProtoMessage() {}
 
 func (x *EndpointInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[11]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -771,7 +1168,7 @@ func (x *EndpointInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndpointInfo.ProtoReflect.Descriptor instead.
 func (*EndpointInfo) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{11}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *EndpointInfo) GetAddress() string {
@@ -857,7 +1254,7 @@ type WireGuardPeerStats struct {
 
 func (x *WireGuardPeerStats) Reset() {
 	*x = WireGuardPeerStats{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[12]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -869,7 +1266,7 @@ func (x *WireGuardPeerStats) String() string {
 func (*WireGuardPeerStats) ProtoMessage() {}
 
 func (x *WireGuardPeerStats) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[12]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -882,7 +1279,7 @@ func (x *WireGuardPeerStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WireGuardPeerStats.ProtoReflect.Descriptor instead.
 func (*WireGuardPeerStats) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{12}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *WireGuardPeerStats) GetLatestHandshakeUnix() int64 {
@@ -936,7 +1333,7 @@ type NeighbourInfo struct {
 
 func (x *NeighbourInfo) Reset() {
 	*x = NeighbourInfo{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[13]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -948,7 +1345,7 @@ func (x *NeighbourInfo) String() string {
 func (*NeighbourInfo) ProtoMessage() {}
 
 func (x *NeighbourInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[13]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -961,7 +1358,7 @@ func (x *NeighbourInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NeighbourInfo.ProtoReflect.Descriptor instead.
 func (*NeighbourInfo) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{13}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *NeighbourInfo) GetPeerId() string {
@@ -1031,7 +1428,7 @@ type RouteTableEntry struct {
 
 func (x *RouteTableEntry) Reset() {
 	*x = RouteTableEntry{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[14]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1043,7 +1440,7 @@ func (x *RouteTableEntry) String() string {
 func (*RouteTableEntry) ProtoMessage() {}
 
 func (x *RouteTableEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[14]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1056,7 +1453,7 @@ func (x *RouteTableEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteTableEntry.ProtoReflect.Descriptor instead.
 func (*RouteTableEntry) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{14}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *RouteTableEntry) GetPrefix() string {
@@ -1091,7 +1488,7 @@ type RouteTables struct {
 
 func (x *RouteTables) Reset() {
 	*x = RouteTables{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[15]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1103,7 +1500,7 @@ func (x *RouteTables) String() string {
 func (*RouteTables) ProtoMessage() {}
 
 func (x *RouteTables) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[15]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1116,7 +1513,7 @@ func (x *RouteTables) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteTables.ProtoReflect.Descriptor instead.
 func (*RouteTables) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{15}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RouteTables) GetSelected() []*SelRoute {
@@ -1150,7 +1547,7 @@ type SeqnoEntry struct {
 
 func (x *SeqnoEntry) Reset() {
 	*x = SeqnoEntry{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[16]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1162,7 +1559,7 @@ func (x *SeqnoEntry) String() string {
 func (*SeqnoEntry) ProtoMessage() {}
 
 func (x *SeqnoEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[16]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1175,7 +1572,7 @@ func (x *SeqnoEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SeqnoEntry.ProtoReflect.Descriptor instead.
 func (*SeqnoEntry) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{16}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *SeqnoEntry) GetPrefix() string {
@@ -1202,7 +1599,7 @@ type FeasibilityDistance struct {
 
 func (x *FeasibilityDistance) Reset() {
 	*x = FeasibilityDistance{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[17]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1214,7 +1611,7 @@ func (x *FeasibilityDistance) String() string {
 func (*FeasibilityDistance) ProtoMessage() {}
 
 func (x *FeasibilityDistance) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[17]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1227,7 +1624,7 @@ func (x *FeasibilityDistance) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FeasibilityDistance.ProtoReflect.Descriptor instead.
 func (*FeasibilityDistance) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{17}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *FeasibilityDistance) GetSource() *Source {
@@ -1258,7 +1655,7 @@ type NodeStats struct {
 
 func (x *NodeStats) Reset() {
 	*x = NodeStats{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[18]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1270,7 +1667,7 @@ func (x *NodeStats) String() string {
 func (*NodeStats) ProtoMessage() {}
 
 func (x *NodeStats) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[18]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1283,7 +1680,7 @@ func (x *NodeStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeStats.ProtoReflect.Descriptor instead.
 func (*NodeStats) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{18}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *NodeStats) GetNeighbourCount() int32 {
@@ -1346,7 +1743,7 @@ type NodeStatus struct {
 
 func (x *NodeStatus) Reset() {
 	*x = NodeStatus{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[19]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1358,7 +1755,7 @@ func (x *NodeStatus) String() string {
 func (*NodeStatus) ProtoMessage() {}
 
 func (x *NodeStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[19]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1371,7 +1768,7 @@ func (x *NodeStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeStatus.ProtoReflect.Descriptor instead.
 func (*NodeStatus) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{19}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *NodeStatus) GetNodeId() string {
@@ -1450,13 +1847,14 @@ type StatusResponse struct {
 	Neighbours           []*NeighbourInfo       `protobuf:"bytes,2,rep,name=neighbours,proto3" json:"neighbours,omitempty"`
 	Routes               *RouteTables           `protobuf:"bytes,3,opt,name=routes,proto3" json:"routes,omitempty"`
 	FeasibilityDistances []*FeasibilityDistance `protobuf:"bytes,4,rep,name=feasibility_distances,json=feasibilityDistances,proto3" json:"feasibility_distances,omitempty"`
+	PrefixHealth         []*PrefixHealth        `protobuf:"bytes,5,rep,name=prefix_health,json=prefixHealth,proto3" json:"prefix_health,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
 
 func (x *StatusResponse) Reset() {
 	*x = StatusResponse{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[20]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1468,7 +1866,7 @@ func (x *StatusResponse) String() string {
 func (*StatusResponse) ProtoMessage() {}
 
 func (x *StatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[20]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1481,7 +1879,7 @@ func (x *StatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusResponse.ProtoReflect.Descriptor instead.
 func (*StatusResponse) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{20}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *StatusResponse) GetNode() *NodeStatus {
@@ -1512,6 +1910,13 @@ func (x *StatusResponse) GetFeasibilityDistances() []*FeasibilityDistance {
 	return nil
 }
 
+func (x *StatusResponse) GetPrefixHealth() []*PrefixHealth {
+	if x != nil {
+		return x.PrefixHealth
+	}
+	return nil
+}
+
 type EndpointProbeResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
@@ -1524,7 +1929,7 @@ type EndpointProbeResult struct {
 
 func (x *EndpointProbeResult) Reset() {
 	*x = EndpointProbeResult{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[21]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1536,7 +1941,7 @@ func (x *EndpointProbeResult) String() string {
 func (*EndpointProbeResult) ProtoMessage() {}
 
 func (x *EndpointProbeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[21]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1549,7 +1954,7 @@ func (x *EndpointProbeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndpointProbeResult.ProtoReflect.Descriptor instead.
 func (*EndpointProbeResult) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{21}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *EndpointProbeResult) GetAddress() string {
@@ -1589,7 +1994,7 @@ type ProbeResponse struct {
 
 func (x *ProbeResponse) Reset() {
 	*x = ProbeResponse{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[22]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1601,7 +2006,7 @@ func (x *ProbeResponse) String() string {
 func (*ProbeResponse) ProtoMessage() {}
 
 func (x *ProbeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[22]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1614,7 +2019,7 @@ func (x *ProbeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProbeResponse.ProtoReflect.Descriptor instead.
 func (*ProbeResponse) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{22}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ProbeResponse) GetResults() []*EndpointProbeResult {
@@ -1634,7 +2039,7 @@ type ReloadResponse struct {
 
 func (x *ReloadResponse) Reset() {
 	*x = ReloadResponse{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[23]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1646,7 +2051,7 @@ func (x *ReloadResponse) String() string {
 func (*ReloadResponse) ProtoMessage() {}
 
 func (x *ReloadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[23]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1659,7 +2064,7 @@ func (x *ReloadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReloadResponse.ProtoReflect.Descriptor instead.
 func (*ReloadResponse) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{23}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ReloadResponse) GetResult() ReloadResult {
@@ -1685,7 +2090,7 @@ type TraceEvent struct {
 
 func (x *TraceEvent) Reset() {
 	*x = TraceEvent{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[24]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1697,7 +2102,7 @@ func (x *TraceEvent) String() string {
 func (*TraceEvent) ProtoMessage() {}
 
 func (x *TraceEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[24]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1710,7 +2115,7 @@ func (x *TraceEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceEvent.ProtoReflect.Descriptor instead.
 func (*TraceEvent) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{24}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *TraceEvent) GetLine() string {
@@ -1728,6 +2133,8 @@ type IpcRequest struct {
 	//	*IpcRequest_Probe
 	//	*IpcRequest_Reload
 	//	*IpcRequest_Trace
+	//	*IpcRequest_PrefixStatus
+	//	*IpcRequest_PrefixMaintenance
 	Request       isIpcRequest_Request `protobuf_oneof:"request"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1735,7 +2142,7 @@ type IpcRequest struct {
 
 func (x *IpcRequest) Reset() {
 	*x = IpcRequest{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[25]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1747,7 +2154,7 @@ func (x *IpcRequest) String() string {
 func (*IpcRequest) ProtoMessage() {}
 
 func (x *IpcRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[25]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1760,7 +2167,7 @@ func (x *IpcRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IpcRequest.ProtoReflect.Descriptor instead.
 func (*IpcRequest) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{25}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *IpcRequest) GetRequest() isIpcRequest_Request {
@@ -1806,6 +2213,24 @@ func (x *IpcRequest) GetTrace() *TraceRequest {
 	return nil
 }
 
+func (x *IpcRequest) GetPrefixStatus() *PrefixStatusRequest {
+	if x != nil {
+		if x, ok := x.Request.(*IpcRequest_PrefixStatus); ok {
+			return x.PrefixStatus
+		}
+	}
+	return nil
+}
+
+func (x *IpcRequest) GetPrefixMaintenance() *PrefixMaintenanceRequest {
+	if x != nil {
+		if x, ok := x.Request.(*IpcRequest_PrefixMaintenance); ok {
+			return x.PrefixMaintenance
+		}
+	}
+	return nil
+}
+
 type isIpcRequest_Request interface {
 	isIpcRequest_Request()
 }
@@ -1826,6 +2251,14 @@ type IpcRequest_Trace struct {
 	Trace *TraceRequest `protobuf:"bytes,4,opt,name=trace,proto3,oneof"`
 }
 
+type IpcRequest_PrefixStatus struct {
+	PrefixStatus *PrefixStatusRequest `protobuf:"bytes,5,opt,name=prefix_status,json=prefixStatus,proto3,oneof"`
+}
+
+type IpcRequest_PrefixMaintenance struct {
+	PrefixMaintenance *PrefixMaintenanceRequest `protobuf:"bytes,6,opt,name=prefix_maintenance,json=prefixMaintenance,proto3,oneof"`
+}
+
 func (*IpcRequest_Status) isIpcRequest_Request() {}
 
 func (*IpcRequest_Probe) isIpcRequest_Request() {}
@@ -1833,6 +2266,10 @@ func (*IpcRequest_Probe) isIpcRequest_Request() {}
 func (*IpcRequest_Reload) isIpcRequest_Request() {}
 
 func (*IpcRequest_Trace) isIpcRequest_Request() {}
+
+func (*IpcRequest_PrefixStatus) isIpcRequest_Request() {}
+
+func (*IpcRequest_PrefixMaintenance) isIpcRequest_Request() {}
 
 type IpcResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1844,6 +2281,8 @@ type IpcResponse struct {
 	//	*IpcResponse_Probe
 	//	*IpcResponse_Reload
 	//	*IpcResponse_Trace
+	//	*IpcResponse_PrefixStatus
+	//	*IpcResponse_PrefixMaintenance
 	Response      isIpcResponse_Response `protobuf_oneof:"response"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1851,7 +2290,7 @@ type IpcResponse struct {
 
 func (x *IpcResponse) Reset() {
 	*x = IpcResponse{}
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[26]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1863,7 +2302,7 @@ func (x *IpcResponse) String() string {
 func (*IpcResponse) ProtoMessage() {}
 
 func (x *IpcResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_nylon_ipc_proto_msgTypes[26]
+	mi := &file_protocol_nylon_ipc_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1876,7 +2315,7 @@ func (x *IpcResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IpcResponse.ProtoReflect.Descriptor instead.
 func (*IpcResponse) Descriptor() ([]byte, []int) {
-	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{26}
+	return file_protocol_nylon_ipc_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *IpcResponse) GetOk() bool {
@@ -1936,6 +2375,24 @@ func (x *IpcResponse) GetTrace() *TraceEvent {
 	return nil
 }
 
+func (x *IpcResponse) GetPrefixStatus() *PrefixStatusResponse {
+	if x != nil {
+		if x, ok := x.Response.(*IpcResponse_PrefixStatus); ok {
+			return x.PrefixStatus
+		}
+	}
+	return nil
+}
+
+func (x *IpcResponse) GetPrefixMaintenance() *PrefixMaintenanceResponse {
+	if x != nil {
+		if x, ok := x.Response.(*IpcResponse_PrefixMaintenance); ok {
+			return x.PrefixMaintenance
+		}
+	}
+	return nil
+}
+
 type isIpcResponse_Response interface {
 	isIpcResponse_Response()
 }
@@ -1956,6 +2413,14 @@ type IpcResponse_Trace struct {
 	Trace *TraceEvent `protobuf:"bytes,6,opt,name=trace,proto3,oneof"`
 }
 
+type IpcResponse_PrefixStatus struct {
+	PrefixStatus *PrefixStatusResponse `protobuf:"bytes,7,opt,name=prefix_status,json=prefixStatus,proto3,oneof"`
+}
+
+type IpcResponse_PrefixMaintenance struct {
+	PrefixMaintenance *PrefixMaintenanceResponse `protobuf:"bytes,8,opt,name=prefix_maintenance,json=prefixMaintenance,proto3,oneof"`
+}
+
 func (*IpcResponse_Status) isIpcResponse_Response() {}
 
 func (*IpcResponse_Probe) isIpcResponse_Response() {}
@@ -1964,12 +2429,51 @@ func (*IpcResponse_Reload) isIpcResponse_Response() {}
 
 func (*IpcResponse_Trace) isIpcResponse_Response() {}
 
+func (*IpcResponse_PrefixStatus) isIpcResponse_Response() {}
+
+func (*IpcResponse_PrefixMaintenance) isIpcResponse_Response() {}
+
 var File_protocol_nylon_ipc_proto protoreflect.FileDescriptor
 
 const file_protocol_nylon_ipc_proto_rawDesc = "" +
 	"\n" +
 	"\x18protocol/nylon_ipc.proto\x12\x05proto\"\x0f\n" +
-	"\rStatusRequest\"F\n" +
+	"\rStatusRequest\"\x15\n" +
+	"\x13PrefixStatusRequest\"\xc0\x01\n" +
+	"\x18PrefixMaintenanceRequest\x12\x16\n" +
+	"\x06prefix\x18\x01 \x01(\tR\x06prefix\x12>\n" +
+	"\x06action\x18\x02 \x01(\x0e2&.proto.PrefixMaintenanceRequest.ActionR\x06action\x12\x17\n" +
+	"\await_ns\x18\x03 \x01(\x03R\x06waitNs\"3\n" +
+	"\x06Action\x12\x0f\n" +
+	"\vUNSPECIFIED\x10\x00\x12\f\n" +
+	"\bWITHDRAW\x10\x01\x12\n" +
+	"\n" +
+	"\x06RESUME\x10\x02\"\x1b\n" +
+	"\x19PrefixMaintenanceResponse\"\xc2\x04\n" +
+	"\fPrefixHealth\x12\x16\n" +
+	"\x06prefix\x18\x01 \x01(\tR\x06prefix\x12\x12\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x12\x18\n" +
+	"\aprofile\x18\x03 \x01(\tR\aprofile\x12\x16\n" +
+	"\x06status\x18\x04 \x01(\tR\x06status\x12\x16\n" +
+	"\x06reason\x18\x05 \x01(\tR\x06reason\x12\x16\n" +
+	"\x06metric\x18\x06 \x01(\rR\x06metric\x12'\n" +
+	"\x0fadmin_withdrawn\x18\a \x01(\bR\x0eadminWithdrawn\x12\x1e\n" +
+	"\n" +
+	"advertised\x18\b \x01(\bR\n" +
+	"advertised\x12%\n" +
+	"\x0eaddress_reason\x18\t \x01(\tR\raddressReason\x121\n" +
+	"\x14consecutive_failures\x18\n" +
+	" \x01(\x04R\x13consecutiveFailures\x123\n" +
+	"\x15consecutive_successes\x18\v \x01(\x04R\x14consecutiveSuccesses\x12\x16\n" +
+	"\x06checks\x18\f \x01(\x04R\x06checks\x12#\n" +
+	"\rfailed_checks\x18\r \x01(\x04R\ffailedChecks\x12 \n" +
+	"\vtransitions\x18\x0e \x01(\x04R\vtransitions\x12 \n" +
+	"\vwithdrawals\x18\x0f \x01(\x04R\vwithdrawals\x12*\n" +
+	"\x11last_success_unix\x18\x10 \x01(\x03R\x0flastSuccessUnix\x12\x1f\n" +
+	"\vduration_ns\x18\x11 \x01(\x03R\n" +
+	"durationNs\"P\n" +
+	"\x14PrefixStatusResponse\x128\n" +
+	"\rprefix_health\x18\x01 \x03(\v2\x13.proto.PrefixHealthR\fprefixHealth\"F\n" +
 	"\fProbeRequest\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x1d\n" +
 	"\n" +
@@ -2085,14 +2589,15 @@ const file_protocol_nylon_ipc_proto_rawDesc = "" +
 	"\x06seqnos\x18\b \x03(\v2\x11.proto.SeqnoEntryR\x06seqnos\x12&\n" +
 	"\x05stats\x18\t \x01(\v2\x10.proto.NodeStatsR\x05stats\x12!\n" +
 	"\flisten_ports\x18\n" +
-	" \x03(\rR\vlistenPorts\"\xea\x01\n" +
+	" \x03(\rR\vlistenPorts\"\xa4\x02\n" +
 	"\x0eStatusResponse\x12%\n" +
 	"\x04node\x18\x01 \x01(\v2\x11.proto.NodeStatusR\x04node\x124\n" +
 	"\n" +
 	"neighbours\x18\x02 \x03(\v2\x14.proto.NeighbourInfoR\n" +
 	"neighbours\x12*\n" +
 	"\x06routes\x18\x03 \x01(\v2\x12.proto.RouteTablesR\x06routes\x12O\n" +
-	"\x15feasibility_distances\x18\x04 \x03(\v2\x1a.proto.FeasibilityDistanceR\x14feasibilityDistances\"\xb0\x01\n" +
+	"\x15feasibility_distances\x18\x04 \x03(\v2\x1a.proto.FeasibilityDistanceR\x14feasibilityDistances\x128\n" +
+	"\rprefix_health\x18\x05 \x03(\v2\x13.proto.PrefixHealthR\fprefixHealth\"\xb0\x01\n" +
 	"\x13EndpointProbeResult\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x1f\n" +
 	"\bresolved\x18\x04 \x01(\tH\x00R\bresolved\x88\x01\x01\x122\n" +
@@ -2107,21 +2612,25 @@ const file_protocol_nylon_ipc_proto_rawDesc = "" +
 	"\amessage\x18\x02 \x01(\tR\amessage\" \n" +
 	"\n" +
 	"TraceEvent\x12\x12\n" +
-	"\x04line\x18\x01 \x01(\tR\x04line\"\xd1\x01\n" +
+	"\x04line\x18\x01 \x01(\tR\x04line\"\xe6\x02\n" +
 	"\n" +
 	"IpcRequest\x12.\n" +
 	"\x06status\x18\x01 \x01(\v2\x14.proto.StatusRequestH\x00R\x06status\x12+\n" +
 	"\x05probe\x18\x02 \x01(\v2\x13.proto.ProbeRequestH\x00R\x05probe\x12.\n" +
 	"\x06reload\x18\x03 \x01(\v2\x14.proto.ReloadRequestH\x00R\x06reload\x12+\n" +
-	"\x05trace\x18\x04 \x01(\v2\x13.proto.TraceRequestH\x00R\x05traceB\t\n" +
-	"\arequest\"\xfa\x01\n" +
+	"\x05trace\x18\x04 \x01(\v2\x13.proto.TraceRequestH\x00R\x05trace\x12A\n" +
+	"\rprefix_status\x18\x05 \x01(\v2\x1a.proto.PrefixStatusRequestH\x00R\fprefixStatus\x12P\n" +
+	"\x12prefix_maintenance\x18\x06 \x01(\v2\x1f.proto.PrefixMaintenanceRequestH\x00R\x11prefixMaintenanceB\t\n" +
+	"\arequest\"\x91\x03\n" +
 	"\vIpcResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12/\n" +
 	"\x06status\x18\x03 \x01(\v2\x15.proto.StatusResponseH\x00R\x06status\x12,\n" +
 	"\x05probe\x18\x04 \x01(\v2\x14.proto.ProbeResponseH\x00R\x05probe\x12/\n" +
 	"\x06reload\x18\x05 \x01(\v2\x15.proto.ReloadResponseH\x00R\x06reload\x12)\n" +
-	"\x05trace\x18\x06 \x01(\v2\x11.proto.TraceEventH\x00R\x05traceB\n" +
+	"\x05trace\x18\x06 \x01(\v2\x11.proto.TraceEventH\x00R\x05trace\x12B\n" +
+	"\rprefix_status\x18\a \x01(\v2\x1b.proto.PrefixStatusResponseH\x00R\fprefixStatus\x12Q\n" +
+	"\x12prefix_maintenance\x18\b \x01(\v2 .proto.PrefixMaintenanceResponseH\x00R\x11prefixMaintenanceB\n" +
 	"\n" +
 	"\bresponse*I\n" +
 	"\fReloadResult\x12\b\n" +
@@ -2148,79 +2657,92 @@ func file_protocol_nylon_ipc_proto_rawDescGZIP() []byte {
 	return file_protocol_nylon_ipc_proto_rawDescData
 }
 
-var file_protocol_nylon_ipc_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_protocol_nylon_ipc_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
+var file_protocol_nylon_ipc_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_protocol_nylon_ipc_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_protocol_nylon_ipc_proto_goTypes = []any{
-	(ReloadResult)(0),           // 0: proto.ReloadResult
-	(EndpointProbeStatus)(0),    // 1: proto.EndpointProbeStatus
-	(*StatusRequest)(nil),       // 2: proto.StatusRequest
-	(*ProbeRequest)(nil),        // 3: proto.ProbeRequest
-	(*ReloadRequest)(nil),       // 4: proto.ReloadRequest
-	(*TraceRequest)(nil),        // 5: proto.TraceRequest
-	(*Source)(nil),              // 6: proto.Source
-	(*FD)(nil),                  // 7: proto.FD
-	(*PubRoute)(nil),            // 8: proto.PubRoute
-	(*NeighRoute)(nil),          // 9: proto.NeighRoute
-	(*SelRoute)(nil),            // 10: proto.SelRoute
-	(*RouteSwitchStats)(nil),    // 11: proto.RouteSwitchStats
-	(*Advertisement)(nil),       // 12: proto.Advertisement
-	(*EndpointInfo)(nil),        // 13: proto.EndpointInfo
-	(*WireGuardPeerStats)(nil),  // 14: proto.WireGuardPeerStats
-	(*NeighbourInfo)(nil),       // 15: proto.NeighbourInfo
-	(*RouteTableEntry)(nil),     // 16: proto.RouteTableEntry
-	(*RouteTables)(nil),         // 17: proto.RouteTables
-	(*SeqnoEntry)(nil),          // 18: proto.SeqnoEntry
-	(*FeasibilityDistance)(nil), // 19: proto.FeasibilityDistance
-	(*NodeStats)(nil),           // 20: proto.NodeStats
-	(*NodeStatus)(nil),          // 21: proto.NodeStatus
-	(*StatusResponse)(nil),      // 22: proto.StatusResponse
-	(*EndpointProbeResult)(nil), // 23: proto.EndpointProbeResult
-	(*ProbeResponse)(nil),       // 24: proto.ProbeResponse
-	(*ReloadResponse)(nil),      // 25: proto.ReloadResponse
-	(*TraceEvent)(nil),          // 26: proto.TraceEvent
-	(*IpcRequest)(nil),          // 27: proto.IpcRequest
-	(*IpcResponse)(nil),         // 28: proto.IpcResponse
-	nil,                         // 29: proto.RouteSwitchStats.ReasonsEntry
+	(ReloadResult)(0),                    // 0: proto.ReloadResult
+	(EndpointProbeStatus)(0),             // 1: proto.EndpointProbeStatus
+	(PrefixMaintenanceRequest_Action)(0), // 2: proto.PrefixMaintenanceRequest.Action
+	(*StatusRequest)(nil),                // 3: proto.StatusRequest
+	(*PrefixStatusRequest)(nil),          // 4: proto.PrefixStatusRequest
+	(*PrefixMaintenanceRequest)(nil),     // 5: proto.PrefixMaintenanceRequest
+	(*PrefixMaintenanceResponse)(nil),    // 6: proto.PrefixMaintenanceResponse
+	(*PrefixHealth)(nil),                 // 7: proto.PrefixHealth
+	(*PrefixStatusResponse)(nil),         // 8: proto.PrefixStatusResponse
+	(*ProbeRequest)(nil),                 // 9: proto.ProbeRequest
+	(*ReloadRequest)(nil),                // 10: proto.ReloadRequest
+	(*TraceRequest)(nil),                 // 11: proto.TraceRequest
+	(*Source)(nil),                       // 12: proto.Source
+	(*FD)(nil),                           // 13: proto.FD
+	(*PubRoute)(nil),                     // 14: proto.PubRoute
+	(*NeighRoute)(nil),                   // 15: proto.NeighRoute
+	(*SelRoute)(nil),                     // 16: proto.SelRoute
+	(*RouteSwitchStats)(nil),             // 17: proto.RouteSwitchStats
+	(*Advertisement)(nil),                // 18: proto.Advertisement
+	(*EndpointInfo)(nil),                 // 19: proto.EndpointInfo
+	(*WireGuardPeerStats)(nil),           // 20: proto.WireGuardPeerStats
+	(*NeighbourInfo)(nil),                // 21: proto.NeighbourInfo
+	(*RouteTableEntry)(nil),              // 22: proto.RouteTableEntry
+	(*RouteTables)(nil),                  // 23: proto.RouteTables
+	(*SeqnoEntry)(nil),                   // 24: proto.SeqnoEntry
+	(*FeasibilityDistance)(nil),          // 25: proto.FeasibilityDistance
+	(*NodeStats)(nil),                    // 26: proto.NodeStats
+	(*NodeStatus)(nil),                   // 27: proto.NodeStatus
+	(*StatusResponse)(nil),               // 28: proto.StatusResponse
+	(*EndpointProbeResult)(nil),          // 29: proto.EndpointProbeResult
+	(*ProbeResponse)(nil),                // 30: proto.ProbeResponse
+	(*ReloadResponse)(nil),               // 31: proto.ReloadResponse
+	(*TraceEvent)(nil),                   // 32: proto.TraceEvent
+	(*IpcRequest)(nil),                   // 33: proto.IpcRequest
+	(*IpcResponse)(nil),                  // 34: proto.IpcResponse
+	nil,                                  // 35: proto.RouteSwitchStats.ReasonsEntry
 }
 var file_protocol_nylon_ipc_proto_depIdxs = []int32{
-	6,  // 0: proto.PubRoute.source:type_name -> proto.Source
-	7,  // 1: proto.PubRoute.fd:type_name -> proto.FD
-	8,  // 2: proto.NeighRoute.pub_route:type_name -> proto.PubRoute
-	8,  // 3: proto.SelRoute.pub_route:type_name -> proto.PubRoute
-	11, // 4: proto.SelRoute.switch_stats:type_name -> proto.RouteSwitchStats
-	29, // 5: proto.RouteSwitchStats.reasons:type_name -> proto.RouteSwitchStats.ReasonsEntry
-	13, // 6: proto.NeighbourInfo.endpoints:type_name -> proto.EndpointInfo
-	9,  // 7: proto.NeighbourInfo.routes:type_name -> proto.NeighRoute
-	12, // 8: proto.NeighbourInfo.advertised:type_name -> proto.Advertisement
-	14, // 9: proto.NeighbourInfo.wireguard:type_name -> proto.WireGuardPeerStats
-	10, // 10: proto.RouteTables.selected:type_name -> proto.SelRoute
-	16, // 11: proto.RouteTables.forward:type_name -> proto.RouteTableEntry
-	16, // 12: proto.RouteTables.exit:type_name -> proto.RouteTableEntry
-	6,  // 13: proto.FeasibilityDistance.source:type_name -> proto.Source
-	7,  // 14: proto.FeasibilityDistance.fd:type_name -> proto.FD
-	12, // 15: proto.NodeStatus.advertised:type_name -> proto.Advertisement
-	18, // 16: proto.NodeStatus.seqnos:type_name -> proto.SeqnoEntry
-	20, // 17: proto.NodeStatus.stats:type_name -> proto.NodeStats
-	21, // 18: proto.StatusResponse.node:type_name -> proto.NodeStatus
-	15, // 19: proto.StatusResponse.neighbours:type_name -> proto.NeighbourInfo
-	17, // 20: proto.StatusResponse.routes:type_name -> proto.RouteTables
-	19, // 21: proto.StatusResponse.feasibility_distances:type_name -> proto.FeasibilityDistance
-	1,  // 22: proto.EndpointProbeResult.status:type_name -> proto.EndpointProbeStatus
-	23, // 23: proto.ProbeResponse.results:type_name -> proto.EndpointProbeResult
-	0,  // 24: proto.ReloadResponse.result:type_name -> proto.ReloadResult
-	2,  // 25: proto.IpcRequest.status:type_name -> proto.StatusRequest
-	3,  // 26: proto.IpcRequest.probe:type_name -> proto.ProbeRequest
-	4,  // 27: proto.IpcRequest.reload:type_name -> proto.ReloadRequest
-	5,  // 28: proto.IpcRequest.trace:type_name -> proto.TraceRequest
-	22, // 29: proto.IpcResponse.status:type_name -> proto.StatusResponse
-	24, // 30: proto.IpcResponse.probe:type_name -> proto.ProbeResponse
-	25, // 31: proto.IpcResponse.reload:type_name -> proto.ReloadResponse
-	26, // 32: proto.IpcResponse.trace:type_name -> proto.TraceEvent
-	33, // [33:33] is the sub-list for method output_type
-	33, // [33:33] is the sub-list for method input_type
-	33, // [33:33] is the sub-list for extension type_name
-	33, // [33:33] is the sub-list for extension extendee
-	0,  // [0:33] is the sub-list for field type_name
+	2,  // 0: proto.PrefixMaintenanceRequest.action:type_name -> proto.PrefixMaintenanceRequest.Action
+	7,  // 1: proto.PrefixStatusResponse.prefix_health:type_name -> proto.PrefixHealth
+	12, // 2: proto.PubRoute.source:type_name -> proto.Source
+	13, // 3: proto.PubRoute.fd:type_name -> proto.FD
+	14, // 4: proto.NeighRoute.pub_route:type_name -> proto.PubRoute
+	14, // 5: proto.SelRoute.pub_route:type_name -> proto.PubRoute
+	17, // 6: proto.SelRoute.switch_stats:type_name -> proto.RouteSwitchStats
+	35, // 7: proto.RouteSwitchStats.reasons:type_name -> proto.RouteSwitchStats.ReasonsEntry
+	19, // 8: proto.NeighbourInfo.endpoints:type_name -> proto.EndpointInfo
+	15, // 9: proto.NeighbourInfo.routes:type_name -> proto.NeighRoute
+	18, // 10: proto.NeighbourInfo.advertised:type_name -> proto.Advertisement
+	20, // 11: proto.NeighbourInfo.wireguard:type_name -> proto.WireGuardPeerStats
+	16, // 12: proto.RouteTables.selected:type_name -> proto.SelRoute
+	22, // 13: proto.RouteTables.forward:type_name -> proto.RouteTableEntry
+	22, // 14: proto.RouteTables.exit:type_name -> proto.RouteTableEntry
+	12, // 15: proto.FeasibilityDistance.source:type_name -> proto.Source
+	13, // 16: proto.FeasibilityDistance.fd:type_name -> proto.FD
+	18, // 17: proto.NodeStatus.advertised:type_name -> proto.Advertisement
+	24, // 18: proto.NodeStatus.seqnos:type_name -> proto.SeqnoEntry
+	26, // 19: proto.NodeStatus.stats:type_name -> proto.NodeStats
+	27, // 20: proto.StatusResponse.node:type_name -> proto.NodeStatus
+	21, // 21: proto.StatusResponse.neighbours:type_name -> proto.NeighbourInfo
+	23, // 22: proto.StatusResponse.routes:type_name -> proto.RouteTables
+	25, // 23: proto.StatusResponse.feasibility_distances:type_name -> proto.FeasibilityDistance
+	7,  // 24: proto.StatusResponse.prefix_health:type_name -> proto.PrefixHealth
+	1,  // 25: proto.EndpointProbeResult.status:type_name -> proto.EndpointProbeStatus
+	29, // 26: proto.ProbeResponse.results:type_name -> proto.EndpointProbeResult
+	0,  // 27: proto.ReloadResponse.result:type_name -> proto.ReloadResult
+	3,  // 28: proto.IpcRequest.status:type_name -> proto.StatusRequest
+	9,  // 29: proto.IpcRequest.probe:type_name -> proto.ProbeRequest
+	10, // 30: proto.IpcRequest.reload:type_name -> proto.ReloadRequest
+	11, // 31: proto.IpcRequest.trace:type_name -> proto.TraceRequest
+	4,  // 32: proto.IpcRequest.prefix_status:type_name -> proto.PrefixStatusRequest
+	5,  // 33: proto.IpcRequest.prefix_maintenance:type_name -> proto.PrefixMaintenanceRequest
+	28, // 34: proto.IpcResponse.status:type_name -> proto.StatusResponse
+	30, // 35: proto.IpcResponse.probe:type_name -> proto.ProbeResponse
+	31, // 36: proto.IpcResponse.reload:type_name -> proto.ReloadResponse
+	32, // 37: proto.IpcResponse.trace:type_name -> proto.TraceEvent
+	8,  // 38: proto.IpcResponse.prefix_status:type_name -> proto.PrefixStatusResponse
+	6,  // 39: proto.IpcResponse.prefix_maintenance:type_name -> proto.PrefixMaintenanceResponse
+	40, // [40:40] is the sub-list for method output_type
+	40, // [40:40] is the sub-list for method input_type
+	40, // [40:40] is the sub-list for extension type_name
+	40, // [40:40] is the sub-list for extension extendee
+	0,  // [0:40] is the sub-list for field type_name
 }
 
 func init() { file_protocol_nylon_ipc_proto_init() }
@@ -2228,28 +2750,32 @@ func file_protocol_nylon_ipc_proto_init() {
 	if File_protocol_nylon_ipc_proto != nil {
 		return
 	}
-	file_protocol_nylon_ipc_proto_msgTypes[11].OneofWrappers = []any{}
-	file_protocol_nylon_ipc_proto_msgTypes[12].OneofWrappers = []any{}
-	file_protocol_nylon_ipc_proto_msgTypes[21].OneofWrappers = []any{}
-	file_protocol_nylon_ipc_proto_msgTypes[25].OneofWrappers = []any{
+	file_protocol_nylon_ipc_proto_msgTypes[16].OneofWrappers = []any{}
+	file_protocol_nylon_ipc_proto_msgTypes[17].OneofWrappers = []any{}
+	file_protocol_nylon_ipc_proto_msgTypes[26].OneofWrappers = []any{}
+	file_protocol_nylon_ipc_proto_msgTypes[30].OneofWrappers = []any{
 		(*IpcRequest_Status)(nil),
 		(*IpcRequest_Probe)(nil),
 		(*IpcRequest_Reload)(nil),
 		(*IpcRequest_Trace)(nil),
+		(*IpcRequest_PrefixStatus)(nil),
+		(*IpcRequest_PrefixMaintenance)(nil),
 	}
-	file_protocol_nylon_ipc_proto_msgTypes[26].OneofWrappers = []any{
+	file_protocol_nylon_ipc_proto_msgTypes[31].OneofWrappers = []any{
 		(*IpcResponse_Status)(nil),
 		(*IpcResponse_Probe)(nil),
 		(*IpcResponse_Reload)(nil),
 		(*IpcResponse_Trace)(nil),
+		(*IpcResponse_PrefixStatus)(nil),
+		(*IpcResponse_PrefixMaintenance)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_protocol_nylon_ipc_proto_rawDesc), len(file_protocol_nylon_ipc_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   28,
+			NumEnums:      3,
+			NumMessages:   33,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

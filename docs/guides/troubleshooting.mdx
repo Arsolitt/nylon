@@ -68,12 +68,26 @@ The socket is named after the daemon's real interface (`<iface>.sock` under `/va
 | Command | Purpose |
 | --- | --- |
 | `nylon status` | Neighbours and selected routes (`--routes` for route tables, `--full` for routing internals). |
+| `nylon prefix status [--json]` | Local prefix health, maintenance, advertisement, failure reasons and streaks. |
+| `nylon prefix withdraw <CIDR> [--wait 5s]` | Block one exact local origin. Optional wait covers local processing, not remote convergence. |
+| `nylon prefix resume <CIDR>` | Clear the local maintenance flag; normal eligibility rules still apply. |
 | `nylon probe <peer>` | Probe connectivity to one peer (`--timeout`, default `2s`; values above `10s` are silently capped). |
 | `nylon trace` | Live stream of the daemon's packet-routing decisions. Requires the daemon to have been started with `--dbg-trace-tc`; otherwise it fails with `Error: tracing not enabled; restart with --dbg-trace-tc`. |
 | `nylon reload` | Re-read the central config from disk without a restart; prints `Result: NOOP|APPLIED|RESTART_REQUIRED` (plus `Message:` when set), and on `REJECTED` exits 1 with an `Error:` line. It always reloads the daemon's startup `-c` path and cannot be pointed at another file. |
 | `nylon verify <central-config>` | Validate configs without starting the daemon (`--node <node-config>` also checks a node config); prints `Config is valid` or `Error: <reason>`. |
 
 `status`, `probe`, `trace`, and `reload` accept `-i/--interface` (default `nylon`); `status`, `probe`, and `reload` also accept `--json` for machine-readable output. `trace` accepts no other flags.
+
+## An anycast service is unreachable
+
+A good WireGuard handshake and a `200` from nylon's `/readyz` do not mean the backend is ready. Start at the origin and work toward the client:
+
+1. Run `nylon prefix status --json` on each origin. If the prefix is missing, check the selected interface, directory and filename, JSON `version`, masked CIDR, file permissions and `dynamic-prefixes` logs. Check for an earlier duplicate or a central or passive-client declaration. Do not add a static duplicate to bypass a failing check.
+2. For `config_error`, verify the exact CIDR in the local profile's `allowed_prefixes`, the reference name and any address ownership restrictions. Run `nylon verify central.yaml --node node.yaml`. A central-only check cannot resolve local profiles. Restart nylon for `node.yaml` changes; `nylon reload` will not apply them.
+3. For `initializing` or `unhealthy`, compare the streaks with the thresholds. Test the actual local endpoint, not the VIP. Check the listener and firewall, TLS chain and name, certificate expiry, matching client key, file access and readiness authorization. A redirect, wrong status, mismatched body or slow body can fail a check even if TCP connects. For exec, check path ownership, execution permissions and the configured unprivileged identity. For `scheduler_timeout`, inspect [capacity metrics](/guides/observability#prefix-health).
+4. If healthy but not advertised, inspect `adminWithdrawn` and `addressReason`. Only [resume](/reference/dynamic-prefixes#planned-maintenance) after confirming maintenance is over. On Linux, inspect `ip -details address show dev lo` (substitute the configured interface). An address conflict needs investigation of the existing owner, not unconditional address deletion.
+5. If advertised but not selected, use `nylon status --routes` on the receiver and transit nodes. Check `dynamic_prefix_ranges`, backup feasibility, split-tunnel exclusions and versions along the path. Recovery does not force failback. Test **new** connections: an established connection cannot move to another server.
+6. If only clients on the withdrawn origin fail, inspect `ip route get 10.100.1.100` and local aliases. A permanent local VIP takes precedence over a mesh route. Ensure the old address manager and `nylon-lb` are not competing with [managed addresses](/reference/config#managed-addresses).
 
 ## Multi-port links
 

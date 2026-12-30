@@ -237,7 +237,7 @@ func (h *Harness) startNode(name string, ip string, centralConfigPath, nodeConfi
 			{
 				HostFilePath:      nodeConfigPath,
 				ContainerFilePath: "/app/config/node.yaml",
-				FileMode:          0644,
+				FileMode:          0600,
 			},
 		},
 		Cmd: extraArgs,
@@ -266,7 +266,6 @@ func (h *Harness) startNode(name string, ip string, centralConfigPath, nodeConfi
 				&UnifiedLogConsumer{Node: name, Manager: h.LogManager},
 			},
 		},
-		Name: h.t.Name() + "-" + name,
 	}
 	cont, err := testcontainers.GenericContainer(h.ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: req,
@@ -296,8 +295,8 @@ func (h *Harness) WaitForStatus(t *testing.T, nodeName string, check func(*proto
 	start := time.Now()
 	for {
 		if time.Since(start) > WaitTimeout {
-			stdout, _, _ := h.Exec(nodeName, []string{"nylon", "status", "-i", "nylon0", "--json"})
-			h.t.Fatalf("timed out waiting for status predicate in node %s. Current status:\n%s", nodeName, stdout)
+			status, err := h.ReadStatus(nodeName)
+			h.t.Fatalf("timed out waiting for status predicate in node %s; status error: %v; routes: %v", nodeName, err, status.GetRoutes())
 		}
 		status, err := h.ReadStatus(nodeName)
 		if err == nil && check(status) {
@@ -629,7 +628,6 @@ func (h *Harness) StartDNS(name string, ip string, corefile string, zones map[st
 				}
 			}
 		},
-		Name: h.t.Name() + "-" + name,
 	}
 
 	container, err := testcontainers.GenericContainer(h.ctx, testcontainers.GenericContainerRequest{
@@ -647,12 +645,18 @@ func (h *Harness) StartDNS(name string, ip string, corefile string, zones map[st
 	return container
 }
 
-// SetupTestDir creates a directory for the current test run
+// SetupTestDir creates a private directory without replacing previous runs.
 func (h *Harness) SetupTestDir() string {
-	dir := filepath.Join(h.RootDir, "e2e", "runs", h.t.Name())
-	// Clean up previous run
-	os.RemoveAll(dir)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	root := os.Getenv("NYLON_E2E_RUN_ROOT")
+	if root == "" {
+		root = filepath.Join(h.RootDir, "e2e", "runs")
+	}
+	parent := filepath.Join(root, h.t.Name())
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		h.t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(parent, "run-")
+	if err != nil {
 		h.t.Fatal(err)
 	}
 	return dir
@@ -665,7 +669,7 @@ func (h *Harness) WriteConfig(dir, filename string, cfg any) string {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	if err := os.WriteFile(path, data, 0600); err != nil {
 		h.t.Fatal(err)
 	}
 	return path

@@ -23,9 +23,8 @@ var verifyCmd = &cobra.Command{
 
 		var cfg state.CentralCfg
 		if err := yaml.Unmarshal(data, &cfg); err != nil {
-			// FormatError with inclSource=false keeps the offending source line
-			// out of the output; a node config must never echo its private key.
-			fmt.Fprintln(os.Stderr, "Error:", yaml.FormatError(err, false, false))
+			// A decoder error can contain a field value even without the source line.
+			fmt.Fprintln(os.Stderr, "Error: cannot decode central configuration")
 			os.Exit(1)
 		}
 
@@ -44,12 +43,20 @@ var verifyCmd = &cobra.Command{
 				os.Exit(1)
 			}
 			if err := yaml.Unmarshal(nData, &ncfg); err != nil {
-				fmt.Fprintln(os.Stderr, "Error:", yaml.FormatError(err, false, false))
+				fmt.Fprintln(os.Stderr, "Error: cannot decode node configuration")
 				os.Exit(1)
 			}
 			if err := state.NodeConfigValidator(&cfg, &ncfg); err != nil {
 				fmt.Fprintln(os.Stderr, "Error:", err)
 				os.Exit(1)
+			}
+			tunables := state.DefaultRouterTunables()
+			state.ApplyTunablesOverrides(&tunables, ncfg.Tunables)
+			for _, entry := range cfg.GetRouter(ncfg.Id).Prefixes {
+				if _, _, err := entry.Resolve(&ncfg, &tunables); err != nil {
+					fmt.Fprintf(os.Stderr, "Error: prefix %s: %v\n", entry.GetPrefix(), err)
+					os.Exit(1)
+				}
 			}
 		}
 

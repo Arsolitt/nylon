@@ -5,18 +5,44 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"time"
 
 	"github.com/encodeous/nylon/polyamide/ipc"
 	"github.com/encodeous/nylon/protocol"
 )
 
 func SendIPCRequest(itf string, req *protocol.IpcRequest) (*protocol.IpcResponse, error) {
-	conn, err := ipc.UAPIDial(itf)
+	var (
+		conn     net.Conn
+		err      error
+		deadline time.Time
+	)
+	switch req.Request.(type) {
+	case *protocol.IpcRequest_PrefixStatus, *protocol.IpcRequest_PrefixMaintenance:
+		timeout := 5 * time.Second
+		if wait := time.Duration(req.GetPrefixMaintenance().GetWaitNs()); wait > 0 {
+			// Leave room for the daemon to return its own timeout diagnosis.
+			timeout = min(wait, MaxPrefixWait) + time.Second
+		}
+		deadline = time.Now().Add(timeout)
+		conn, err = ipc.UAPIDialTimeout(itf, timeout)
+	default:
+		conn, err = ipc.UAPIDial(itf)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", itf, err)
 	}
 	defer func() { _ = conn.Close() }()
+	return sendIPCRequest(conn, req, deadline)
+}
 
+func sendIPCRequest(conn net.Conn, req *protocol.IpcRequest, deadline time.Time) (*protocol.IpcResponse, error) {
+	if !deadline.IsZero() {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, fmt.Errorf("set IPC deadline: %w", err)
+		}
+	}
 	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
 
 	if _, err := rw.WriteString("get=nylon\n"); err != nil {
@@ -44,7 +70,7 @@ func SendIPCRequest(itf string, req *protocol.IpcRequest) (*protocol.IpcResponse
 
 	resp := &protocol.IpcResponse{}
 	if err := pjUnmarshal.Unmarshal(line, resp); err != nil {
-		return nil, fmt.Errorf("unmarshal response: %w", err)
+		return nil, errors.New("invalid IPC response")
 	}
 	return resp, nil
 }

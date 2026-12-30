@@ -45,14 +45,19 @@ func (n *Nylon) GetNeighIO(neigh state.NodeId) *IOPending {
 }
 
 func (n *Nylon) SendRouteUpdate(neigh state.NodeId, advRoute state.PubRoute) {
-	nio := n.GetNeighIO(neigh)
-	prefix, _ := advRoute.MarshalBinary()
-	nio.Updates[advRoute.Prefix] = &protocol.Ny_Update{
-		RouterId: string(advRoute.NodeId),
-		Prefix:   prefix,
-		Seqno:    uint32(advRoute.Seqno),
-		Metric:   advRoute.Metric,
+	if _, changing := n.urgent.changes[advRoute.Prefix]; changing {
+		return // publish only the final selection, including its withdrawal fence
 	}
+	nio := n.GetNeighIO(neigh)
+	update := n.routeUpdate(advRoute)
+	for _, round := range nio.urgent {
+		if _, ok := round[advRoute.Prefix]; ok {
+			update.Triggered = true
+			round[advRoute.Prefix] = update
+			return
+		}
+	}
+	nio.Updates[advRoute.Prefix] = update
 }
 
 func (n *Nylon) SendAckRetract(neigh state.NodeId, prefix netip.Prefix) {
@@ -121,11 +126,38 @@ func (n *Nylon) UpdateNeighbour(neigh state.NodeId) {
 	PushFullTable(n.RouterState, n, neigh)
 }
 
+// A computation edits a private snapshot, cloning lazily on the first change.
+// Readers never see a partially applied set of exits and blackholes.
+type forwardingBatch struct {
+	*Nylon
+	next *ForwardingTables
+}
+
+func (b *forwardingBatch) writable() *ForwardingTables {
+	if b.next == nil {
+		tables := b.router.Tables.Load()
+		b.next = &ForwardingTables{Forward: tables.Forward.Clone(), Exit: tables.Exit.Clone()}
+	}
+	return b.next
+}
+
+func (b *forwardingBatch) publish() {
+	if b.next != nil {
+		b.router.Tables.Store(b.next)
+	}
+}
+
 func (n *Nylon) TableInsertRoute(prefix netip.Prefix, route state.SelRoute) {
+	b := forwardingBatch{Nylon: n}
+	b.TableInsertRoute(prefix, route)
+	b.publish()
+}
+
+func (b *forwardingBatch) TableInsertRoute(prefix netip.Prefix, route state.SelRoute) {
 	nh := route.Nh
-	tables := n.router.Tables.Load()
-	nf := tables.Forward.Clone()
-	ne := tables.Exit.Clone()
+	n := b.Nylon
+	tables := b.writable()
+	nf, ne := tables.Forward, tables.Exit
 	// A next hop can name a passive client that was removed from the config
 	// while its route is still being installed. Such a node has no WireGuard
 	// peer, so install a blackhole instead of panicking on the lookup.
@@ -136,7 +168,6 @@ func (n *Nylon) TableInsertRoute(prefix netip.Prefix, route state.SelRoute) {
 			Blackhole: true,
 		})
 		ne.Delete(prefix)
-		n.router.Tables.Store(&ForwardingTables{Forward: nf, Exit: ne})
 		return
 	}
 	peer := n.Device.LookupPeer(device.NoisePublicKey(ncfg.PubKey))
@@ -152,16 +183,18 @@ func (n *Nylon) TableInsertRoute(prefix netip.Prefix, route state.SelRoute) {
 	} else {
 		ne.Delete(prefix)
 	}
-	n.router.Tables.Store(&ForwardingTables{Forward: nf, Exit: ne})
 }
 
 func (n *Nylon) TableDeleteRoute(prefix netip.Prefix) {
-	tables := n.router.Tables.Load()
-	nf := tables.Forward.Clone()
-	ne := tables.Exit.Clone()
-	nf.Delete(prefix)
-	ne.Delete(prefix)
-	n.router.Tables.Store(&ForwardingTables{Forward: nf, Exit: ne})
+	b := forwardingBatch{Nylon: n}
+	b.TableDeleteRoute(prefix)
+	b.publish()
+}
+
+func (b *forwardingBatch) TableDeleteRoute(prefix netip.Prefix) {
+	tables := b.writable()
+	tables.Forward.Delete(prefix)
+	tables.Exit.Delete(prefix)
 }
 
 func (n *Nylon) rebindForwardingPeers() {
@@ -213,6 +246,9 @@ type IOPending struct {
 	SeqnoDedup *ttlcache.Cache[state.Source, uint16]
 	Acks       map[netip.Prefix]struct{}
 	Updates    map[netip.Prefix]*protocol.Ny_Update
+	received   map[netip.Prefix]receivedGeneration
+	urgent     [urgentRounds]map[netip.Prefix]*protocol.Ny_Update
+	retryAt    [urgentRounds]time.Time
 }
 
 func (n *Nylon) CleanupRouter() error {
@@ -223,6 +259,7 @@ func (n *Nylon) CleanupRouter() error {
 
 func (n *Nylon) GcRouter() error {
 	RunGC(n.RouterState, n)
+	n.gcUrgent(time.Now())
 	for id := range n.router.IO {
 		if n.RouterState.GetNeighbour(id) == nil {
 			delete(n.router.IO, id)
@@ -362,10 +399,14 @@ func (n *Nylon) checkNeigh(id state.NodeId) bool {
 }
 
 func (n *Nylon) checkPrefix(prefix netip.Prefix) bool {
-	for _, p := range n.GetPrefixes() {
-		if p == prefix {
-			return true
+	if n.knownPrefixes == nil {
+		for _, p := range n.GetPrefixes() {
+			if p == prefix {
+				return true
+			}
 		}
+	} else if _, known := n.knownPrefixes[prefix]; known {
+		return true
 	}
 	// dynamic prefixes (design §4.6) exist only in the announcing node's
 	// view; accept them when they fall inside a centrally-declared range
@@ -428,22 +469,23 @@ func (n *Nylon) routerHandleRouteUpdates(node state.NodeId, updates []*protocol.
 		if _, ok := applied[prefix]; ok {
 			flush()
 		}
+		adv := state.PubRoute{
+			Source: state.Source{NodeId: state.NodeId(update.RouterId), Prefix: prefix},
+			FD:     state.FD{Seqno: uint16(update.Seqno), Metric: update.Metric},
+		}
+		if !n.acceptRouteUpdate(node, adv, update) {
+			continue
+		}
 		if applied == nil {
 			applied = make(map[netip.Prefix]struct{})
 		}
-		HandleNeighbourUpdate(n.RouterState, n, node, state.PubRoute{
-			Source: state.Source{
-				NodeId: state.NodeId(update.RouterId),
-				Prefix: prefix,
-			},
-			FD: state.FD{
-				Seqno:  uint16(update.Seqno),
-				Metric: update.Metric,
-			},
-		})
+		HandleNeighbourUpdate(n.RouterState, n, node, adv)
 		applied[prefix] = struct{}{}
 	}
 	flush()
+	if n.hasUrgent() {
+		n.flushUrgent()
+	}
 	return nil
 }
 
@@ -521,24 +563,28 @@ func (n *Nylon) flushIO() error {
 							HopCount: uint32(nio.SeqnoReq[seqR].V2),
 						},
 					}}
-					if tLength != 0 && tLength+proto.Size(req) >= n.SafeMTU {
+					// Include the repeated field tag and length prefix.
+					size := proto.Size(req) + 4
+					if tLength != 0 && tLength+size > n.SafeMTU {
 						goto send
 					}
 					seqnoKeys = append(seqnoKeys, seqR)
 					bundle.Packets = append(bundle.Packets, req)
-					tLength += proto.Size(req)
+					tLength += size
 				}
 
 				for id, update := range nio.Updates {
 					req := &protocol.Ny{Type: &protocol.Ny_RouteOp{
 						RouteOp: update,
 					}}
-					if tLength != 0 && tLength+proto.Size(req) >= n.SafeMTU {
+					// Include the repeated field tag and length prefix.
+					size := proto.Size(req) + 4
+					if tLength != 0 && tLength+size > n.SafeMTU {
 						goto send
 					}
 					updateKeys = append(updateKeys, id)
 					bundle.Packets = append(bundle.Packets, req)
-					tLength += proto.Size(req)
+					tLength += size
 				}
 
 				for prefix := range nio.Acks {
@@ -548,12 +594,14 @@ func (n *Nylon) flushIO() error {
 							Prefix: prefixBytes,
 						},
 					}}
-					if tLength != 0 && tLength+proto.Size(req) >= n.SafeMTU {
+					// Include the repeated field tag and length prefix.
+					size := proto.Size(req) + 4
+					if tLength != 0 && tLength+size > n.SafeMTU {
 						goto send
 					}
 					ackKeys = append(ackKeys, prefix)
 					bundle.Packets = append(bundle.Packets, req)
-					tLength += proto.Size(req)
+					tLength += size
 				}
 
 				if tLength == 0 {

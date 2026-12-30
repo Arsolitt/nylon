@@ -137,16 +137,15 @@ func dispatchResult[T any](n *Nylon, ctx context.Context, fn func() T) (T, error
 	}
 }
 
-func (n *Nylon) statusSnapshot(ctx context.Context) (*protocol.StatusResponse, error) {
-	return dispatchResult(n, ctx, func() *protocol.StatusResponse {
-		return handleStatus(n, &protocol.StatusRequest{}).GetStatus()
-	})
+type metricsSnapshot struct {
+	status *protocol.StatusResponse
+	health state.HealthStats
 }
 
 func (n *Nylon) handleReady(logger *slog.Logger, w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), observabilityTimeout)
 	defer cancel()
-	if _, err := n.statusSnapshot(ctx); err != nil {
+	if _, err := dispatchResult(n, ctx, func() struct{} { return struct{}{} }); err != nil {
 		// only surface state transitions, not every failed probe
 		if n.readyLast.Swap(false) {
 			logger.Warn("readiness failed", "error", err)
@@ -166,7 +165,12 @@ func (n *Nylon) handleReady(logger *slog.Logger, w http.ResponseWriter, r *http.
 func (n *Nylon) handleMetrics(logger *slog.Logger, w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), observabilityTimeout)
 	defer cancel()
-	status, err := n.statusSnapshot(ctx)
+	snapshot, err := dispatchResult(n, ctx, func() metricsSnapshot {
+		return metricsSnapshot{
+			status: handleStatus(n, &protocol.StatusRequest{}).GetStatus(),
+			health: n.healthStats(),
+		}
+	})
 	if err != nil {
 		logger.Debug("metrics snapshot failed", "error", err)
 		http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
@@ -179,8 +183,9 @@ func (n *Nylon) handleMetrics(logger *slog.Logger, w http.ResponseWriter, r *htt
 		bufferStats = n.Device.MessageBufferStats()
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	writePrometheusMetrics(w, status, sendErrors, bufferStats)
+	writePrometheusMetrics(w, snapshot.status, sendErrors, bufferStats)
 	perfMetrics := promtext.New(w)
+	writeHealthMetrics(perfMetrics, snapshot.status.PrefixHealth, snapshot.health)
 	for _, sample := range perf.Snapshot() {
 		perfMetrics.Metric(sample.Name, sample.Help, sample.Type, sample.Labels, sample.Value)
 	}
@@ -297,6 +302,40 @@ func writePrometheusMetrics(w io.Writer, status *protocol.StatusResponse, sendEr
 			float64(route.GetSwitches()))
 		writeRouteSwitchMetrics(metrics, pub.GetSource().GetPrefix(), route.GetSwitchStats())
 	}
+}
+
+func writeHealthMetrics(metrics *promtext.Writer, rows []*protocol.PrefixHealth, stats state.HealthStats) {
+	metrics.Metric("nylon_health_checks_in_flight", "Physical prefix checks currently running.", "gauge", nil, float64(stats.InFlight))
+	metrics.Metric("nylon_health_checks_scheduler_timeouts_total", "Prefix checks that timed out waiting for capacity.", "counter", nil, float64(stats.SchedulerTimeouts))
+
+	// One physical check can update multiple logical prefixes.
+	for _, kind := range slices.Sorted(maps.Keys(stats.Durations)) {
+		h := stats.Durations[kind]
+		labels := map[string]string{"type": kind}
+		metrics.Metric("nylon_prefix_health_checks_total", "Completed physical prefix checks.", "counter", labels, float64(h.Count))
+		metrics.Histogram("nylon_prefix_health_check_duration_seconds", "Duration of completed physical prefix checks in seconds.",
+			labels, state.HealthBucketSeconds[:], h.Buckets, h.Count, h.Sum)
+	}
+
+	for _, row := range rows {
+		labels := map[string]string{"prefix": row.Prefix, "type": row.Type}
+		metrics.Metric("nylon_prefix_health_advertised", "Whether this local prefix is advertised.", "gauge", labels, healthFlag(row.Advertised))
+		metrics.Metric("nylon_prefix_health_admin_withdrawn", "Whether the administrator has withdrawn this prefix.", "gauge", labels, healthFlag(row.AdminWithdrawn))
+		metrics.Metric("nylon_prefix_health_consecutive_failures", "Consecutive failed checks.", "gauge", labels, float64(row.ConsecutiveFailures))
+		metrics.Metric("nylon_prefix_health_consecutive_successes", "Consecutive successful checks.", "gauge", labels, float64(row.ConsecutiveSuccesses))
+		metrics.Metric("nylon_prefix_health_transitions_total", "Health state changes for this prefix.", "counter", labels, float64(row.Transitions))
+		metrics.Metric("nylon_prefix_health_withdrawals_total", "Local advertisement withdrawals.", "counter", labels, float64(row.Withdrawals))
+		metrics.Metric("nylon_prefix_health_last_success_timestamp_seconds", "Unix time of the last successful check, or zero if none.", "gauge", labels, float64(row.LastSuccessUnix))
+		labels["status"] = row.Status
+		metrics.Metric("nylon_prefix_health_status", "Current health state, independent of administrative withdrawal.", "gauge", labels, 1)
+	}
+}
+
+func healthFlag(value bool) float64 {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 const routeSwitchDeltaBucketHelp = "Committed route switches by metric delta (old-new, microseconds), cumulative buckets. Switches from an infinite (lost) old metric are excluded."

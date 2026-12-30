@@ -41,11 +41,14 @@ func setupDebugging(log *slog.Logger, opts state.NylonOptions) (cleanup func()) 
 	return cleanup
 }
 
-// formatNodeConfigError renders a node-config YAML parse error without the
-// offending source line: the node config holds the private key, which must not
-// be echoed to logs or the terminal.
-func formatNodeConfigError(err error) error {
-	return fmt.Errorf("failed to parse node config: %s", yaml.FormatError(err, false, false))
+// Even without a source excerpt, YAML conversion errors may quote a private
+// key, an argument or a URL. Only expose the location of the error.
+func configParseError(kind string, err error) error {
+	var line, column int
+	if _, scanErr := fmt.Sscanf(yaml.FormatError(err, false, false), "[%d:%d]", &line, &column); scanErr == nil {
+		return fmt.Errorf("cannot parse %s config at %d:%d", kind, line, column)
+	}
+	return fmt.Errorf("cannot parse %s config", kind)
 }
 
 func readCentralConfig(ctx context.Context, centralPath, nodePath string, tunables *state.RouterTunables) (*state.CentralCfg, error) {
@@ -67,7 +70,7 @@ func readCentralConfig(ctx context.Context, centralPath, nodePath string, tunabl
 
 		err = yaml.Unmarshal(file, &nodeCfg)
 		if err != nil {
-			return nil, formatNodeConfigError(err)
+			return nil, configParseError("node", err)
 		}
 
 		if nodeCfg.Dist == nil {
@@ -100,7 +103,7 @@ func readCentralConfig(ctx context.Context, centralPath, nodePath string, tunabl
 	} else {
 		err = yaml.Unmarshal(file, &centralCfg)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse central config: %s", yaml.FormatError(err, false, false))
+			return nil, configParseError("central", err)
 		}
 	}
 	return &centralCfg, nil
@@ -114,7 +117,7 @@ func readNodeConfig(nodePath string) (*state.LocalCfg, error) {
 	}
 	err = yaml.Unmarshal(file, &nodeCfg)
 	if err != nil {
-		return nil, formatNodeConfigError(err)
+		return nil, configParseError("node", err)
 	}
 	return &nodeCfg, nil
 }

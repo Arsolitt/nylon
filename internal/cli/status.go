@@ -88,6 +88,11 @@ func renderStatus(s *protocol.StatusResponse, opts statusRenderOptions) {
 		fmt.Println()
 	}
 
+	if len(s.PrefixHealth) > 0 {
+		printPrefixHealth(p, s.PrefixHealth)
+		fmt.Println()
+	}
+
 	fmt.Println(p.header("peers"))
 	if len(s.Neighbours) == 0 {
 		fmt.Println("  " + p.muted("none"))

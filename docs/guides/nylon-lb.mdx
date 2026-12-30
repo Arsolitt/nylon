@@ -9,6 +9,10 @@ sidebar:
 
 `nylon-lb` owns no datapath. Forwarding happens in the node's existing network stack; the controller only allocates addresses, and the speaker only makes the mesh aware of them.
 
+:::caution
+Keep [health-managed VIPs](/reference/dynamic-prefixes#k3s-api-vip) outside every `nylon-lb` pool. The speaker manages both addresses and announcement files for its Services. Do not have a second writer or address manager for the same VIP on a node.
+:::
+
 ## Architecture
 
 One binary contains two components that you can enable and disable independently:

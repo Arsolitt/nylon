@@ -2,13 +2,14 @@ package core
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/encodeous/nylon/log"
@@ -17,134 +18,56 @@ import (
 )
 
 const (
-	// dynamicPrefixDebounce is how long the prefixes.d watcher waits after the
-	// last filesystem event before rescanning the directory (design §4.5).
 	dynamicPrefixDebounce = 250 * time.Millisecond
-
-	// dynamicPrefixRetryInitial and dynamicPrefixRetryMax bound the backoff
-	// used while the shared dispatch channel is full, so a rescan is delayed
-	// rather than lost.
-	dynamicPrefixRetryInitial = 100 * time.Millisecond
-	dynamicPrefixRetryMax     = 5 * time.Second
+	dynamicPrefixRetry    = time.Second
+	// Repair lost events and watches still attached to a replaced inode.
+	dynamicPrefixReconcile = 5 * time.Second
 )
 
-// dynPrefixFile is the on-disk schema (design §4.2) of one prefixes.d file.
 type dynPrefixFile struct {
-	Version  int              `json:"version"` // must be 1
-	Prefixes []dynPrefixEntry `json:"prefixes"`
+	Version  int               `json:"version"`
+	Prefixes []json.RawMessage `json:"prefixes"`
 }
 
-// dynPrefixEntry mirrors the health-config structs in state/prefix_health.go.
-type dynPrefixEntry struct {
-	Type        string  `json:"type"`                   // static | ping | http
-	Prefix      string  `json:"prefix"`                 // netip.ParsePrefix, must be masked
-	Metric      *uint32 `json:"metric,omitempty"`       // static: value; ping/http: override
-	Addr        string  `json:"addr,omitempty"`         // ping only
-	MaxFailures *int    `json:"max_failures,omitempty"` // ping only
-	Delay       string  `json:"delay,omitempty"`        // ping/http; Go duration string
-	BindIf      string  `json:"bind_if,omitempty"`      // ping only
-	URL         string  `json:"url,omitempty"`          // http only
-}
-
-// parseDynamicPrefixFile converts one prefixes.d file into health wrappers.
-// Structural problems (JSON syntax error, unsupported version) skip the whole
-// file and are returned as errors; per-entry problems skip only that entry.
+// Decode each entry separately: even a field of the wrong JSON type must not
+// withdraw unrelated prefixes. Never log raw decoder errors or probe inputs.
 func parseDynamicPrefixFile(name string, data []byte) ([]state.PrefixHealthWrapper, []error) {
 	var file dynPrefixFile
 	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, []error{fmt.Errorf("%s: skipping file: %w", name, err)}
+		return nil, []error{fmt.Errorf("%s: skipping file: invalid JSON document", name)}
 	}
 	if file.Version != 1 {
 		return nil, []error{fmt.Errorf("%s: skipping file: unsupported version %d", name, file.Version)}
 	}
+	if file.Prefixes == nil {
+		return nil, []error{fmt.Errorf("%s: skipping file: expected prefixes array", name)}
+	}
 	entries := make([]state.PrefixHealthWrapper, 0, len(file.Prefixes))
 	var errs []error
-	for i, entry := range file.Prefixes {
-		wrapper, err := entry.toWrapper()
+	for i, raw := range file.Prefixes {
+		entry, err := state.DecodeHealthJSON(raw)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: entry %d: %w", name, i, err))
-			continue
+			errs = append(errs, fmt.Errorf("%s: entry %d: invalid prefix health configuration", name, i))
+			// An identifiable bad check must still win over a later static
+			// duplicate, including one in the same file.
+			var key struct {
+				Prefix netip.Prefix `json:"prefix"`
+			}
+			if json.Unmarshal(raw, &key) != nil || !key.Prefix.IsValid() {
+				continue
+			}
+			entry = state.PrefixHealthWrapper{PrefixHealth: state.InvalidPrefixHealth{Prefix: key.Prefix.Masked()}}
 		}
-		entries = append(entries, wrapper)
+		entries = append(entries, entry)
 	}
 	return entries, errs
 }
 
-func (e dynPrefixEntry) toWrapper() (state.PrefixHealthWrapper, error) {
-	prefix, err := netip.ParsePrefix(e.Prefix)
-	if err != nil {
-		return state.PrefixHealthWrapper{}, fmt.Errorf("invalid prefix %q: %w", e.Prefix, err)
-	}
-	if prefix != prefix.Masked() {
-		return state.PrefixHealthWrapper{}, fmt.Errorf("prefix %s has host bits set", prefix)
-	}
-	switch e.Type {
-	case "static":
-		var metric uint32
-		if e.Metric != nil {
-			metric = *e.Metric
-		}
-		return state.PrefixHealthWrapper{PrefixHealth: &state.StaticPrefixHealth{
-			Prefix: prefix,
-			Metric: metric,
-		}}, nil
-	case "ping":
-		if e.Addr == "" {
-			return state.PrefixHealthWrapper{}, errors.New(`ping entry requires "addr"`)
-		}
-		addr, err := netip.ParseAddr(e.Addr)
-		if err != nil {
-			return state.PrefixHealthWrapper{}, fmt.Errorf("invalid addr %q: %w", e.Addr, err)
-		}
-		delay, err := parseDynDelay(e.Delay)
-		if err != nil {
-			return state.PrefixHealthWrapper{}, err
-		}
-		return state.PrefixHealthWrapper{PrefixHealth: &state.PingPrefixHealth{
-			Prefix:      prefix,
-			Addr:        addr,
-			MaxFailures: e.MaxFailures,
-			Delay:       delay,
-			BindIf:      e.BindIf,
-			Metric:      e.Metric,
-		}}, nil
-	case "http":
-		if e.URL == "" {
-			return state.PrefixHealthWrapper{}, errors.New(`http entry requires "url"`)
-		}
-		delay, err := parseDynDelay(e.Delay)
-		if err != nil {
-			return state.PrefixHealthWrapper{}, err
-		}
-		return state.PrefixHealthWrapper{PrefixHealth: &state.HTTPPrefixHealth{
-			Prefix: prefix,
-			URL:    e.URL,
-			Delay:  delay,
-			Metric: e.Metric,
-		}}, nil
-	default:
-		return state.PrefixHealthWrapper{}, fmt.Errorf("unknown type %q", e.Type)
-	}
-}
-
-func parseDynDelay(value string) (*time.Duration, error) {
-	if value == "" {
-		return nil, nil
-	}
-	delay, err := time.ParseDuration(value)
-	if err != nil {
-		return nil, fmt.Errorf("invalid delay %q: %w", value, err)
-	}
-	return &delay, nil
-}
-
-// scanDynamicPrefixDir returns the union of valid entries from all *.json
-// files in dir, in lexicographic filename order. A duplicate prefix across
-// files keeps the entry from the earlier file (design §4.4).
-func scanDynamicPrefixDir(log *slog.Logger, dir string) []state.PrefixHealthWrapper {
+// os.ReadDir returns lexicographic filename order; first declaration wins.
+func scanDynamicPrefixDir(logger *slog.Logger, dir string) []state.PrefixHealthWrapper {
 	dirents, err := os.ReadDir(dir)
 	if err != nil {
-		log.Error("cannot read dynamic prefixes dir", "dir", dir, "error", err)
+		logger.Error("cannot read dynamic prefixes dir", "dir", dir, "error", err)
 		return nil
 	}
 	var result []state.PrefixHealthWrapper
@@ -153,20 +76,27 @@ func scanDynamicPrefixDir(log *slog.Logger, dir string) []state.PrefixHealthWrap
 		if dirent.IsDir() || !strings.HasSuffix(dirent.Name(), ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, dirent.Name()))
+		path := filepath.Join(dir, dirent.Name())
+		// In particular, never open a named pipe for a blocking read.
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			logger.Error("dynamic prefix file is unavailable or not regular", "file", dirent.Name(), "error", err)
+			continue
+		}
+		data, err := os.ReadFile(path)
 		if err != nil {
-			log.Error("cannot read dynamic prefix file", "file", dirent.Name(), "error", err)
+			logger.Error("cannot read dynamic prefix file", "file", dirent.Name(), "error", err)
 			continue
 		}
 		entries, errs := parseDynamicPrefixFile(dirent.Name(), data)
 		for _, parseErr := range errs {
-			log.Error("invalid dynamic prefix file", "error", parseErr)
+			logger.Error("invalid dynamic prefix file", "error", parseErr)
 		}
 		for _, entry := range entries {
 			prefix := entry.GetPrefix()
 			if keptFrom, dup := seen[prefix]; dup {
-				log.Warn("duplicate dynamic prefix across files; keeping the entry from the earlier file",
-					"prefix", prefix.String(), "kept_from", keptFrom, "dropped_from", dirent.Name())
+				logger.Warn("duplicate dynamic prefix; keeping the first entry",
+					"prefix", prefix, "kept_from", keptFrom, "dropped_from", dirent.Name())
 				continue
 			}
 			seen[prefix] = dirent.Name()
@@ -176,28 +106,40 @@ func scanDynamicPrefixDir(log *slog.Logger, dir string) []state.PrefixHealthWrap
 	return result
 }
 
-// loadDynamicPrefixesDir rescans the dynamic prefixes directory into
-// n.dynamicPrefixes.
 func (n *Nylon) loadDynamicPrefixesDir() {
 	n.dynamicPrefixes = scanDynamicPrefixDir(n.Log.With("module", log.ScopePrefixes), n.DynamicPrefixesDir)
 }
 
-// injectDynamicPrefixes appends the local dynamic prefixes to the local
-// node's entry in cfg. Prefixes already present in the central config win
-// (design §4.4). A nil local node entry is a no-op.
 func (n *Nylon) injectDynamicPrefixes(cfg *state.CentralCfg) {
 	node := cfg.TryGetNode(n.Id)
-	if node == nil {
+	if node == nil || len(n.dynamicPrefixes) == 0 {
 		return
 	}
+	// Passive peers share our local advertisement table. Remote routers and
+	// unattached clients do not: an exact match there may be intentional anycast.
 	central := make(map[netip.Prefix]struct{}, len(node.Prefixes))
-	for _, existing := range node.Prefixes {
-		central[existing.GetPrefix()] = struct{}{}
+	reserve := func(owner *state.NodeCfg) {
+		for _, existing := range owner.Prefixes {
+			central[existing.GetPrefix().Masked()] = struct{}{}
+		}
+		for _, addr := range owner.Addresses {
+			if addr.IsValid() {
+				central[state.AddrToPrefix(addr)] = struct{}{}
+			}
+		}
+	}
+	reserve(node)
+	if len(cfg.Clients) != 0 {
+		for _, peer := range cfg.GetPeers(n.Id) {
+			if cfg.IsClient(peer) {
+				reserve(cfg.TryGetNode(peer))
+			}
+		}
 	}
 	for _, entry := range n.dynamicPrefixes {
 		prefix := entry.GetPrefix()
 		if _, ok := central[prefix]; ok {
-			n.Log.With("module", log.ScopePrefixes).Error("dynamic prefix conflicts with central config; rejecting entry", "prefix", prefix.String())
+			n.Log.With("module", log.ScopePrefixes).Error("dynamic prefix conflicts with central config; rejecting entry", "prefix", prefix)
 			continue
 		}
 		central[prefix] = struct{}{}
@@ -205,99 +147,118 @@ func (n *Nylon) injectDynamicPrefixes(cfg *state.CentralCfg) {
 	}
 }
 
-// dispatchDynamicPrefixRescan queues one rescan of the dynamic prefixes
-// directory and a re-apply of the pristine central config on the main loop.
-// The dispatch channel is shared, so a full channel is retried with bounded
-// backoff instead of dropping the rescan; it returns once the closure is
-// queued or the nylon context is cancelled.
-func (n *Nylon) dispatchDynamicPrefixRescan(dpLog *slog.Logger) {
-	rescan := func() error {
-		n.loadDynamicPrefixesDir()
-		if n.centralCfgPristine != nil {
-			if _, err := n.ApplyCentralConfig(n.centralCfgPristine); err != nil {
-				dpLog.Warn("dynamic prefix re-apply incomplete; will retry on next event", "error", err)
-			}
-		}
-		return nil // never cancels the main loop
+// Only one dispatch can be outstanding. While dispatch is busy the watcher
+// replaces its pending snapshot, without blocking event processing.
+type dynamicPrefixUpdates struct {
+	latest atomic.Pointer[[]state.PrefixHealthWrapper]
+	last   *[]state.PrefixHealthWrapper // watcher goroutine only
+	stale  []state.PrefixHealthWrapper  // identity marker, distinct from an empty directory
+}
+
+func (u *dynamicPrefixUpdates) publish(entries []state.PrefixHealthWrapper) bool {
+	if u.last != nil && reflect.DeepEqual(*u.last, entries) {
+		return false
 	}
-	backoff := dynamicPrefixRetryInitial
-	for {
-		select {
-		case n.DispatchChannel <- rescan:
-			return
-		case <-n.Context.Done():
-			return
-		default:
-		}
-		dpLog.Debug("dispatch channel full; retrying dynamic prefix rescan", "retry_in", backoff)
-		wait := time.NewTimer(backoff)
-		select {
-		case <-n.Context.Done():
-			wait.Stop()
-			return
-		case <-wait.C:
-		}
-		backoff = min(backoff*2, dynamicPrefixRetryMax)
+	u.last = &entries
+	return u.latest.Swap(&entries) == nil
+}
+
+// Do not dispatch a known-obsolete advertisement during the debounce window.
+// Preserve the queued callback so the next scan can reuse it if still pending.
+func (u *dynamicPrefixUpdates) invalidate() {
+	if u.last != nil && u.latest.CompareAndSwap(u.last, &u.stale) {
+		u.last = nil
 	}
 }
 
-// watchDynamicPrefixes watches dir for changes and, after a debounce,
-// rescans it and re-applies the pristine central config (which re-injects the
-// fresh dynamic set) on the main loop. Must run as its own goroutine; exits
-// when the nylon context is cancelled, the watched directory is removed, or
-// the watcher cannot be created (design §4.5).
+func (u *dynamicPrefixUpdates) apply(n *Nylon) error {
+	entries := u.latest.Swap(nil)
+	if entries != &u.stale && n.Context.Err() == nil {
+		n.applyDynamicPrefixes(*entries)
+	}
+	return nil
+}
+
 func (n *Nylon) watchDynamicPrefixes(dir string) {
-	dpLog := n.Log.With("module", log.ScopePrefixes)
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		dpLog.Error("cannot create dynamic prefixes watcher; feature disabled", "error", err)
-		return
-	}
-	defer func() { _ = watcher.Close() }()
-	if err := watcher.Add(dir); err != nil {
-		dpLog.Error("cannot watch dynamic prefixes dir; feature disabled", "dir", dir, "error", err)
-		return
-	}
-	dpLog.Info("watching dynamic prefixes dir", "dir", dir)
+	n.runDynamicPrefixWatcher(dir, fsnotify.NewWatcher)
+}
 
-	// inotify does not replay files that appeared before Add; one rescan after
-	// the watch is registered closes the startup race for one-shot writers.
-	n.dispatchDynamicPrefixRescan(dpLog)
-
-	var timer *time.Timer
-	defer func() {
-		if timer != nil {
-			timer.Stop()
+func (n *Nylon) runDynamicPrefixWatcher(dir string, open func() (*fsnotify.Watcher, error)) {
+	logger := n.Log.With("module", log.ScopePrefixes)
+	dir = filepath.Clean(dir)
+	var updates dynamicPrefixUpdates
+	apply := func() error { return updates.apply(n) }
+	var dispatch chan<- func() error
+	var watcher *fsnotify.Watcher
+	var watched os.FileInfo
+	var events <-chan fsnotify.Event
+	var failures <-chan error
+	closeWatch := func() {
+		if watcher != nil {
+			_ = watcher.Close()
+			watcher, watched, events, failures = nil, nil, nil, nil
 		}
-	}()
+	}
+	defer closeWatch()
+
+	// Poll even when the path or notification backend is unavailable. A missing
+	// directory is an empty snapshot, never a reason to keep stale routes.
+	reconcile := time.NewTimer(0)
+	defer reconcile.Stop()
+	var debounce <-chan time.Time
 	for {
-		var fire <-chan time.Time
-		if timer != nil {
-			fire = timer.C
-		}
 		select {
 		case <-n.Context.Done():
 			return
-		case <-fire:
-			timer = nil
-			n.dispatchDynamicPrefixRescan(dpLog)
-		case event, ok := <-watcher.Events:
-			if !ok {
-				return
+		case dispatch <- apply:
+			dispatch = nil
+			continue
+		case event, ok := <-events:
+			updates.invalidate()
+			if !ok || (event.Has(fsnotify.Remove|fsnotify.Rename) && filepath.Clean(event.Name) == dir) {
+				closeWatch()
+			} else {
+				// Bound the delay even if a writer produces events continuously.
+				if debounce == nil {
+					debounce = time.After(dynamicPrefixDebounce)
+				}
+				continue
 			}
-			if event.Has(fsnotify.Remove) && filepath.Clean(event.Name) == filepath.Clean(dir) {
-				dpLog.Error("dynamic prefixes dir removed; watcher stopped", "dir", dir)
-				return
+		case err, ok := <-failures:
+			updates.invalidate()
+			if ok {
+				logger.Error("dynamic prefixes watcher error", "error", err)
 			}
-			if timer != nil {
-				timer.Stop()
+			closeWatch()
+		case <-reconcile.C:
+		case <-debounce:
+		}
+		debounce = nil
+		info, err := os.Stat(dir)
+		if watcher != nil && (err != nil || !os.SameFile(info, watched)) {
+			closeWatch()
+		}
+		if watcher == nil && err == nil && info.IsDir() {
+			watcher, err = open()
+			if err == nil {
+				err = watcher.Add(dir)
 			}
-			timer = time.NewTimer(dynamicPrefixDebounce)
-		case err, ok := <-watcher.Errors:
-			if !ok {
-				return
+			if err != nil {
+				logger.Error("cannot watch dynamic prefixes dir; polling", "dir", dir, "error", err)
+				closeWatch()
+			} else {
+				watched, events, failures = info, watcher.Events, watcher.Errors
 			}
-			dpLog.Error("dynamic prefixes watcher error", "error", err)
+		}
+		// Scan after Add to catch one-shot writers during startup or recovery.
+		entries := scanDynamicPrefixDir(logger, dir)
+		if updates.publish(entries) {
+			dispatch = n.DispatchChannel
+		}
+		if watcher == nil {
+			reconcile.Reset(dynamicPrefixRetry)
+		} else {
+			reconcile.Reset(dynamicPrefixReconcile)
 		}
 	}
 }

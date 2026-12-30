@@ -451,7 +451,15 @@ func isHeldRouteAfterLinkCheck(route state.SelRoute, hasLink bool, connectedNeig
 }
 
 func ComputeRoutes(s *state.RouterState, r Router) {
-	newTable := make(map[netip.Prefix]state.SelRoute)
+	var changes map[netip.Prefix]urgentChange
+	n, native := r.(*Nylon)
+	if native {
+		batch := &forwardingBatch{Nylon: n}
+		r = batch
+		changes = n.urgent.changes
+		defer batch.publish()
+	}
+	newTable := make(map[netip.Prefix]state.SelRoute, len(s.Routes))
 	now := time.Now()
 	if s.RouteLostAt == nil {
 		s.RouteLostAt = make(map[netip.Prefix]time.Time)
@@ -517,7 +525,11 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 	// In order to avoid routing loops, we pick the second option. Here, we will re-introduce held routes
 
 	for prefix, route := range s.Routes {
-		if isHeldRouteWithInfo(s, route, neighById[route.Nh], connectedNeighs) {
+		// An explicitly removed local origin can still have outstanding
+		// advertisements. Keep its exact drop until ACKs or expiry, too.
+		localHold := native && route.Nh == s.Id && route.Metric == state.INF &&
+			n.urgent.fences[prefix].origin == s.Id && isHeldRouteAfterLinkCheck(route, true, connectedNeighs)
+		if localHold || isHeldRouteWithInfo(s, route, neighById[route.Nh], connectedNeighs) {
 			route.Metric = state.INF
 			newTable[prefix] = route
 		}
@@ -541,6 +553,11 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 		if route.Metric == state.INF || route.Nh == s.Id {
 			continue
 		}
+		if changes[prefix].lost {
+			delete(s.RouteLostAt, prefix)
+			delete(s.RouteChallenger, prefix)
+			continue
+		}
 		info := neighById[route.Nh]
 		if info == nil {
 			continue
@@ -549,7 +566,7 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 		adv, ok := info.neigh.Routes[prefix]
 		if ok && adv.Metric != state.INF {
 			total := AddMetric(cost, adv.Metric)
-			if total == state.INF || !checkFeasibility(s, adv.PubRoute) {
+			if total == state.INF || adv.NodeId == s.Id || !checkFeasibility(s, adv.PubRoute) {
 				delete(s.RouteLostAt, prefix) // unfeasible: RFC 8966 immediate unselect
 				continue
 			}
@@ -593,6 +610,14 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 			advMetric = state.INFM / 2
 		} else if adv.MetricFn != nil {
 			advMetric = adv.MetricFn()
+		}
+		if advMetric == state.INF {
+			if _, seeded := newTable[prefix]; seeded {
+				continue // an unavailable local service cannot displace a backup
+			}
+			if previous, ok := s.Routes[prefix]; ok && previous.Metric != state.INF {
+				continue // retract the old identity in the loss pass if needed
+			}
 		}
 		newTable[prefix] = state.SelRoute{
 			PubRoute: state.PubRoute{
@@ -655,8 +680,10 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 
 			//   *  a route with infinite metric (a retracted route) is never
 			//      selected;
-			if totalCost == state.INF {
-				continue // ignored
+			if totalCost == state.INF || adv.NodeId == s.Id {
+				// A reflected local origin cannot be an alternate path, even
+				// after restart or source GC erased our feasibility distance.
+				continue
 			}
 
 			fd := state.FD{
@@ -676,6 +703,17 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 			//   *  an unfeasible route is never selected.
 			if !checkFeasibility(s, adv.PubRoute) {
 				continue // ignored
+			}
+
+			// The withdrawn identity is no longer an incumbent. Compare all
+			// feasible paths from scratch, including a replacement advertised
+			// by that same next hop, without applying a switch floor to it.
+			if changes[prefix].lost {
+				if !exists || newRoute.Metric < oldRoute.Metric ||
+					(newRoute.Metric == oldRoute.Metric && directOriginHops(newRoute) > directOriginHops(oldRoute)) {
+					newTable[prefix] = newRoute
+				}
+				continue
 			}
 
 			// Refresh the current winner for this recomputation. This keeps a
@@ -774,8 +812,9 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 			oldRoute.NodeId != newRoute.NodeId ||
 			oldRoute.Seqno != newRoute.Seqno ||
 			metricDelta > int64(s.LargeChangeThreshold) && newRoute.Metric != state.INF {
-			// criteria met, send update
-			updateFeasibility(s, newRoute.PubRoute)
+			if newRoute.Metric != state.INF {
+				updateFeasibility(s, newRoute.PubRoute)
+			}
 			r.RouterEvent(log.EventMajorRouteChange, "major change", "prefix", prefix, "old", oldRoute, "new", newRoute)
 			r.BroadcastSendRouteUpdate(newRoute.PubRoute)
 		}
@@ -854,6 +893,9 @@ func ComputeRoutes(s *state.RouterState, r Router) {
 		}
 	}
 
+	if len(changes) != 0 {
+		n.queueUrgent(newTable, now)
+	}
 	s.Routes = newTable // update the route table
 }
 
@@ -927,13 +969,13 @@ func SolveStarvation(router *state.RouterState, r Router) {
 // later. An infinite incumbent or challenger skips the floor: failover and
 // black-hole recovery stay immediate.
 func ShouldSwitch(curRoute state.SelRoute, newRoute state.SelRoute, tunable *state.RouterTunables) bool {
+	if curRoute.Metric == state.INF || newRoute.Metric == state.INF {
+		return newRoute.Metric != state.INF
+	}
 	curMetric := float64(curRoute.Metric)
 	newMetric := float64(newRoute.Metric)
 	if newMetric*tunable.LinkSwitchDeadband > curMetric {
 		return false
-	}
-	if curRoute.Metric == state.INF || newRoute.Metric == state.INF {
-		return true
 	}
 	return int64(curRoute.Metric)-int64(newRoute.Metric) >= int64(tunable.RouteSwitchMinImprovement)
 }

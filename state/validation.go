@@ -105,6 +105,9 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 	if err := validateTunablesOverrides(node.Tunables); err != nil {
 		return err
 	}
+	if err := validateLocalHealth(node); err != nil {
+		return err
+	}
 	if node.ObservabilityAddr != "" {
 		if _, _, err := net.SplitHostPort(node.ObservabilityAddr); err != nil {
 			return fmt.Errorf("observability address must be a valid host:port: %v", err)
@@ -114,9 +117,8 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 		if node.Dist.Key == (NyPublicKey{}) {
 			return fmt.Errorf("dist.key must not be empty")
 		}
-		_, err := url.Parse(node.Dist.Url)
-		if err != nil {
-			return err
+		if _, err := url.Parse(node.Dist.Url); err != nil {
+			return fmt.Errorf("invalid distribution URL")
 		}
 	}
 	if len(node.DnsResolvers) != 0 {
@@ -144,6 +146,7 @@ func NodeConfigValidator(central *CentralCfg, node *LocalCfg) error {
 		if node.NoTun && (len(centralNode.Addresses) != 0 || len(centralNode.Prefixes) != 0) {
 			return fmt.Errorf("no_tun node %s cannot advertise addresses or prefixes", node.Id)
 		}
+		return ValidateManagedAddressConflicts(central, node)
 	}
 	return nil
 }
@@ -334,7 +337,7 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 		routerPrefixes := make(map[netip.Prefix]struct{})
 		for _, p := range router.Prefixes {
 			if _, ok := routerPrefixes[p.GetPrefix()]; ok {
-				return fmt.Errorf("router %s has duplicate prefix %s", router.Id, p)
+				return fmt.Errorf("router %s has duplicate prefix %s", router.Id, p.GetPrefix())
 			}
 			routerPrefixes[p.GetPrefix()] = struct{}{}
 		}
@@ -343,7 +346,7 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 				client := cfg.GetClient(peer)
 				for _, cp := range client.Prefixes {
 					if _, ok := routerPrefixes[cp.GetPrefix()]; ok {
-						return fmt.Errorf("router %s has duplicate prefix %s (provided by client %s)", router.Id, cp, client.Id)
+						return fmt.Errorf("router %s has duplicate prefix %s (provided by client %s)", router.Id, cp.GetPrefix(), client.Id)
 					}
 					routerPrefixes[cp.GetPrefix()] = struct{}{}
 				}
@@ -357,9 +360,8 @@ func CentralConfigValidator(cfg *CentralCfg) error {
 		}
 		// validate repos
 		for _, repo := range cfg.Dist.Repos {
-			_, err := url.Parse(repo)
-			if err != nil {
-				return err
+			if _, err := url.Parse(repo); err != nil {
+				return fmt.Errorf("invalid distribution repository URL")
 			}
 		}
 	}
@@ -399,46 +401,8 @@ func validateNodeEntries(kind string, node *NodeCfg) error {
 		}
 	}
 	for i, p := range node.Prefixes {
-		if p.PrefixHealth == nil {
-			return fmt.Errorf("%s %s has nil prefix health at index %d", kind, node.Id, i)
-		}
-		var prefix netip.Prefix
-		switch v := p.PrefixHealth.(type) {
-		case *StaticPrefixHealth:
-			if v == nil {
-				return fmt.Errorf("%s %s has nil prefix health at index %d", kind, node.Id, i)
-			}
-			prefix = v.Prefix
-		case *PingPrefixHealth:
-			if v == nil {
-				return fmt.Errorf("%s %s has nil prefix health at index %d", kind, node.Id, i)
-			}
-			prefix = v.Prefix
-			if !v.Addr.IsValid() {
-				return fmt.Errorf("%s %s has invalid ping address %s for prefix at index %d", kind, node.Id, v.Addr, i)
-			}
-			if v.Delay != nil && *v.Delay <= 0 {
-				return fmt.Errorf("%s %s ping delay must be greater than 0 for prefix at index %d", kind, node.Id, i)
-			}
-			if v.MaxFailures != nil && *v.MaxFailures <= 0 {
-				return fmt.Errorf("%s %s ping max_failures must be greater than 0 for prefix at index %d", kind, node.Id, i)
-			}
-		case *HTTPPrefixHealth:
-			if v == nil {
-				return fmt.Errorf("%s %s has nil prefix health at index %d", kind, node.Id, i)
-			}
-			prefix = v.Prefix
-			if _, err := url.Parse(v.URL); err != nil {
-				return fmt.Errorf("%s %s has invalid HTTP URL %s for prefix at index %d: %v", kind, node.Id, v.URL, i, err)
-			}
-			if v.Delay != nil && *v.Delay <= 0 {
-				return fmt.Errorf("%s %s HTTP delay must be greater than 0 for prefix at index %d", kind, node.Id, i)
-			}
-		default:
-			return fmt.Errorf("%s %s has unknown prefix health type for prefix at index %d", kind, node.Id, i)
-		}
-		if !prefix.IsValid() {
-			return fmt.Errorf("%s %s has invalid prefix at index %d: %s", kind, node.Id, i, prefix)
+		if err := ValidateHealthEntry(p); err != nil {
+			return fmt.Errorf("%s %s prefix at index %d: %w", kind, node.Id, i, err)
 		}
 	}
 	return nil

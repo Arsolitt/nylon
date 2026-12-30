@@ -247,7 +247,7 @@ health.service.test. 0 IN A %s
 	t.Log("Step B: Starting HTTP server on Primary")
 	// Use python3 http.server. Create 'health' file so /health returns 200.
 	// exec replaces the shell, so pkill python3 works or just killing the container process.
-	serverCmd := `touch health && python3 -m http.server 8080`
+	serverCmd := `cd "$(mktemp -d)" && touch health && exec python3 -m http.server 8080`
 	h.ExecBackground("primary", []string{"/bin/sh", "-c", serverCmd})
 
 	// C. Wait for Primary to become healthy

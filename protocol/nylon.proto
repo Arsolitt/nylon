@@ -13,6 +13,14 @@ message Ny {
     bytes Prefix = 2;
     uint32 Seqno = 3;
     uint32 Metric = 4;
+    // Ordered per sender, independent of the origin's Babel sequence number.
+    // Zero denotes a legacy sender. Retries reuse the same generation.
+    uint64 Generation = 5;
+    // The advertised route above replaces this prior path, even if finite.
+    // Only the named origin from this neighbour through the cutoff is lost.
+    string WithdrawnRouterId = 6;
+    uint64 WithdrawnGeneration = 7;
+    bool Triggered = 8;
   }
   message AckRetract {
     bytes Prefix = 1;

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -66,6 +67,9 @@ func UAPIOpen(name string) (*os.File, error) {
 }
 
 func UAPIDial(name string) (net.Conn, error) {
-	socketPath := sockPath(name)
-	return net.Dial("unix", socketPath)
+	return UAPIDialTimeout(name, 0)
+}
+
+func UAPIDialTimeout(name string, timeout time.Duration) (net.Conn, error) {
+	return net.DialTimeout("unix", sockPath(name), timeout)
 }

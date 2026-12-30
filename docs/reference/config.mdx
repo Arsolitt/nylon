@@ -30,6 +30,9 @@ tun_backpressure: false # request IFF_BACKPRESSURE (default: false; requires ker
 message_buffer_budget: 1024 # max total message buffers in flight across data-plane queues, GRO copies, and control-plane sends (default: 1024 = 32 control reserve + 992 data-plane cap, 64 MiB at 65,535 B per buffer; minimum 1)
 memory_idle_release: 5m # release idle heap to the OS after this period without data traffic (default: 5m; must be positive)
 dynamic_prefixes_dir: "" # directory watched for dynamic prefix JSON files, e.g. /etc/nylon/prefixes.d (empty = disabled)
+health_profiles: {} # named checks; local to this node
+health_checks: {max_concurrency: 128, max_exec_concurrency: 8, jitter: 0.1}
+managed_addresses: [] # optional Linux host addresses tied to local advertisements
 
 # Bootstrap: fetch central.yaml from a remote bundle on first start
 dist:
@@ -52,6 +55,118 @@ post_down: []
 The `tun_*` fields size the TUN datapath and apply on Linux only; every other platform keeps the single-queue path. `tun_queues` drains the interface from several queues in parallel — the kernel steers each flow to one queue, so per-flow packet order is preserved and more queues mean more CPU parallelism for the drain. `tun_txqueuelen` is the kernel burst buffer the daemon reads from (one packet per unit, roughly 1.4 KB of kernel memory per queue at MTU 1420); it is programmed at interface creation and only takes effect when more than one queue is created. `tun_backpressure` asks the kernel to stop dropping when a queue is full and let the qdisc queue instead, trading dropped packets for added latency; it needs kernel >= 6.15 and is otherwise a silent no-op. Both counts are validated when the config is loaded: `tun_queues` must be 1–32 and `tun_txqueuelen` 0–1048576.
 
 When you set `dynamic_prefixes_dir`, the nylon daemon watches that directory and announces prefixes from JSON files that local writers (scripts, Kubernetes sidecars, the nylon-lb agent) place there. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the file contract.
+
+### Prefix health
+
+A live WireGuard link says nothing about the service behind an anycast route. Put a check on the **originating router's** `prefixes` entry in `central.yaml` or in a [dynamic JSON file](/reference/dynamic-prefixes). Receivers need no probe credentials. Passive clients support only static entries.
+
+| `type` | Required fields besides `type` and `prefix` | Healthy metric if `metric` is omitted |
+| --- | --- | --- |
+| `static` | None; no probe | `0` |
+| `ping` | `addr` (IP) | RTT in microseconds |
+| `http` | `url` (`http://` or `https://`) | Request duration in microseconds |
+| `tcp` | `address` (`host:port`, e.g. `[fd00::10]:5432`) | Connection duration in microseconds |
+| `profile` | `profile` (name in this node's `health_profiles`) | As for the referenced check; `0` for `exec` |
+
+For anycast, set `metric: 0` to let network cost decide rather than probe latency. The override applies only while healthy and eligible. It cannot turn a withdrawal (`INF`) into a reachable route.
+
+**Named profiles.** A profile defines the entire operation locally. `allowed_prefixes` is a required list of exact CIDRs, not enclosing address ranges. A reference can set only `type: profile`, `prefix`, `profile` and optionally `metric`. Neither a central config nor a dynamic writer can supply a command, TLS files or overrides for a referenced operation. Protect both sources: inline network checks can still make outbound requests from this node.
+
+```yaml title="node.yaml (fragment)"
+health_profiles:
+  database:
+    type: tcp
+    allowed_prefixes: [10.100.1.110/32, 10.100.1.111/32]
+    address: "db.internal.example:5432"
+    delay: 5s
+    timeout: 2s
+    connect_timeout: 1s
+    failure_threshold: 3
+    success_threshold: 2
+```
+
+```yaml title="central.yaml (inside the originating router)"
+prefixes:
+  - {type: profile, prefix: 10.100.1.110/32, profile: database, metric: 0}
+  - {type: profile, prefix: 10.100.1.111/32, profile: database, metric: 500}
+```
+
+These two routes share one physical check and its current state, but have independent metrics, maintenance flags and address ownership. A new reference joins the running monitor; removing the last reference stops it. Inline checks run independently. `nylon reload` reads **central.yaml only**. Changes to profiles, scheduler limits or address policy in `node.yaml` require a daemon restart; replacing TLS file contents does not.
+
+#### Timing and eligibility
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `delay` | `15s` | Positive interval between scheduled starts, not a sleep after completion. |
+| `timeout` | `delay` | Positive total budget for a round, including waiting for capacity. |
+| `initial_delay` | `0s` | Non-negative wait before the first round. Unmodified legacy inline ping and HTTP checks wait one `delay` instead. |
+| `failure_threshold` | `1` | Consecutive failed rounds required to become unhealthy. |
+| `success_threshold` | `1` | Consecutive successful rounds required at startup and after failure. |
+| `max_failures` | `3` | Ping only: attempts **within** one round, stopping at first success. Optional `bind_if` selects the local interface. |
+
+Use duration strings such as `500ms` or `2s` and positive integer attempt and threshold counts. An active check starts `initializing`, with no local advertisement. Each result clears the opposite streak. A healthy route keeps its last healthy metric through failures below threshold. At threshold it becomes `unhealthy` and withdraws; a missing or unauthorized profile gives `config_error`, not a static fallback. A successful round cannot override maintenance or a missing managed address.
+
+`health_checks` sets node-wide limits. By default at most 128 operations run at once, including at most 8 exec checks. Capacity is reserved for named network probes. `jitter` is a fraction from `0` inclusive to `1` exclusive (`0.1` means ±10%); it spreads starts without increasing the timeout. Legacy inline checks retain their unjittered schedule. A monitor never overlaps its own probes or replays missed intervals. A missed admission deadline counts as a failed round (`scheduler_timeout`). Size for simultaneous outages: 1,000 independent checks taking 1s every 2s need about 500 concurrent slots, even if they usually finish much faster.
+
+#### Network checks
+
+- **TCP** connects and closes immediately. With a local `tls` block it must also complete a verified TLS handshake. A listening port alone does not establish application readiness.
+- **HTTP** defaults to `method: GET`, `expected_status: 200`. `HEAD` is also supported. Use an integer or a list such as `[200, 204]` for `expected_status`. Optional `expected_body` requires an exact match after trimming surrounding whitespace; it cannot be used with `HEAD`. With body matching enabled, a stalled or oversized body fails even after a `200`. `max_body_bytes` defaults to 65536 (64 KiB), at most 1048576 (1 MiB).
+- **Redirects and proxies:** new profiles default to `redirects: none` and ignore proxy environment variables. `same_origin` allows at most three redirects within the original scheme, host and port. Client certificates require `none`. Legacy inline HTTP without new settings retains its previous proxy and redirect behavior.
+- **Connection budget:** HTTP and TCP accept `connect_timeout` within the overall `timeout`. Use an IP address or a hostname resolved through nylon's resolver. Target the actual local instance, not a load-balanced service that can route back to a healthy replica.
+
+HTTPS and TLS over TCP verify the server's certificate chain and name. The following options belong only in a local profile:
+
+```yaml title="node.yaml (inside an HTTPS or TLS-over-TCP profile)"
+tls:
+  ca_file: /etc/nylon/health/ca.crt
+  cert_file: /etc/nylon/health/client.crt
+  key_file: /etc/nylon/health/client.key
+  server_name: api.internal.example
+```
+
+Omit `ca_file` for system roots; a custom CA bundle **replaces** them for this profile. `server_name` overrides the name verified against the certificate, not the connection target. There is no verification bypass. Supply `cert_file` and `key_file` together for mTLS or omit both. Use protected local files, not credentials in URLs. Replacement, including atomic rename or symlink rotation, invalidates old pooled connections. An unreadable, invalid or mismatched bundle fails checks until corrected; nylon retries rather than continuing indefinitely with stale credentials.
+
+#### Local exec checks
+
+Use a trusted local executable on Linux only when the network probes cannot express readiness. An exit code of zero means success. Use an absolute, administrator-controlled path, explicit `args` (an array, not a command line), and a dedicated unprivileged numeric UID and GID with access only to the resources the check needs.
+
+```yaml title="node.yaml (fragment)"
+health_profiles:
+  database-ready:
+    type: exec
+    allowed_prefixes: [10.100.1.110/32]
+    executable: /usr/local/libexec/nylon/check-database
+    args: ["--ready"]
+    uid: 995
+    gid: 995
+    delay: 5s
+    timeout: 2s
+```
+
+- Supply `args: []` even when there are no arguments. The executable must be a regular executable file without setuid or setgid bits. Use a clean absolute path; the executable and path components, including resolved symlink targets, must be owned by root or the daemon user and not group- or world-writable. Execution requires `/proc/self/fd`.
+- A root daemon requires both `uid` and `gid` in the range 1–4294967294 and clears supplementary groups. Retain `CAP_SETUID` and `CAP_SETGID` for the privilege drop and `CAP_KILL` to cancel the resulting child processes. A non-root daemon can use only its own nonzero UID and GID (omit both or specify both). Start it without supplementary groups other than the primary GID.
+- Nylon runs the program directly with `no_new_privs`, an empty environment, working directory `/` and all standard streams connected to `/dev/null`. No shell interprets the arguments. Nylon kills the process group on timeout, replacement or shutdown and cleans up leftover children.
+
+This is **not a sandbox**: do not run untrusted programs, launch background services or put secrets in arguments. Platforms without secure execution reject exec checks.
+
+#### Managed addresses
+
+By default nylon controls only the advertisement. With a permanently assigned VIP on `lo`, local clients still hit the local service after a withdrawal. To let local clients follow a backup too, explicitly pair a checked host prefix with a Linux interface:
+
+```yaml title="node.yaml (fragment)"
+managed_addresses:
+  - prefix: 10.100.1.100/32
+    interface: lo
+```
+
+Only `/32` and `/128` host addresses are supported, not subnets or the node's own TUN addresses. A managed advertisement requires a **named profile** allowing that exact prefix; an inline or static entry gives `config_error`. Use Linux 6.1 or later with `CAP_NET_ADMIN` and an existing interface. `no_net_configure` and `no_tun` are incompatible with this option.
+
+Nylon confirms an owned, usable address before announcing, withdraws on loss of eligibility and removes its address. It rechecks ownership, retrying errors with backoff. The kernel address carries the ownership marker (`IFA_PROTO` 253 and an `IFA_RT_PRIORITY` fingerprint of node ID, interface and prefix). Never copy those marks. After a crash, retain the same node ID, interface and `managed_addresses` entry so nylon can reconcile a surviving alias. Withdraw and confirm removal before renaming the node or dropping authorization. `address_conflict` blocks the announcement; nylon does not adopt or delete ambiguous or foreign addresses.
+
+Owned aliases have a 60s kernel lifetime. Nylon renews them after verifying ownership when 30s or less remain. This limits how long an alias can survive a crash or loss of privileges; it does not replace explicit withdrawal before planned shutdown.
+
+Never use a managed VIP as the probe target, including via DNS or redirects: once withdrawn it could resolve to the backup and falsely restore the failing origin. Use a distinct local endpoint such as `127.0.0.1`. See the [complete API VIP example and migration procedure](/reference/dynamic-prefixes#k3s-api-vip).
 
 ### Memory
 
@@ -123,12 +238,12 @@ routers:
         prefix: 192.168.0.0/24
         metric: 0 # optional, default 0
 
-      # Ping: advertised with RTT as metric, withdrawn after max_failures consecutive failures
+      # Ping: advertised with RTT as metric; a failed round withdraws by default
       - type: ping
         prefix: 10.1.0.0/24
         addr: 10.1.0.8           # address to ping
         delay: 10s               # interval between pings (default: 15s)
-        max_failures: 3          # failures before withdrawal (default: 3)
+        max_failures: 3          # attempts per round (default: 3)
         bind_if: en10            # optional: bind to a specific interface
         # metric: 0              # optional: static metric instead of RTT (failures still retract)
 
@@ -256,7 +371,7 @@ graph:
 timestamp: 1740832962209309000
 ```
 
-A `metric` override replaces only the healthy-path metric. On a `ping` entry the prefix still starts retracted and still retracts after `max_failures` consecutive failures; while probes succeed, the fixed value is advertised instead of the measured RTT. On an `http` entry the override replaces only the healthy request-duration metric, and failures still retract. See [Dynamic Prefixes](/reference/dynamic-prefixes) for the full behavior.
+For TCP, named checks, timing and metric overrides, see [Prefix health](#prefix-health). `nylon verify central.yaml` checks the central declarations without needing the profiles of every router. Use `nylon verify central.yaml --node node.yaml` on each origin to check its local configuration and profile references too. A malformed central update is rejected as a unit; the running configuration remains active.
 
 The `obf` profile and the per-node `i1`-`i5` specs are normally produced by `nylon-genesis`, which picks viable header ranges automatically. See [Obfuscation](/guides/obfuscation) for the wire-format background and [Genesis](/guides/genesis) for the generation workflow.
 
@@ -328,10 +443,10 @@ Setting `dynamic_prefixes_dir` in `node.yaml` (recommended: `/etc/nylon/prefixes
 
 The contract:
 
-- `version` must be `1`; `prefixes` entries use the same `type` values and keys as the central `prefixes` list (`static`, `ping`, `http`).
-- Adding or updating a file announces its prefixes; removing it withdraws them.
-- Invalid JSON or an unsupported version skips the whole file; a single invalid entry skips only that entry.
-- Files apply in lexicographic filename order; a duplicate prefix across files resolves to the entry from the earlier filename.
+- `version` must be `1`; `prefixes` entries use the same `type` values as the central `prefixes` list (`static`, `ping`, `http`, `tcp`, `profile`). Use masked CIDRs.
+- Adding or updating a file makes its eligible prefixes available; removing it withdraws them.
+- Invalid JSON or an unsupported version invalidates the file; a bad entry in a valid list affects only that entry.
+- Files apply in lexicographic order. The first identifiable entry for a prefix reserves it, even if its check is invalid.
 - Use one writer per file, and write to a temp file followed by an atomic rename (the temp name must not end in `.json`).
 - On the receiving side, announcements are gated by central `dynamic_prefix_ranges`.
 

@@ -83,7 +83,7 @@ func BundleConfig(config string, rootKey NyPrivateKey) (string, error) {
 	cfg := CentralCfg{}
 	err := yaml.Unmarshal([]byte(config), &cfg)
 	if err != nil {
-		return "", err
+		return "", errors.New("cannot parse central config")
 	}
 	err = validateExpandedCentralConfig(&cfg)
 	if err != nil {
@@ -129,7 +129,7 @@ func UnbundleConfig(bundleStr string, pubKey NyPublicKey) (*CentralCfg, error) {
 	cfg := &CentralCfg{}
 	err = yaml.Unmarshal(bundle, cfg)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("cannot parse bundled central config")
 	}
 	err = validateExpandedCentralConfig(cfg)
 	if err != nil {

@@ -1,11 +1,10 @@
 package state
 
 import (
-	"io"
-	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,91 +115,82 @@ delay: 5s
 }
 
 func TestHTTPPrefixHealthMetricOverridePreservesFailures(t *testing.T) {
-	monitor := &httpPrefixHealthMonitor{hasMetricOverride: true, metricOverride: 10}
-	for _, metric := range []uint32{INF, 250, INF} {
-		monitor.lastMetric.Store(metric)
-		want := uint32(10)
-		if metric == INF {
-			want = INF
+	var healthy atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
 		}
-		if got := monitor.GetMetric(); got != want {
-			t.Fatalf("health metric %d: got %d, want %d", metric, got, want)
+		_, _ = w.Write([]byte("ready"))
+	}))
+	defer server.Close()
+
+	for _, metric := range []uint32{0, 10} {
+		healthy.Store(false)
+		cfg := PrefixHealthWrapper{&HTTPPrefixHealth{
+			Prefix: netip.MustParsePrefix("172.16.0.0/16"), URL: server.URL,
+			Delay: new(10 * time.Millisecond), Timeout: new(time.Second), Metric: &metric,
+		}}
+		m := cfg.NewMonitor(nil, nil, NewDNSResolver(nil))
+		defer m.Stop()
+		for _, up := range []bool{false, true, false} {
+			healthy.Store(up)
+			want, status := uint32(INF), "unhealthy"
+			if up {
+				want, status = metric, "healthy"
+			}
+			assert.Eventually(t, func() bool {
+				s := m.Snapshot()
+				return s.Status == status && s.Metric == want && m.GetMetric() == want
+			}, time.Second, time.Millisecond)
 		}
+		m.Stop()
 	}
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
-type closeTrackingBody struct {
-	*strings.Reader
-	closed bool
-}
-
-func (b *closeTrackingBody) Close() error {
-	b.closed = true
-	return nil
-}
-
-func TestHTTPPrefixHealthClosesResponseBody(t *testing.T) {
-	for _, statusCode := range []int{http.StatusOK, http.StatusServiceUnavailable} {
-		t.Run(http.StatusText(statusCode), func(t *testing.T) {
-			body := &closeTrackingBody{Reader: strings.NewReader("ok")}
-			client := &http.Client{
-				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-					return &http.Response{
-						StatusCode: statusCode,
-						Body:       body,
-						Header:     make(http.Header),
-						Request:    req,
-					}, nil
-				}),
+func TestHTTPPrefixHealthReleasesUnconsumedBody(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			released := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte("oversize"))
+				w.(http.Flusher).Flush()
+				<-req.Context().Done()
+				close(released)
+			}))
+			defer server.Close()
+			cfg := PrefixHealthWrapper{&HTTPPrefixHealth{
+				Prefix: netip.MustParsePrefix("192.0.2.1/32"), URL: server.URL,
+				Delay: new(30 * time.Second), Timeout: new(10 * time.Second), MaxBodyBytes: new(1),
+			}}
+			spec, _, err := cfg.Resolve(nil, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			prefix := netip.MustParsePrefix("172.16.0.0/16")
-			url := "http://example.com/health"
-			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-			checkHTTPPrefix(logger, client, prefix, url)
-
-			assert.True(t, body.closed)
+			scheduler := NewHealthScheduler(t.Context(), HealthLimits{Jitter: new(0.0)}, NewDNSResolver(nil), nil)
+			m := scheduler.Start(spec)
+			defer scheduler.Wait()
+			defer m.Stop()
+			select {
+			case <-released:
+			case <-time.After(time.Second):
+				t.Fatal("server still waiting for the client to release the response")
+			}
 		})
 	}
 }
 
-func TestPingPrefixHealthMetricOverridePreservesFailures(t *testing.T) {
-	monitor := &pingPrefixHealthMonitor{hasMetricOverride: true, metricOverride: 10}
-	for _, metric := range []uint32{INF, 250, INF} {
-		monitor.lastMetric.Store(metric)
-		want := uint32(10)
-		if metric == INF {
-			want = INF
-		}
-		if got := monitor.GetMetric(); got != want {
-			t.Fatalf("health metric %d: got %d, want %d", metric, got, want)
-		}
-	}
-}
-
 func TestPingPrefixHealthSetupErrorDemotes(t *testing.T) {
-	monitor := &pingPrefixHealthMonitor{
-		log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
-		prefix:      netip.MustParsePrefix("10.0.0.0/24"),
-		addr:        netip.MustParseAddr("10.0.0.1"),
-		bindIf:      "nylon-test0",
-		delay:       10 * time.Millisecond,
-		maxFailures: 1,
-		stop:        make(chan struct{}),
-	}
-	monitor.lastMetric.Store(250)
-	go monitor.run()
-	defer monitor.Stop()
-
+	cfg := PrefixHealthWrapper{&PingPrefixHealth{
+		Prefix: netip.MustParsePrefix("10.0.0.0/24"), Addr: netip.MustParseAddr("10.0.0.1"),
+		BindIf: "nylon-test0", Delay: new(10 * time.Millisecond), MaxFailures: new(1), Metric: new(uint32(10)),
+	}}
+	m := cfg.NewMonitor(nil, nil, NewDNSResolver(nil))
+	defer m.Stop()
 	assert.Eventually(t, func() bool {
-		return monitor.lastMetric.Load() == INF
-	}, time.Second, 5*time.Millisecond)
+		s := m.Snapshot()
+		return s.Status == "unhealthy" && s.Failures > 0 && m.GetMetric() == INF
+	}, time.Second, time.Millisecond)
 }
 
 func TestPrefixHealthWrapperNilGetPrefix(t *testing.T) {

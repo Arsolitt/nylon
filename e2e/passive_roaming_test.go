@@ -6,13 +6,10 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/encodeous/nylon/state"
-	"github.com/goccy/go-yaml"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/testcontainers/testcontainers-go"
@@ -84,10 +81,8 @@ func TestPassiveRoaming(t *testing.T) {
 		Timestamp: time.Now().UnixNano(),
 	}
 
-	centralBytes, err := yaml.Marshal(centralCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := h.SetupTestDir()
+	centralFile := h.WriteConfig(dir, "central.yaml", centralCfg)
 
 	var nodeSpecs []NodeSpec
 	for _, n := range []string{"node-1", "node-2", "node-3"} {
@@ -98,13 +93,7 @@ func TestPassiveRoaming(t *testing.T) {
 			InterfaceName:  "nylon",
 			NoNetConfigure: false,
 		}
-		nodeBytes, err := yaml.Marshal(nodeCfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		centralFile := CreateTempFile(t, h.RootDir, "central-"+n+".yaml", centralBytes)
-		nodeFile := CreateTempFile(t, h.RootDir, "node-"+n+".yaml", nodeBytes)
+		nodeFile := h.WriteConfig(dir, "node-"+n+".yaml", nodeCfg)
 
 		var containerIP string
 		switch n {
@@ -164,7 +153,6 @@ func TestPassiveRoaming(t *testing.T) {
 	})
 
 	execClient := func(cmd string) {
-		t.Logf("[client-4] Exec: %s", cmd)
 		_, _, err := h.Exec("client-4", []string{"/bin/sh", "-c", cmd})
 		if err != nil {
 			t.Fatalf("Client exec failed: %v", err)
@@ -210,7 +198,11 @@ func TestPassiveRoaming(t *testing.T) {
 	execClient("ip link add dev wg0 type wireguard")
 	execClient("ip address add dev wg0 10.0.0.4/32")
 	// Ubuntu 26.04 confines /usr/bin/wg with AppArmor to /etc/wireguard for key files.
-	execClient(fmt.Sprintf("install -d -m 700 /etc/wireguard && echo %s > /etc/wireguard/wg_priv && wg set wg0 private-key /etc/wireguard/wg_priv && rm /etc/wireguard/wg_priv", string(privKeyStr)))
+	execClient("install -d -m 700 /etc/wireguard")
+	if err := clientContainer.CopyToContainer(ctx, privKeyStr, "/etc/wireguard/wg_priv", 0600); err != nil {
+		t.Fatal(err)
+	}
+	execClient("wg set wg0 private-key /etc/wireguard/wg_priv && rm /etc/wireguard/wg_priv")
 	execClient("ip link set up dev wg0")
 
 	execClient(fmt.Sprintf("wg set wg0 peer %s endpoint %s:51820 allowed-ips 0.0.0.0/0 persistent-keepalive 5", string(node3PubStr), ip3))
@@ -230,18 +222,6 @@ func TestPassiveRoaming(t *testing.T) {
 	waitForPing()
 
 	t.Log("=== Test Complete: Passive Roaming Successful ===")
-}
-
-func CreateTempFile(t *testing.T, dir, name string, content []byte) string {
-	runDir := filepath.Join(dir, "e2e", "runs", t.Name())
-	if err := os.MkdirAll(runDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	fPath := filepath.Join(runDir, name)
-	if err := os.WriteFile(fPath, content, 0644); err != nil {
-		t.Fatal(err)
-	}
-	return fPath
 }
 
 var _ = wait.ForLog

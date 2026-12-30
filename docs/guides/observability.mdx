@@ -32,7 +32,7 @@ The observability server does not provide authentication or TLS. Bind it to a tr
 | Endpoint | Purpose |
 | --- | --- |
 | `/healthz` | Returns `200 OK` while the daemon is running and `503 Service Unavailable` while it is shutting down. |
-| `/readyz` | Returns `200 OK` when nylon's internal event loop responds, or `503 Service Unavailable` if it cannot respond within one second. It does not check whether every peer is reachable. |
+| `/readyz` | Returns `200 OK` when nylon's internal event loop responds, or `503 Service Unavailable` if it cannot respond within one second. It does not build a full status snapshot, probe peers or require healthy advertised services. |
 | `/metrics` | Returns metrics in the Prometheus text exposition format. Returns `503 Service Unavailable` if nylon cannot collect a status snapshot within one second. |
 | `/discovery` | Returns Prometheus HTTP service-discovery targets for the addresses in `central.yaml`. |
 
@@ -118,6 +118,47 @@ time() - nylon_wireguard_peer_latest_handshake_seconds > 300
 ```
 
 The handshake metric is `0` before the first successful handshake, so this expression also selects peers that have never connected. When using it in an alerting rule, add `for: 5m` to avoid firing while nylon starts and establishes its initial peer connections.
+
+### Prefix health
+
+`/healthz` and `/readyz` describe **nylon**, not the applications behind its routes. Use `nylon prefix status` on each origin to distinguish the probe result from an administrative withdrawal and the actual local advertisement. An advertised prefix is not proof that a receiver selected it.
+
+```bash
+nylon prefix status --json
+nylon status --json
+```
+
+The dedicated response lists `prefixStatus.prefixHealth[]`; the full response includes `status.prefixHealth[]`. Inspect `prefix`, `type`, `profile`, `status`, `reason`, `metric`, `adminWithdrawn`, `advertised` and `addressReason`. The same rows expose consecutive successes and failures, checks, failed checks, transitions, withdrawals, last success (`lastSuccessUnix`, seconds) and last duration (`durationNs`, nanoseconds). Treat reasons as diagnostic categories, not full transport errors. Check transition logs under `module=prefix-health` rather than expecting a log for every probe.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `nylon_prefix_health_status` | Gauge | `prefix`, `type`, `status` | Current check state has value `1`. |
+| `nylon_prefix_health_advertised` | Gauge | `prefix`, `type` | `1` when this node advertises its own origin. |
+| `nylon_prefix_health_admin_withdrawn` | Gauge | `prefix`, `type` | `1` while maintenance blocks this prefix. |
+| `nylon_prefix_health_consecutive_failures` | Gauge | `prefix`, `type` | Current failure streak in rounds, not individual ping attempts. |
+| `nylon_prefix_health_consecutive_successes` | Gauge | `prefix`, `type` | Current success streak. |
+| `nylon_prefix_health_last_success_timestamp_seconds` | Gauge | `prefix`, `type` | Unix time of the last successful round. |
+| `nylon_prefix_health_transitions_total` | Counter | `prefix`, `type` | Changes in check state. |
+| `nylon_prefix_health_withdrawals_total` | Counter | `prefix`, `type` | Local advertisement withdrawals. |
+| `nylon_prefix_health_checks_total` | Counter | `type` | Physical checks, not the number of subscribed prefixes. |
+| `nylon_prefix_health_check_duration_seconds` | Histogram | `type` | Physical check duration; `_bucket` also has `le`. |
+| `nylon_health_checks_in_flight` | Gauge | — | Active checks on this node. |
+| `nylon_health_checks_scheduler_timeouts_total` | Counter | — | Rounds that missed the scheduler's admission deadline. |
+
+For a known VIP, alert on no advertising replica and on the series disappearing altogether. Scope both selectors to one mesh. Also monitor scrape availability; missing data is not proof of withdrawal.
+
+```promql
+max(nylon_prefix_health_advertised{job="nylon",prefix="10.100.1.100/32"}) == 0
+or absent(nylon_prefix_health_advertised{job="nylon",prefix="10.100.1.100/32"})
+```
+
+A rising admission timeout count means checks are failing before the target can be tested. Inspect latency and concurrency before diagnosing a simultaneous service outage:
+
+```promql
+increase(nylon_health_checks_scheduler_timeouts_total[5m]) > 0
+```
+
+A named profile shared by multiple prefixes contributes one duration sample per physical check. Do not sum its per-prefix status counters to estimate probe load. See [check timing and limits](/reference/config#timing-and-eligibility) and [troubleshooting](/guides/troubleshooting#an-anycast-service-is-unreachable).
 
 ### Performance gauges
 

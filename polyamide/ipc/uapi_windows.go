@@ -89,5 +89,9 @@ func UAPIListen(name string) (net.Listener, error) {
 }
 
 func UAPIDial(name string) (net.Conn, error) {
-	return namedpipe.DialTimeout(`\\.\pipe\ProtectedPrefix\Administrators\WireGuard\`+name, time.Second*10)
+	return UAPIDialTimeout(name, 10*time.Second)
+}
+
+func UAPIDialTimeout(name string, timeout time.Duration) (net.Conn, error) {
+	return namedpipe.DialTimeout(`\\.\pipe\ProtectedPrefix\Administrators\WireGuard\`+name, timeout)
 }

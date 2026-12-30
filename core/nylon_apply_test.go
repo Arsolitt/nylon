@@ -81,7 +81,7 @@ func TestReconcileAdvertisedPrefixesReusesUnchangedMonitor(t *testing.T) {
 	n := testNylonWithPrefixes(current)
 	monitor := current.NewMonitor(n.Log, &n.RouterTunables, n.DNSResolver)
 	t.Cleanup(monitor.Stop)
-	n.prefixHealth = map[netip.Prefix]advertisedPrefixHealth{
+	n.prefixHealth = map[netip.Prefix]*advertisedPrefixHealth{
 		prefix: {
 			config:  current,
 			monitor: monitor,

@@ -45,7 +45,10 @@ type Nylon struct {
 	PeerMap            atomic.Pointer[map[state.NyPublicKey]state.NodeId]
 	DNSResolver        *state.DNSResolver
 	EndpointResolver   *state.EndpointResolver
-	prefixHealth       map[netip.Prefix]advertisedPrefixHealth
+	prefixHealth       map[netip.Prefix]*advertisedPrefixHealth
+	health             prefixHealthRuntime
+	urgent             urgentState
+	knownPrefixes      map[netip.Prefix]struct{}
 	dynamicPrefixes    []state.PrefixHealthWrapper
 	centralCfgPristine *state.CentralCfg
 
@@ -181,9 +184,7 @@ func NewNylon(ccfg state.CentralCfg, ncfg state.LocalCfg, logger *slog.Logger, c
 		// Load and inject dynamic prefixes before Init so the first
 		// reconcile sees the merged view (design §4.3). Never fails startup.
 		n.loadDynamicPrefixesDir()
-		if pristine, cerr := n.Clone(); cerr == nil {
-			n.centralCfgPristine = pristine
-		}
+		n.centralCfgPristine = copyLocalPrefixes(&n.CentralCfg, n.Id)
 		n.injectDynamicPrefixes(&n.CentralCfg)
 	}
 
@@ -191,6 +192,8 @@ func NewNylon(ccfg state.CentralCfg, ncfg state.LocalCfg, logger *slog.Logger, c
 
 	err = n.Init()
 	if err != nil {
+		cancel(err)
+		n.stopHealth()
 		return nil, err
 	}
 	return n, nil
@@ -259,12 +262,10 @@ func (n *Nylon) Init() error {
 		}
 		return nil
 	}, n.EndpointResolveDelay)
-	n.reconcileAdvertisedPrefixes(&n.CentralCfg)
-
-	err = n.initPassiveClient()
-	if err != nil {
+	if err := n.initPassiveClient(); err != nil {
 		return err
 	}
+	n.reconcileAdvertisedPrefixes(&n.CentralCfg)
 
 	// check for central config updates. The poller is registered
 	// unconditionally so that adding or removing dist: on a live reload starts
@@ -303,7 +304,8 @@ func (n *Nylon) Start() error {
 	n.Log.Info("init modules complete")
 
 	if err := n.startObservability(); err != nil {
-		return err
+		n.Cancel(err)
+		return errors.Join(err, n.Cleanup())
 	}
 
 	n.Log.Info("Nylon has been initialized. To gracefully exit, send SIGINT or Ctrl+C.")
@@ -314,6 +316,7 @@ func (n *Nylon) Start() error {
 	go func() {
 		select {
 		case <-c:
+			n.drainHealthBeforeStop()
 			n.Cancel(errShutdownSignal)
 		case <-n.Context.Done():
 			return
@@ -337,8 +340,23 @@ func (n *Nylon) Stop() {
 
 func (n *Nylon) mainLoop() error {
 	n.Log.Debug("started main loop")
+	var retry *time.Timer
+	var retryAt <-chan time.Time
 	for {
+		if retryAt == nil && n.hasUrgent() {
+			if retry == nil {
+				retry = time.NewTimer(50 * time.Millisecond)
+			} else {
+				retry.Reset(50 * time.Millisecond)
+			}
+			retryAt = retry.C
+		}
 		select {
+		case <-retryAt:
+			retryAt = nil
+			n.flushUrgent()
+		case <-n.health.wake:
+			n.applyHealthChanges()
 		case fun := <-n.DispatchChannel:
 			if fun == nil {
 				goto endLoop
@@ -374,6 +392,9 @@ func (n *Nylon) mainLoop() error {
 		}
 	}
 endLoop:
+	if retry != nil {
+		retry.Stop()
+	}
 	cause := context.Cause(n.Context)
 	n.Log.Info("stopped main loop", "reason", cause)
 	n.Stop()
@@ -391,9 +412,7 @@ func (n *Nylon) Cleanup() error {
 		n.observability.close()
 	}
 	n.PingBuf.Stop()
-	for _, health := range n.prefixHealth {
-		health.monitor.Stop()
-	}
+	n.stopHealth()
 
 	if err := n.CleanupRouter(); err != nil {
 		n.Log.Error("cleanup router failed", "error", err)

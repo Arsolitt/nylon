@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"slices"
 	"time"
@@ -24,6 +25,8 @@ var pjUnmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
 const (
 	defaultIPCProbeTimeout = 2 * time.Second
 	maxIPCProbeTimeout     = 10 * time.Second
+	// MaxPrefixWait bounds maintenance handlers even for direct IPC clients.
+	MaxPrefixWait = time.Hour
 )
 
 func writeResponse(rw *bufio.ReadWriter, resp *protocol.IpcResponse) error {
@@ -57,7 +60,8 @@ func readRequest(rw *bufio.ReadWriter) (*protocol.IpcRequest, error) {
 	}
 	req := &protocol.IpcRequest{}
 	if err := pjUnmarshal.Unmarshal(line, req); err != nil {
-		return nil, fmt.Errorf("%w: %w", errUnmarshalRequest, err)
+		// Parser errors can include arbitrary input, including credentials.
+		return nil, errUnmarshalRequest
 	}
 	return req, nil
 }
@@ -83,8 +87,14 @@ func HandleNylonIPC(n *Nylon, rw *bufio.ReadWriter) error {
 		ipcLog.Debug("ipc request", "method", m, "dur", time.Since(start))
 		return err
 	}
-	if _, ok := req.Request.(*protocol.IpcRequest_Probe); ok {
-		resp := handleIPCProbe(n, req.GetProbe())
+	var blockingResponse *protocol.IpcResponse
+	switch req.Request.(type) {
+	case *protocol.IpcRequest_Probe:
+		blockingResponse = handleIPCProbe(n, req.GetProbe())
+	case *protocol.IpcRequest_PrefixMaintenance:
+		blockingResponse = handlePrefixMaintenance(n, req.GetPrefixMaintenance())
+	}
+	if resp := blockingResponse; resp != nil {
 		if err := writeResponse(rw, resp); err != nil {
 			return err
 		}
@@ -98,6 +108,13 @@ func HandleNylonIPC(n *Nylon, rw *bufio.ReadWriter) error {
 		switch req.Request.(type) {
 		case *protocol.IpcRequest_Status:
 			resp = handleStatus(n, req.GetStatus())
+		case *protocol.IpcRequest_PrefixStatus:
+			resp = &protocol.IpcResponse{
+				Ok: true,
+				Response: &protocol.IpcResponse_PrefixStatus{PrefixStatus: &protocol.PrefixStatusResponse{
+					PrefixHealth: prefixHealthProto(n.healthRows()),
+				}},
+			}
 		case *protocol.IpcRequest_Reload:
 			resp = handleIPCReload(n, req.GetReload())
 		default:
@@ -134,6 +151,10 @@ func ipcMethod(req *protocol.IpcRequest) string {
 	switch req.Request.(type) {
 	case *protocol.IpcRequest_Status:
 		return "status"
+	case *protocol.IpcRequest_PrefixStatus:
+		return "prefix_status"
+	case *protocol.IpcRequest_PrefixMaintenance:
+		return "prefix_maintenance"
 	case *protocol.IpcRequest_Probe:
 		return "probe"
 	case *protocol.IpcRequest_Reload:
@@ -143,6 +164,65 @@ func ipcMethod(req *protocol.IpcRequest) string {
 	default:
 		return "unknown"
 	}
+}
+
+func handlePrefixMaintenance(n *Nylon, req *protocol.PrefixMaintenanceRequest) *protocol.IpcResponse {
+	prefix, err := netip.ParsePrefix(req.GetPrefix())
+	if err != nil || prefix != prefix.Masked() {
+		return errResponse("expected a network CIDR without host bits")
+	}
+	withdraw := req.Action == protocol.PrefixMaintenanceRequest_WITHDRAW
+	if !withdraw && req.Action != protocol.PrefixMaintenanceRequest_RESUME {
+		return errResponse("unknown prefix maintenance action")
+	}
+	wait := time.Duration(req.WaitNs)
+	if wait < 0 || wait > MaxPrefixWait || (!withdraw && wait != 0) {
+		return errResponse("invalid prefix withdrawal wait")
+	}
+	timeout := n.IPCDispatchTimeout
+	if wait > 0 {
+		timeout = wait
+	}
+	ctx, cancel := context.WithTimeout(n.Context, timeout)
+	defer cancel()
+	if err := n.setMaintenance(ctx, prefix, withdraw, wait > 0); err != nil {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			return errResponse("prefix maintenance timed out; check prefix status before retrying")
+		case n.Context.Err() != nil:
+			return errResponse("nylon shutting down")
+		default:
+			return errResponse(err.Error())
+		}
+	}
+	return &protocol.IpcResponse{
+		Ok:       true,
+		Response: &protocol.IpcResponse_PrefixMaintenance{PrefixMaintenance: &protocol.PrefixMaintenanceResponse{}},
+	}
+}
+
+// Only expose the health snapshot and reason codes, never probe configuration.
+func prefixHealthProto(rows []healthRow) []*protocol.PrefixHealth {
+	entries := make([]*protocol.PrefixHealth, 0, len(rows))
+	for _, row := range rows {
+		h := row.Health
+		entry := &protocol.PrefixHealth{
+			Prefix: row.Prefix.String(), Type: row.Kind, Profile: row.Profile,
+			Status: h.Status, Reason: h.Reason, Metric: h.Metric,
+			AdminWithdrawn: row.Withdrawn, Advertised: row.Advertised, AddressReason: row.AddressReason,
+			ConsecutiveFailures: h.Failures, ConsecutiveSuccesses: h.Successes,
+			Checks: h.Checks, FailedChecks: h.FailedChecks, Transitions: h.Transitions,
+			Withdrawals: row.Withdrawals, DurationNs: int64(h.Duration),
+		}
+		if !h.LastSuccess.IsZero() {
+			entry.LastSuccessUnix = h.LastSuccess.Unix()
+		}
+		entries = append(entries, entry)
+	}
+	slices.SortFunc(entries, func(a, b *protocol.PrefixHealth) int {
+		return cmp.Compare(a.Prefix, b.Prefix)
+	})
+	return entries
 }
 
 func handleStatus(n *Nylon, req *protocol.StatusRequest) *protocol.IpcResponse {
@@ -204,6 +284,7 @@ func handleStatus(n *Nylon, req *protocol.StatusRequest) *protocol.IpcResponse {
 			Neighbours:           buildNeighbours(n, wgStats),
 			Routes:               buildRouteTables(n),
 			FeasibilityDistances: buildFeasibilityDistances(n),
+			PrefixHealth:         prefixHealthProto(n.healthRows()),
 		}},
 	}
 }
@@ -545,11 +626,11 @@ func ipcProbeTimeout(req *protocol.ProbeRequest) time.Duration {
 func handleIPCReload(n *Nylon, req *protocol.ReloadRequest) *protocol.IpcResponse {
 	data, err := os.ReadFile(n.ConfigPath)
 	if err != nil {
-		return errResponse(fmt.Sprintf("read file: %v", err))
+		return errResponse("cannot read central config")
 	}
 	var cfg state.CentralCfg
 	if err = yaml.Unmarshal(data, &cfg); err != nil {
-		return errResponse(fmt.Sprintf("parse config: %v", err))
+		return errResponse(configParseError("central", err).Error())
 	}
 	// We're running on the dispatch goroutine, so call ApplyCentralConfig
 	// directly rather than re-dispatching (which would deadlock).
@@ -570,7 +651,7 @@ func handleIPCReload(n *Nylon, req *protocol.ReloadRequest) *protocol.IpcRespons
 		protoResult = protocol.ReloadResult_RESTART_REQUIRED
 	}
 	if result == ApplyRejected {
-		n.Log.With("module", log.ScopeIPC).Warn("config reload rejected", "reason", msg, "error", err)
+		n.Log.With("module", log.ScopeIPC).Warn("config reload rejected", "reason", msg)
 	}
 	return &protocol.IpcResponse{
 		Ok: result != ApplyRejected,

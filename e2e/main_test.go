@@ -41,14 +41,19 @@ func buildImage() error {
 		rootDir = parent
 	}
 
-	fmt.Println("Pre-building nylon-debug:latest image...")
+	tag := os.Getenv("NYLON_E2E_IMAGE_TAG")
+	if tag == "" {
+		tag = "latest"
+	}
+	ImageName = "nylon-debug:" + tag
+	fmt.Printf("Pre-building %s image...\n", ImageName)
 	req := testcontainers.ContainerRequest{
 		FromDockerfile: testcontainers.FromDockerfile{
 			Context:    rootDir,
 			Dockerfile: "Dockerfile",
 			KeepImage:  true,
 			Repo:       "nylon-debug",
-			Tag:        "latest",
+			Tag:        tag,
 			BuildOptionsModifier: func(buildOptions *client.ImageBuildOptions) {
 				buildOptions.Target = "debug"
 			},

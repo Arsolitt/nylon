@@ -12,6 +12,45 @@ enum ReloadResult {
 
 message StatusRequest {}
 
+message PrefixStatusRequest {}
+
+message PrefixMaintenanceRequest {
+  enum Action {
+    UNSPECIFIED = 0;
+    WITHDRAW = 1;
+    RESUME = 2;
+  }
+  string prefix = 1;
+  Action action = 2;
+  int64 wait_ns = 3;
+}
+
+message PrefixMaintenanceResponse {}
+
+message PrefixHealth {
+  string prefix = 1;
+  string type = 2;
+  string profile = 3;
+  string status = 4;
+  string reason = 5;
+  uint32 metric = 6;
+  bool admin_withdrawn = 7;
+  bool advertised = 8;
+  string address_reason = 9;
+  uint64 consecutive_failures = 10;
+  uint64 consecutive_successes = 11;
+  uint64 checks = 12;
+  uint64 failed_checks = 13;
+  uint64 transitions = 14;
+  uint64 withdrawals = 15;
+  int64 last_success_unix = 16;
+  int64 duration_ns = 17;
+}
+
+message PrefixStatusResponse {
+  repeated PrefixHealth prefix_health = 1;
+}
+
 message ProbeRequest {
   string peer_id = 1;
   uint32 timeout_ms = 2;
@@ -150,6 +189,7 @@ message StatusResponse {
   repeated NeighbourInfo neighbours = 2;
   RouteTables routes = 3;
   repeated FeasibilityDistance feasibility_distances = 4;
+  repeated PrefixHealth prefix_health = 5;
 }
 
 enum EndpointProbeStatus {
@@ -186,6 +226,8 @@ message IpcRequest {
     ProbeRequest probe = 2;
     ReloadRequest reload = 3;
     TraceRequest trace = 4;
+    PrefixStatusRequest prefix_status = 5;
+    PrefixMaintenanceRequest prefix_maintenance = 6;
   }
 }
 
@@ -197,5 +239,7 @@ message IpcResponse {
     ProbeResponse probe = 4;
     ReloadResponse reload = 5;
     TraceEvent trace = 6;
+    PrefixStatusResponse prefix_status = 7;
+    PrefixMaintenanceResponse prefix_maintenance = 8;
   }
 }

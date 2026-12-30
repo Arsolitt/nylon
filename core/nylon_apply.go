@@ -29,16 +29,16 @@ func (n *Nylon) ApplyCentralConfig(cfg *state.CentralCfg) (ApplyResult, error) {
 	if !candidate.IsRouter(n.Id) {
 		return ApplyRestartRequired, errors.New("local node is not a router in the new central config")
 	}
+	if err := state.ValidateManagedAddressConflicts(candidate, &n.LocalCfg); err != nil {
+		return ApplyRejected, err
+	}
+	var pristine *state.CentralCfg
 	if n.DynamicPrefixesDir != "" {
-		if snap, cerr := candidate.Clone(); cerr != nil {
-			return ApplyRejected, cerr
-		} else {
-			n.centralCfgPristine = snap
-		}
+		pristine = copyLocalPrefixes(candidate, n.Id)
 		n.injectDynamicPrefixes(candidate)
 	}
-	sameConfig := reflect.DeepEqual(&n.CentralCfg, candidate)
-	if sameConfig {
+	if reflect.DeepEqual(&n.CentralCfg, candidate) {
+		n.centralCfgPristine = pristine
 		// A previous apply may have committed the desired config while external
 		// reconciliation was incomplete. Make an explicit retry useful even
 		// before the periodic reconciler runs again.
@@ -47,8 +47,9 @@ func (n *Nylon) ApplyCentralConfig(cfg *state.CentralCfg) (ApplyResult, error) {
 	if err := n.reconcileRouterState(candidate); err != nil {
 		return ApplyRejected, err
 	}
-	n.reconcileAdvertisedPrefixes(candidate)
+	n.centralCfgPristine = pristine
 	n.CentralCfg = *candidate
+	n.reconcileAdvertisedPrefixes(candidate)
 
 	// From here on the candidate is the accepted desired state. Failures while
 	// converging WireGuard or OS state are retryable and must not describe the
@@ -61,13 +62,42 @@ func (n *Nylon) SyncApplicationState() error {
 		return nil
 	}
 	if err := n.SyncWireGuard(); err != nil {
+		// A failed peer sync must not keep a withdrawn service in the FIB.
+		n.commitHealthChanges()
 		return err
 	}
 	ComputeRoutes(n.RouterState, n)
+	n.finishHealthChanges()
 	// OS-level work is handed to the applier goroutine: this function runs on
 	// the dispatch loop, which must never fork/exec `ip`.
 	n.requestSystemApply()
 	return nil
+}
+
+// Dynamic updates only replace the local router's prefix slice. All other
+// configuration is immutable and shared with the last accepted central file.
+func copyLocalPrefixes(cfg *state.CentralCfg, id state.NodeId) *state.CentralCfg {
+	next := *cfg
+	next.Routers = slices.Clone(cfg.Routers)
+	if node := next.TryGetNode(id); node != nil {
+		node.Prefixes = slices.Clone(node.Prefixes)
+	}
+	return &next
+}
+
+func (n *Nylon) applyDynamicPrefixes(entries []state.PrefixHealthWrapper) {
+	if n.centralCfgPristine == nil || reflect.DeepEqual(n.dynamicPrefixes, entries) {
+		return
+	}
+	n.dynamicPrefixes = entries
+	next := copyLocalPrefixes(n.centralCfgPristine, n.Id)
+	n.injectDynamicPrefixes(next)
+	if reflect.DeepEqual(n.GetNode(n.Id).Prefixes, next.GetNode(n.Id).Prefixes) {
+		return
+	}
+	n.CentralCfg = *next
+	n.reconcileAdvertisedPrefixes(next)
+	n.commitHealthChanges()
 }
 
 func normalizeCentralConfig(cfg *state.CentralCfg) (*state.CentralCfg, error) {
